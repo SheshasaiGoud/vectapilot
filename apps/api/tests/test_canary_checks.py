@@ -95,7 +95,7 @@ from vectapilot_api.main import create_app
 from vectapilot_api.retrieval.types import SearchHit, TextQuery, VectorQuery
 from vectapilot_api.staff.actions import ACTIONS
 from vectapilot_api.staff.extractions import EXTRACTION, FIELDS, REVIEW_LIST
-from vectapilot_api.staff.handoffs import DETAIL, QUEUE, URGENT_OPEN
+from vectapilot_api.staff.handoffs import DETAIL, QUEUE, UNSCREENED_OPEN, URGENT_OPEN
 
 PRINTED: Final = "(business_id = NULLIF(current_setting('app.business_id'::text, true), ''::text))"
 """How Postgres prints ADR 0009's policy back (`pg_get_expr`): parenthesised, NULLIF upper-case."""
@@ -1070,7 +1070,9 @@ class StaffReads:
         self.read: list[tuple[str, Mapping[str, Any]]] = []
 
     @asynccontextmanager
-    async def business_transaction(self, business_id: str) -> AsyncIterator[AsyncConnection]:
+    async def business_transaction(
+        self, business_id: str, *, snapshot: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
         reads = self
 
         class Connection:
@@ -1095,6 +1097,8 @@ class StaffReads:
                     return ScriptedResult([row])
                 if statement.text == URGENT_OPEN.text:  # a count, never text (zara's PR 3)
                     return ScriptedResult([SimpleNamespace(urgent_open=1)])
+                if statement.text == UNSCREENED_OPEN.text:  # a count too (shesha, 2026-11-30)
+                    return ScriptedResult([SimpleNamespace(unscreened_open=0)])
                 assert statement.text == ACTIONS.text, statement.text
                 return ScriptedResult([action_row(business_id=planted.business_id)])
 

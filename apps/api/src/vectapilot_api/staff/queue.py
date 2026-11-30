@@ -10,11 +10,12 @@ logout. Every response carries `Cache-Control: no-store` and every 422 echoes no
 (`auth.http.SessionRoute`); bodies are closed.
 
 - **`GET /v1/staff/handoffs?status=&system=&cursor=&limit=`**: one page of the business's queue
-  (`staff.handoffs`): urgent, high, normal, then oldest; an urgent item never hidden by a filter,
-  an unscreened one never by the `system` filter, and neither shown as plain "system"
-  (`urgent_notice`); keyset paging by an opaque `cursor` (a malformed one is the one 422
-  `invalid_cursor`), with `urgent_open` beside every page (paging can miss an item raised to
-  urgent meanwhile).
+  (`staff.handoffs`): urgent, then unscreened below urgent, then high, normal, then oldest; an
+  urgent item never hidden by a filter, an unscreened one never by the `system` filter, and
+  neither shown as plain "system" (`urgent_notice`); keyset paging by an opaque `cursor` (one that
+  parses as no cursor this queue gives, a retired one included, is the 422 `invalid_cursor`),
+  with `urgent_open` and `unscreened_open` beside every page (paging can miss an item raised or
+  created meanwhile).
 - **`GET /v1/staff/handoffs/{handoff_id}`**: one hand-off with its masked message, the guidance as
   sent, its label and reply, and its session's pending actions, read-only (`staff.actions`).
 - **`POST /v1/staff/handoffs/{handoff_id}/claim`** (no body): one atomic update from `open`; a
@@ -41,11 +42,13 @@ Nothing here logs a message, a reply, a summary or a token.
 import asyncio
 import logging
 from collections.abc import Mapping
+from contextlib import AbstractAsyncContextManager
 from typing import Annotated, Final, Protocol
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, Query, Request, status
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from vectapilot_api.auth.dependencies import (
     NO_STORE,
@@ -56,14 +59,14 @@ from vectapilot_api.auth.dependencies import (
 from vectapilot_api.auth.http import SessionRoute
 from vectapilot_api.auth.store import StaffRole, StaffSession, customer_ref_for
 from vectapilot_api.config import Settings
-from vectapilot_api.handoffs.store import BusinessTransactions, HandoffStatus
+from vectapilot_api.handoffs.store import HandoffStatus
 from vectapilot_api.kb.types import KbError
 from vectapilot_api.staff.actions import action_views
 from vectapilot_api.staff.handoffs import (
     CURSOR_MAX,
-    CURSOR_PATTERN,
     PAGE_DEFAULT,
     PAGE_MAX,
+    QUERY_CURSOR_PATTERN,
     QueueCursor,
     QueuePage,
     QueueRow,
@@ -158,12 +161,22 @@ class StaffQueue(Protocol):
     ) -> QueueRow | Refusal: ...
 
 
+class SnapshotTransactions(Protocol):
+    """What the queue needs from `db.Database`: one business transaction (role check, then RLS),
+    as a read-only snapshot for a queue page and its counts (`snapshot=True`, shesha,
+    2026-11-30), as `retrieval.search.BusinessTransactions` for a hybrid search."""
+
+    def business_transaction(
+        self, business_id: str, *, snapshot: bool = False
+    ) -> AbstractAsyncContextManager[AsyncConnection]: ...
+
+
 class PostgresStaffQueue:
     """The `StaffQueue` over Postgres, one business transaction per call. `tools`: the app's tool
     configuration (`app.state.tools`), for the actions view's summaries."""
 
     def __init__(
-        self, database: BusinessTransactions, tools: Mapping[str, BusinessTools] | None
+        self, database: SnapshotTransactions, tools: Mapping[str, BusinessTools] | None
     ) -> None:
         self._database = database
         self._tools = tools or {}
@@ -181,7 +194,9 @@ class PostgresStaffQueue:
         after: QueueCursor | None,
         limit: int,
     ) -> QueuePage:
-        async with self._database.business_transaction(business_id) as connection:
+        # One snapshot (REPEATABLE READ READ ONLY) for the page and both counts (shesha,
+        # 2026-11-30): a hand-off stored between them can no longer be announced twice or late.
+        async with self._database.business_transaction(business_id, snapshot=True) as connection:
             return await queue_page(
                 connection, business_id, status=status, system=system, after=after, limit=limit
             )
@@ -264,7 +279,7 @@ async def list_handoffs(
     status_filter: Annotated[HandoffStatus | None, Query(alias="status")] = None,
     system: bool | None = None,
     cursor: Annotated[
-        str | None, Query(min_length=1, max_length=CURSOR_MAX, pattern=CURSOR_PATTERN)
+        str | None, Query(min_length=1, max_length=CURSOR_MAX, pattern=QUERY_CURSOR_PATTERN)
     ] = None,
     limit: Annotated[int, Query(ge=1, le=PAGE_MAX)] = PAGE_DEFAULT,
 ) -> QueuePageResponse:
@@ -287,6 +302,7 @@ async def list_handoffs(
             items=[QueueItem.of(row) for row in page.rows],
             next_cursor=None if page.next_cursor is None else page.next_cursor.encode(),
             urgent_open=page.urgent_open,
+            unscreened_open=page.unscreened_open,
         )
     raise failure  # outside the `except`: nothing (and no message) is chained to it
 

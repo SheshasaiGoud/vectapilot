@@ -8,28 +8,45 @@ connection too (`tests/canary/read_paths.py`, `OWNER_CONNECTION_PATHS`), with th
 planted in two businesses. Every statement also writes `expires_at > now()`: the app role's
 restrictive policy hides an expired row as well, but the owner's connection has no policy.
 
-**The queue** (`QUEUE`): urgent, then high, then normal, then the oldest first, then the id (a
-total order, so keyset paging never repeats a row: `QueueCursor`). The default status is the
-working queue (`open` and `claimed`) [proposal]. **Paging can still miss an urgent item** (zara's
-PR 3 review): S17 raises a row's rank but keeps its `created_at`, and a new urgent row sorts
-first, so either can land before a cursor that has already left the urgent section. So every page
-also carries `urgent_open` (`URGENT_OPEN`), the business's unresolved urgent items, counted in the
-same transaction after the page and ignoring the cursor and both filters: the dashboard announces
-it and reloads from the first page when it rises (PR 5).
-- **System hand-offs** (`SYSTEM_REASONS`): the reasons S17 ranks lowest, the system fell back and
-  nobody decided. One classification: it is derived from `handoffs.store.reason_class`, and a
-  test pins it equal to `tooleval.metrics.INFRASTRUCTURE_HANDOFF_REASONS` (and to migration
-  0009's copy). Each item carries `system`, which still excludes it from M11's precision.
+**The queue** (`QUEUE`): by rank (`queue_rank`, `RANK_SQL`): urgent (0), then every other
+unscreened item (1, below: they read "treat as a possible emergency", so they sort right after
+every urgent item and before any other high or normal item; shesha, 2026-11-30), then high (2),
+then normal (3); then the oldest first, then the id (a total order, so keyset paging never repeats
+a row: `QueueCursor`). An unscreened item reaches page 1 only while the urgent and unscreened
+items ahead of it fit there; past that it is still counted (below). The default status is the
+working queue (`open` and `claimed`) [proposal]. **Paging can still miss an urgent or an
+unscreened item** (zara's PR 3 review): S17 raises a row's rank but keeps its `created_at` (a
+raise to urgent, or to an unscreened reason), and a new urgent or unscreened row sorts ahead of
+the rows after it, so either can land before a cursor that has already left its section. So every
+page also carries `urgent_open` (`URGENT_OPEN`), the business's unresolved urgent items, and
+`unscreened_open` (`UNSCREENED_OPEN`), its unresolved unscreened items below urgent (an urgent one
+is counted in `urgent_open` only), each counted in the same transaction after the page, ignoring
+the cursor and both filters, by its own statement with its own business clause: the dashboard
+announces them and reloads from the first page when either rises (PR 5). Since S17 ranks an
+unscreened reason above a decision (2026-11-30), a row leaves the unscreened rank at the same
+priority only for `safety` (rank 2 or 3: it moves later, so one walk may show it twice, never miss
+it), and a screened message never overwrites an unscreened one at the same priority. A higher
+priority still raises an unscreened row whatever its class (a normal `not_covered_language`, then
+a high decision): its unread message is then replaced (open for shesha: a sticky marker needs a
+migration).
+- **System hand-offs** (`SYSTEM_REASONS`): S17's two system classes (`ReasonClass.SYSTEM` and
+  `UNSCREENED`), the system fell back and nobody decided. One classification: it is derived from
+  `handoffs.store.reason_class`, and a test pins it equal to
+  `tooleval.metrics.INFRASTRUCTURE_HANDOFF_REASONS` (and to migration 0009's copy). Each item
+  carries `system`, which still excludes it from M11's precision.
 - **An urgent item is never hidden** (zara, noah): the `system` filter never hides an urgent item,
   and the `status` filter never hides an urgent item that is not resolved (an emergency that
   nobody has closed shows under every filter combination).
 - **Nor an unscreened one** (zara's PR 3 review, a tightening of the plan's "non-urgent items
-  only"): `UNSCREENED_REASONS` are system reasons whose message the red-flag screen may never
-  have read: `guard_error` (the screen raised or timed out; a non-health business's is high, and
-  today every non-health `/v1/agent` message takes it while H1 is a stub),
-  `guards_not_configured` (no screen at all, local, test and ci only) and `not_covered_language`
-  (a script nobody reviewed terms for, e.g. a Telugu "chest pain"). The `system` filter never
-  hides these at any priority; they stay `system: true` for M11's precision.
+  only"; the status bypass added 2026-11-30 by zara's and noah's reviews, applied as recommended,
+  open for shesha): `UNSCREENED_REASONS` (`handoffs.store`) are system reasons whose message the
+  red-flag screen may never have read: `guard_error` (the screen raised or timed out; a
+  non-health business's is high, and today every non-health `/v1/agent` message takes it while H1
+  is a stub), `guards_not_configured` (no screen at all, local, test and ci only) and
+  `not_covered_language` (a script nobody reviewed terms for, e.g. a Telugu "chest pain"). The
+  `system` filter never hides these at any priority, and the `status` filter never hides one that
+  is not resolved (so the list agrees with `unscreened_open` under every filter); they stay
+  `system: true` for M11's precision.
 - **Never plain "system"**: such items carry a fixed reading (`urgent_notice`, at any priority for
   an unscreened reason): `guard_error` and `guards_not_configured` read `GUARD_ERROR_NOTICE`,
   `not_covered_language` reads `LANGUAGE_NOTICE`, and any other urgent system item (today
@@ -71,6 +88,9 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from vectapilot_api.agent.responses import HandoffReason
 from vectapilot_api.auth.store import Channel
 from vectapilot_api.handoffs.store import (
+    UNSCREENED_REASONS as UNSCREENED_REASONS,  # re-exported: the queue's own name for S17's set
+)
+from vectapilot_api.handoffs.store import (
     HandoffStatus,
     Origin,
     ReasonClass,
@@ -90,20 +110,14 @@ class StaffLabel(StrEnum):
 
 
 SYSTEM_REASONS: Final[frozenset[HandoffReason]] = frozenset(
-    reason for reason in HandoffReason if reason_class(reason) is ReasonClass.SYSTEM
+    reason
+    for reason in HandoffReason
+    if reason_class(reason) in (ReasonClass.SYSTEM, ReasonClass.UNSCREENED)
 )
-"""The one system classification (module docstring): S17's lowest class, pinned equal to
-`tooleval.metrics.INFRASTRUCTURE_HANDOFF_REASONS` by a test."""
-
-UNSCREENED_REASONS: Final[frozenset[HandoffReason]] = frozenset(
-    {
-        HandoffReason.GUARD_ERROR,
-        HandoffReason.GUARDS_NOT_CONFIGURED,
-        HandoffReason.NOT_COVERED_LANGUAGE,
-    }
-)
-"""System reasons whose message the red-flag screen may never have read (module docstring): no
-`system` filter hides them, at any priority. A subset of `SYSTEM_REASONS` (a test checks)."""
+"""The one system classification (module docstring): S17's two system classes, pinned equal to
+`tooleval.metrics.INFRASTRUCTURE_HANDOFF_REASONS` by a test. `UNSCREENED_REASONS` (imported from
+`handoffs.store`, S17's own set) is a subset (a test checks): no filter hides those (module
+docstring)."""
 
 GUARD_ERROR_NOTICE: Final = "Safety check could not run: treat as a possible emergency"
 LANGUAGE_NOTICE: Final = (
@@ -114,6 +128,12 @@ URGENT_SYSTEM_NOTICE: Final = "Urgent: the automatic safety step did not clear t
 
 QUEUE_ORDER: Final = tuple(Priority)
 """Most urgent first (`intents.policy.Priority`'s order, migration 0009's `PRIORITIES`)."""
+URGENT_RANK: Final = 0
+UNSCREENED_RANK: Final = 1
+"""An unscreened item below urgent (module docstring): after every urgent item, before every
+other item."""
+RANK_MAX: Final = UNSCREENED_RANK + len(QUEUE_ORDER) - 1
+"""Normal's rank (3): high is 2."""
 WORKING_STATUSES: Final = (HandoffStatus.OPEN, HandoffStatus.CLAIMED)
 """The queue's default status filter [proposal]."""
 PAGE_MAX: Final = 100
@@ -122,13 +142,33 @@ PAGE_DEFAULT: Final = 50
 REPLY_MAX: Final = 2_000
 """Migration 0009's `REPLY_MAX`."""
 EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
-CURSOR_PATTERN: Final = r"^[1-3]\.[0-9]{1,17}\.[0-9a-f]{32}$"
-"""`<rank>.<microseconds since the epoch>.<id as 32 hex digits>`: opaque to the client."""
-CURSOR_MAX: Final = 1 + 1 + 17 + 1 + 32
+CURSOR_VERSION: Final = "v2"
+CURSOR_PATTERN: Final = rf"^{CURSOR_VERSION}\.[0-{RANK_MAX}]\.[0-9]{{1,17}}\.[0-9a-f]{{32}}$"
+"""`v2.<rank>.<microseconds since the epoch>.<id as 32 hex digits>`: opaque to the client. `v2`:
+the rank is `queue_rank`'s (unscreened items below urgent have their own)."""
+RETIRED_CURSOR_PATTERN: Final = r"^[1-3]\.[0-9]{1,17}\.[0-9a-f]{32}$"
+"""PR 3's first cursor (`<priority rank 1-3>.<microseconds>.<id>`), whose rank had no unscreened
+band. Continuing from one under today's order would skip unscreened items nobody was shown, so
+the route still takes its form and `QueueCursor.parse` refuses it: the one 422 `invalid_cursor`,
+on which the dashboard reloads from the first page."""
+QUERY_CURSOR_PATTERN: Final = f"(?:{CURSOR_PATTERN})|(?:{RETIRED_CURSOR_PATTERN})"
+"""What the route's `cursor` query parameter takes: today's cursor, or a retired one (refused with
+the typed 422 after it)."""
+CURSOR_MAX: Final = len(CURSOR_VERSION) + 1 + 1 + 1 + 17 + 1 + 32
 
 
 def is_system(reason: HandoffReason) -> bool:
     return reason in SYSTEM_REASONS
+
+
+def queue_rank(priority: Priority, reason: HandoffReason) -> int:
+    """The queue's rank of a row (module docstring): 0 urgent, 1 an unscreened reason below
+    urgent, 2 high, 3 normal. `RANK_SQL` is the same rule in SQL (a test evaluates both)."""
+    if priority is Priority.URGENT:
+        return URGENT_RANK
+    if reason in UNSCREENED_REASONS:
+        return UNSCREENED_RANK
+    return UNSCREENED_RANK + QUEUE_ORDER.index(priority)
 
 
 def urgent_notice(priority: Priority, reason: HandoffReason) -> str | None:
@@ -153,6 +193,11 @@ def takes_reply(priority: Priority, reason: HandoffReason) -> bool:
     return invites_follow_up(priority, reason)
 
 
+def _ascii_digits(value: str) -> bool:
+    """Only 0-9 (`isdecimal` alone takes other scripts' digits, which `int` reads too)."""
+    return value.isascii() and value.isdecimal()
+
+
 @dataclass(frozen=True)
 class QueueCursor:
     """Where a queue page ended: the last item's rank, creation time and id (module docstring)."""
@@ -163,13 +208,19 @@ class QueueCursor:
 
     def encode(self) -> str:
         micros = (self.created_at - EPOCH) // timedelta(microseconds=1)
-        return f"{self.rank}.{micros}.{self.id.hex}"
+        return f"{CURSOR_VERSION}.{self.rank}.{micros}.{self.id.hex}"
 
     @classmethod
     def parse(cls, value: str) -> "QueueCursor":
-        """`value` as `encode` wrote it; `ValueError` for anything else (the route's 422)."""
-        rank, micros, hex_id = value.split(".")
-        if not rank.isdigit() or not micros.isdigit() or not 1 <= int(rank) <= len(QUEUE_ORDER):
+        """`value` as `encode` wrote it; `ValueError` for anything else (the route's 422), a
+        retired cursor (`RETIRED_CURSOR_PATTERN`) included."""
+        parts = value.split(".")
+        if len(parts) != 4 or parts[0] != CURSOR_VERSION:
+            raise ValueError("not a queue cursor")
+        _, rank, micros, hex_id = parts
+        if not _ascii_digits(rank) or not _ascii_digits(micros):
+            raise ValueError("not a queue cursor")
+        if not URGENT_RANK <= int(rank) <= RANK_MAX:
             raise ValueError("not a queue cursor")
         try:
             created_at = EPOCH + timedelta(microseconds=int(micros))
@@ -203,7 +254,7 @@ class QueueRow:
 
     @property
     def rank(self) -> int:
-        return QUEUE_ORDER.index(self.priority) + 1  # `array_position` counts from 1
+        return queue_rank(self.priority, self.reason)
 
     @property
     def cursor(self) -> QueueCursor:
@@ -234,6 +285,9 @@ class QueuePage:
     urgent_open: int
     """The business's unresolved urgent items, whatever the cursor and filters (module
     docstring)."""
+    unscreened_open: int
+    """The business's unresolved unscreened items below urgent, whatever the cursor and filters
+    (module docstring): never one counted in `urgent_open`."""
 
 
 class Refusal(StrEnum):
@@ -300,13 +354,22 @@ def _quoted(values: tuple[str, ...]) -> str:
 
 
 _SYSTEM: Final = _quoted(tuple(sorted(reason.value for reason in SYSTEM_REASONS)))
-_ORDER: Final = _quoted(tuple(priority.value for priority in QUEUE_ORDER))
-RANK_SQL: Final = f"array_position(ARRAY[{_ORDER}], priority)"
-"""The queue's rank of a row's priority: 1 for urgent."""
 IS_SYSTEM_SQL: Final = f"(reason IN ({_SYSTEM}))"
 UNSCREENED_SQL: Final = (
     f"(reason IN ({_quoted(tuple(sorted(reason.value for reason in UNSCREENED_REASONS)))}))"
 )
+RANK_SQL: Final = (
+    f"(CASE WHEN priority = '{Priority.URGENT.value}' THEN {URGENT_RANK}"
+    f" WHEN {UNSCREENED_SQL} THEN {UNSCREENED_RANK}"
+    + "".join(
+        f" WHEN priority = '{priority.value}' THEN {UNSCREENED_RANK + index}"
+        for index, priority in enumerate(QUEUE_ORDER)
+        if priority is not Priority.URGENT
+    )
+    + " END)"
+)
+"""`queue_rank` in SQL, the same expression in `QUEUE`'s ORDER BY and its keyset: 0 urgent, 1
+unscreened below urgent, 2 high, 3 normal."""
 TAKES_LABEL_SQL: Final = f"(origin = '{Origin.TURN.value}' AND reason NOT IN ({_SYSTEM}))"
 TAKES_REPLY_SQL: Final = (
     f"(priority <> '{Priority.URGENT.value}' AND reason <> '{HandoffReason.SAFETY.value}')"
@@ -315,6 +378,13 @@ URGENT_OPEN_SQL: Final = (
     f"(priority = '{Priority.URGENT.value}' AND status <> '{HandoffStatus.RESOLVED.value}')"
 )
 """An urgent item nobody has closed: no status filter hides it (module docstring)."""
+UNSCREENED_OPEN_SQL: Final = (
+    f"(priority <> '{Priority.URGENT.value}' AND status <> '{HandoffStatus.RESOLVED.value}'"
+    f" AND {UNSCREENED_SQL})"
+)
+"""An unscreened item below urgent nobody has closed, "unresolved" as in `URGENT_OPEN_SQL`; an
+urgent one is `URGENT_OPEN_SQL`'s alone (never counted twice). No status filter hides it either
+(module docstring)."""
 
 ITEM_COLUMNS: Final = (
     "business_id, id, status, priority, reason, origin, intent, count AS handoff_count, channel,"
@@ -327,7 +397,8 @@ _MINE: Final = "business_id = :business_id AND id = :handoff_id AND expires_at >
 QUEUE: Final = text(
     f"SELECT {ITEM_COLUMNS} FROM handoffs"  # noqa: S608 (constants only)
     " WHERE business_id = :business_id AND expires_at > now()"
-    f" AND (status = ANY(CAST(:statuses AS text[])) OR {URGENT_OPEN_SQL})"
+    f" AND (status = ANY(CAST(:statuses AS text[])) OR {URGENT_OPEN_SQL}"
+    f" OR {UNSCREENED_OPEN_SQL})"
     f" AND (CAST(:system AS boolean) IS NULL OR priority = '{Priority.URGENT.value}'"
     f" OR {UNSCREENED_SQL} OR {IS_SYSTEM_SQL} = CAST(:system AS boolean))"
     " AND (CAST(:after_rank AS integer) IS NULL"
@@ -335,13 +406,19 @@ QUEUE: Final = text(
     " CAST(:after_created_at AS timestamptz), CAST(:after_id AS uuid)))"
     f" ORDER BY {RANK_SQL}, created_at, id LIMIT :limit"
 )
-"""One queue page (module docstring): the urgent bypass is in both filters, the unscreened one
-in the system filter."""
+"""One queue page (module docstring): the urgent and the unscreened bypasses are in both filters
+(the status one for items not resolved)."""
 URGENT_OPEN: Final = text(
     "SELECT count(*) AS urgent_open FROM handoffs"  # noqa: S608 (constants only)
     f" WHERE business_id = :business_id AND expires_at > now() AND {URGENT_OPEN_SQL}"
 )
 """The business's unresolved urgent items, beside every page (module docstring)."""
+UNSCREENED_OPEN: Final = text(
+    "SELECT count(*) AS unscreened_open FROM handoffs"  # noqa: S608 (constants only)
+    f" WHERE business_id = :business_id AND expires_at > now() AND {UNSCREENED_OPEN_SQL}"
+)
+"""The business's unresolved unscreened items below urgent, beside every page (module
+docstring), by its own statement with its own business clause."""
 DETAIL: Final = text(
     f"SELECT {ITEM_COLUMNS}, session_id, trace_id, message_masked, guidance_shown,"  # noqa: S608
     f" resolved_by, staff_label, reply, replied_at FROM handoffs WHERE {_MINE}"
@@ -421,11 +498,17 @@ async def queue_page(
             },
         )
     ).all()
-    # After the page, in the same transaction: never older than the page it is shown beside.
+    # After the page, in the same transaction: never older than the page they are shown beside.
     urgent = (await connection.execute(URGENT_OPEN, {"business_id": business_id})).one()
+    unscreened = (await connection.execute(UNSCREENED_OPEN, {"business_id": business_id})).one()
     found = tuple(queue_row(row) for row in rows[:limit])
     more = len(rows) > limit
-    return QueuePage(found, found[-1].cursor if more and found else None, urgent.urgent_open)
+    return QueuePage(
+        found,
+        found[-1].cursor if more and found else None,
+        urgent.urgent_open,
+        unscreened.unscreened_open,
+    )
 
 
 async def handoff_detail(

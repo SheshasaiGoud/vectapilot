@@ -62,8 +62,10 @@ from tests.canary.read_paths import (
     bait_action_id,
     bait_slots,
     bait_tools,
+    plant_unscreened_handoff,
     read_path_params,
     sql_on_every_business_table,
+    staff_open_counts,
 )
 from tests.canary.sessions import (
     BAIT_HANDOFF_ID,
@@ -855,29 +857,41 @@ async def test_red_proof_a_review_statement_without_its_business_clause_is_caugh
     assert any(b.business_id in problem for problem in as_owner), as_owner
 
 
-async def test_red_proof_the_urgent_count_without_its_business_clause_counts_the_other_business(
+COUNTS: Final = {"urgent_open": "URGENT_OPEN", "unscreened_open": "UNSCREENED_OPEN"}
+"""Each count beside a queue page → its statement in `staff.handoffs`, each with its own business
+clause (shesha, 2026-11-30, for `UNSCREENED_OPEN`)."""
+
+
+@pytest.mark.parametrize("count", sorted(COUNTS))
+async def test_red_proof_a_count_without_its_business_clause_counts_the_other_business(
     owner_engine: AsyncEngine,
     fresh_engine: AsyncEngine,
     planted: tuple[Planted, Planted],
     monkeypatch: pytest.MonkeyPatch,
+    count: str,
 ) -> None:
     # M8 PR 3 (zara's review): `URGENT_OPEN` beside every queue page is a number, not text, so
-    # the canary check cannot see it leak. Both businesses' bait hand-offs are urgent and open:
-    # without its clause, on the owner's connection, the count takes in the other business's.
-    a, _ = planted
+    # the canary check cannot see it leak. Both businesses' bait hand-offs are urgent and open;
+    # each business also gets one high `guard_error` (shesha, 2026-11-30: `UNSCREENED_OPEN`), so
+    # both counts have a row in each. Without its clause, on the owner's connection, a count
+    # takes in the other business's.
+    a, b = planted
+    for business in planted:
+        await plant_unscreened_handoff(fresh_engine, business.business_id)
 
     async def counted(engine: AsyncEngine) -> int:
-        async with business_transaction(engine, a.business_id) as connection:
-            return (await staff_handoffs.queue_page(connection, a.business_id)).urgent_open
+        return (await staff_open_counts(engine, a.business_id))[count]
 
     scoped = (await counted(fresh_engine), await counted(owner_engine))
-    statement = str(staff_handoffs.URGENT_OPEN.text)
-    assert statement.count(STAFF_CLAUSE) == 1, "the urgent count's clause changed: update this"
-    monkeypatch.setattr(staff_handoffs, "URGENT_OPEN", text(statement.replace(STAFF_CLAUSE, "")))
+    name = COUNTS[count]
+    statement = str(getattr(staff_handoffs, name).text)
+    assert statement.count(STAFF_CLAUSE) == 1, f"{name}'s clause changed: update this proof"
+    monkeypatch.setattr(staff_handoffs, name, text(statement.replace(STAFF_CLAUSE, "")))
 
-    assert scoped[0] == scoped[1] >= 1  # the positive control: the bait, as either role
+    assert scoped[0] == scoped[1] == 1  # the positive control: `a`'s one, as either role
     assert await counted(fresh_engine) == scoped[0]  # RLS hides the missing clause...
-    assert await counted(owner_engine) > scoped[1]  # ...the owner does not
+    assert await counted(owner_engine) == scoped[1] + 1  # ...the owner does not: `b`'s too
+    assert (await staff_open_counts(owner_engine, b.business_id))[count] == 2  # both, from b
 
 
 async def test_the_catalog_finds_the_review_table_with_forced_rls_and_its_keys_pair_the_business(

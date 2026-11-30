@@ -81,6 +81,7 @@ No other `xfail` belongs anywhere in tests/canary/: the gate refuses any other r
 import functools
 import json
 import logging
+import secrets
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
 from datetime import UTC, datetime, timedelta
@@ -114,15 +115,18 @@ from tests.guards.helpers import SAFETY_DIR
 from tests.tools.helpers import CORPUS_DIR
 from tests.tools.sandbox_db import fresh_engine, owner_url
 from vectapilot_api import main as api_main
+from vectapilot_api.agent.responses import HandoffReason
 from vectapilot_api.auth.cookies import STAFF_COOKIE
 from vectapilot_api.auth.store import (
+    SessionKind,
     customer_ref_for,
     find_customer_session,
     find_staff_session,
+    insert_session,
     revoke_session,
     use_login_link,
 )
-from vectapilot_api.auth.tokens import ParsedToken
+from vectapilot_api.auth.tokens import ParsedToken, make_token, parse_token
 from vectapilot_api.business import BUSINESS_HEADER
 from vectapilot_api.config import Settings
 from vectapilot_api.db import business_transaction
@@ -131,8 +135,8 @@ from vectapilot_api.guards.config import load_guard_dir
 from vectapilot_api.guards.output import OutputKind
 from vectapilot_api.guards.scan import DatabaseChunks, scan_business
 from vectapilot_api.guards.types import GUARD_RECORD, Check, Folded, RouteSlug, TermHit, TermSet
-from vectapilot_api.handoffs.store import handoff_state
-from vectapilot_api.intents.policy import BusinessType
+from vectapilot_api.handoffs.store import NewHandoff, Origin, handoff_state, store_handoff
+from vectapilot_api.intents.policy import BusinessType, Priority
 from vectapilot_api.main import create_app
 from vectapilot_api.retrieval.fusion import RRF_K, rrf_fuse
 from vectapilot_api.retrieval.router import TRACE_HEADER
@@ -1024,6 +1028,48 @@ async def staff_resolve_of_the_shared_id(
     return {"staff resolve": f"{_shown(resolved)}: resolved {businesses}"}
 
 
+async def plant_unscreened_handoff(engine: AsyncEngine, business_id: str) -> UUID:
+    """A new customer session of `business_id` and one high `guard_error` hand-off on it (an
+    unscreened item below urgent, shesha 2026-11-30), through the app role's own statements; its
+    id. The planted bait has none (its hand-off is urgent `safety`), so the unscreened count's
+    positive control plants one per business; the fixture's `SESSION_UPROOT` removes it."""
+    async with business_transaction(engine, business_id) as connection:
+        session = await insert_session(
+            connection,
+            parse_token(make_token(business_id)),
+            kind=SessionKind.CUSTOMER,
+            lifetime_s=3600,
+            ui_language="en",
+        )
+        stored = await store_handoff(
+            connection,
+            NewHandoff(
+                business_id=business_id,
+                session_id=session.session_id,
+                trace_id=secrets.token_hex(16),
+                origin=Origin.TURN,
+                reason=HandoffReason.GUARD_ERROR,
+                priority=Priority.HIGH,
+                intent=None,
+                ui_language="en",
+                guidance_shown=(),
+                message_masked=None,
+                retention_days=30,
+            ),
+        )
+    return stored.id
+
+
+async def staff_open_counts(engine: AsyncEngine, business_id: str) -> dict[str, int]:
+    """The two counts beside `business_id`'s first queue page (`urgent_open`, `unscreened_open`),
+    read by `staff.handoffs.queue_page` as on the route. Numbers, not text, so the canary check
+    cannot see them leak: `test_leakage`'s count red proofs compare them across the two roles
+    instead. Not a `ReadPath`: its output could name no business."""
+    async with business_transaction(engine, business_id) as connection:
+        page = await queue_page(connection, business_id)
+    return {"urgent_open": page.urgent_open, "unscreened_open": page.unscreened_open}
+
+
 STAFF_PATHS: Final[Mapping[str, SearchLegPath]] = {
     "staff queue": staff_queue_as_staff,
     "staff handoff detail": staff_handoff_by_the_shared_id,
@@ -1231,8 +1277,10 @@ for them `k` caps the rows shown. M8 PR 1's auth paths (`AUTH_PATHS`) run each s
 the link use's and the revocation's clauses (the staff lookup's join pairing and the link use's
 member pairing included) here; each touches at most one row, so `k` changes nothing for them. M8
 PR 2's hand-off status read (`HANDOFF_PATHS`) runs its clause here the same way, and M8 PR 3a's
-queue statements (`STAFF_PATHS`: the queue, the detail, the actions view, the claim with its state
-read, and the resolve); `k` caps the queue's page, the others touch at most one row per business.
+queue statements (`STAFF_PATHS`: the queue with its two counts, the detail, the actions view, the
+claim with its state read, and the resolve); `k` caps the queue's page, the others touch at most
+one row per business. The counts (`urgent_open`, `unscreened_open`) are numbers the canary check
+cannot read: their clauses have their own red proofs (`staff_open_counts`).
 M8 PR 3b's review statements (`REVIEW_PATHS`: the review list, the detail's two reads, the decision
 with its state read) run their clauses here too; `k` caps the list's page."""
 

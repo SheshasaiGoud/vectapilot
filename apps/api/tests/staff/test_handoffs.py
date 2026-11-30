@@ -1,6 +1,8 @@
 """The staff side of the hand-off store without a database (M8 PR 3, part 3a): the one system
 classification, the unscreened set and the fixed readings, the label and reply rules (both
-ways), the resolve's version check, the urgent count, the keyset cursor, and each statement's
+ways), the resolve's version check, the queue's rank (unscreened items below urgent before every
+other item, shesha 2026-11-30), the urgent and unscreened counts, the keyset cursor (a retired one
+refused), and each statement's
 parameters and business clause, over `ScriptedConnection`. Against Postgres:
 `tests/canary/test_staff_routes.py` and `tests/test_migrations.py`."""
 
@@ -21,10 +23,11 @@ from tests.staff.rows import (
     detail_row,
     item_row,
     state_row,
+    unscreened_row,
     urgent_row,
 )
 from vectapilot_api.agent.responses import HandoffReason
-from vectapilot_api.handoffs.store import HandoffStatus, Origin, invites_follow_up
+from vectapilot_api.handoffs.store import HandoffStatus, Origin, invites_follow_up, rises
 from vectapilot_api.intents.policy import Priority
 from vectapilot_api.staff import actions as staff_actions
 from vectapilot_api.staff import handoffs
@@ -37,6 +40,7 @@ from vectapilot_api.staff.handoffs import (
     QUEUE,
     RESOLVE,
     SYSTEM_REASONS,
+    UNSCREENED_OPEN,
     UNSCREENED_REASONS,
     URGENT_OPEN,
     URGENT_SYSTEM_NOTICE,
@@ -47,6 +51,7 @@ from vectapilot_api.staff.handoffs import (
     claim_handoff,
     handoff_detail,
     queue_page,
+    queue_rank,
     resolve_handoff,
     resolve_refusal,
     takes_label,
@@ -133,11 +138,16 @@ def test_only_an_unscreened_or_an_urgent_system_item_carries_a_notice(
 
 
 def test_the_queue_statement_never_lets_a_filter_hide_an_unresolved_urgent_item() -> None:
-    # Both filters carry the bypass: the status filter for an urgent item nobody closed, the
-    # system filter for every urgent item. The SQL's semantics are checked against Postgres
+    # Both filters carry the bypass: the status filter for an urgent or unscreened item nobody
+    # closed (the unscreened one: zara's and noah's reviews of `m8/staff-unscreened`, so the list
+    # agrees with `unscreened_open` under every filter), the system filter for every urgent and
+    # every unscreened item. The SQL's semantics are checked against Postgres
     # (`test_staff_routes.py`, every filter combination).
     sql = QUEUE.text
-    assert f"OR {handoffs.URGENT_OPEN_SQL})" in sql
+    assert (
+        " AND (status = ANY(CAST(:statuses AS text[]))"
+        f" OR {handoffs.URGENT_OPEN_SQL} OR {handoffs.UNSCREENED_OPEN_SQL})"
+    ) in sql
     assert (
         "(CAST(:system AS boolean) IS NULL OR priority = 'urgent'"
         f" OR {handoffs.UNSCREENED_SQL} OR {handoffs.IS_SYSTEM_SQL} = CAST(:system AS boolean))"
@@ -156,12 +166,152 @@ def test_the_urgent_count_ignores_the_cursor_and_both_filters() -> None:
         assert parameter not in sql
 
 
+def test_the_unscreened_count_takes_unresolved_unscreened_items_below_urgent_only() -> None:
+    # shesha, 2026-11-30: "unresolved" exactly as `URGENT_OPEN` (not resolved, not expired), its
+    # own business clause, and an urgent unscreened item counted in `urgent_open` alone.
+    assert UNSCREENED_OPEN.text == (
+        "SELECT count(*) AS unscreened_open FROM handoffs WHERE business_id = :business_id"  # noqa: S608 (constants only)
+        f" AND expires_at > now() AND {handoffs.UNSCREENED_OPEN_SQL}"
+    )
+    assert (
+        f"(priority <> 'urgent' AND status <> 'resolved' AND {handoffs.UNSCREENED_SQL})"
+    ) == handoffs.UNSCREENED_OPEN_SQL
+    for parameter in (":statuses", ":system", ":after_", ":limit"):
+        assert parameter not in UNSCREENED_OPEN.text
+
+
+@pytest.mark.parametrize(
+    ("priority", "reason", "status"),
+    list(itertools.product(Priority, HandoffReason, HandoffStatus)),
+)
+def test_every_row_is_counted_by_at_most_one_count(
+    priority: Priority, reason: HandoffReason, status: HandoffStatus
+) -> None:
+    # Evaluate both counts' predicates for every row: urgent and unscreened never overlap, and
+    # each is exactly its rule (a resolved row in neither).
+    row = {"priority": priority.value, "reason": reason.value, "status": status.value}
+    urgent = sql_holds(handoffs.URGENT_OPEN_SQL, row)
+    unscreened = sql_holds(handoffs.UNSCREENED_OPEN_SQL, row)
+    unresolved = status is not HandoffStatus.RESOLVED
+    assert urgent is (unresolved and priority is Priority.URGENT)
+    assert unscreened is (
+        unresolved and priority is not Priority.URGENT and reason in UNSCREENED_REASONS
+    )
+    assert not (urgent and unscreened)
+
+
+@pytest.mark.parametrize(
+    ("priority", "reason", "status"),
+    list(itertools.product(Priority, HandoffReason, HandoffStatus)),
+)
+def test_the_status_filter_lets_exactly_the_unresolved_items_of_rank_0_and_1_through(
+    priority: Priority, reason: HandoffReason, status: HandoffStatus
+) -> None:
+    # Whatever the `status` filter asks for, the bypass shows exactly the rows the two counts
+    # count: unresolved, and urgent or unscreened (rank 0 or 1). A resolved one only under
+    # `status=resolved`, as any other row.
+    row = {"priority": priority.value, "reason": reason.value, "status": status.value}
+    bypass = sql_holds(handoffs.URGENT_OPEN_SQL, row) or sql_holds(
+        handoffs.UNSCREENED_OPEN_SQL, row
+    )
+    assert bypass is (status is not HandoffStatus.RESOLVED and queue_rank(priority, reason) <= 1)
+
+
+def sql_holds(predicate: str, row: dict[str, str]) -> bool:
+    """`predicate`, a conjunction of `column = 'v'`, `column <> 'v'` and `(reason IN (...))`, for
+    `row` (each statement's own fragment, so the rule cannot drift without a database)."""
+    body = predicate.removeprefix("(").removesuffix(")")
+    parts = body.split(" AND ")
+    held = True
+    for part in parts:
+        part = part.strip("()")
+        if (match := re.fullmatch(r"(\w+) (=|<>) '([a-z_]+)'", part)) is not None:
+            column, operator, value = match.groups()
+            held &= (row[column] == value) is (operator == "=")
+        else:
+            match = re.fullmatch(r"(\w+) IN \((.*)", part)
+            assert match is not None, part
+            held &= row[match.group(1)] in re.findall(r"'([a-z_]+)'", match.group(2))
+    return held
+
+
+def rank_of(sql: str, row: dict[str, str]) -> int | None:
+    """`RANK_SQL`'s CASE for `row`: the first WHEN that holds, as Postgres reads it."""
+    assert sql.startswith("(CASE ") and sql.endswith(" END)"), sql
+    whens = re.findall(r"WHEN (.+?) THEN ([0-9]+)", sql)
+    assert " ".join(f"WHEN {c} THEN {r}" for c, r in whens) == sql[len("(CASE ") : -len(" END)")]
+    for condition, rank in whens:
+        if sql_holds(condition, row):
+            return int(rank)
+    return None
+
+
+@pytest.mark.parametrize(("priority", "reason"), list(itertools.product(Priority, HandoffReason)))
+def test_the_rank_sql_is_queue_rank(priority: Priority, reason: HandoffReason) -> None:
+    # The cursor carries `queue_rank` (Python) and the keyset compares it with `RANK_SQL`: they
+    # must agree on every row, or a walk repeats or skips one.
+    row = {"priority": priority.value, "reason": reason.value}
+    assert rank_of(handoffs.RANK_SQL, row) == queue_rank(priority, reason)
+
+
+@pytest.mark.parametrize(("priority", "reason"), list(itertools.product(Priority, HandoffReason)))
+def test_urgent_then_unscreened_then_high_then_normal(
+    priority: Priority, reason: HandoffReason
+) -> None:
+    # shesha, 2026-11-30: an unscreened item below urgent reads "treat as a possible emergency",
+    # so it sorts right after every urgent item and before every other high or normal item.
+    expected = (
+        0
+        if priority is Priority.URGENT
+        else 1
+        if reason in UNSCREENED_REASONS
+        else {Priority.HIGH: 2, Priority.NORMAL: 3}[priority]
+    )
+    assert queue_rank(priority, reason) == expected
+    assert handoffs.URGENT_RANK <= expected <= handoffs.RANK_MAX == 3
+
+
 def test_the_queue_pages_in_one_ascending_total_order() -> None:
     # Mutation probe H05/H06: ORDER BY and the keyset are the same tuple, ascending, and the
     # next page starts strictly after the cursor (`>=` would repeat the cursor's row).
     order = f"{handoffs.RANK_SQL}, created_at, id"
     assert QUEUE.text.endswith(f" ORDER BY {order} LIMIT :limit")
     assert f" OR ({order}) > (CAST(:after_rank AS integer)," in QUEUE.text
+
+
+def test_the_keyset_is_exactly_the_order_tuple_after_the_cursor() -> None:
+    # Mutation probe M02 (noah's pass on `m8/staff-unscreened`): anything after the tuple's first
+    # element was unchecked, so `... CAST(:after_id AS uuid)) OR <unscreened>)` would bring every
+    # unscreened row back on every page, and a walk would never end.
+    order = f"{handoffs.RANK_SQL}, created_at, id"
+    assert QUEUE.text.endswith(
+        " AND (CAST(:after_rank AS integer) IS NULL"
+        f" OR ({order}) > (CAST(:after_rank AS integer),"
+        " CAST(:after_created_at AS timestamptz), CAST(:after_id AS uuid)))"
+        f" ORDER BY {order} LIMIT :limit"
+    )
+
+
+@pytest.mark.parametrize(
+    ("priority", "reason", "new_reason"),
+    list(itertools.product(Priority, sorted(UNSCREENED_REASONS), HandoffReason)),
+)
+def test_at_equal_priority_s17_moves_an_unscreened_row_out_of_rank_1_only_for_safety(
+    priority: Priority, reason: HandoffReason, new_reason: HandoffReason
+) -> None:
+    # zara's and noah's reviews (2026-11-30, needs shesha, applied as recommended): S17 ranks an
+    # unscreened reason above a decision, so a screened message at the same priority never
+    # overwrites an unread one; only a red flag (`safety`) replaces it.
+    raised = rises(priority, new_reason, over=(priority, reason))
+    if priority is not Priority.URGENT:
+        assert queue_rank(priority, reason) == handoffs.UNSCREENED_RANK
+    assert raised is (new_reason is HandoffReason.SAFETY), new_reason
+    for decision in (
+        HandoffReason.CUSTOMER_ASKED,
+        HandoffReason.OTHER,
+        HandoffReason.ROUTED,
+    ):  # zara's scenario A: an unscreened message after an open decision raises it
+        assert rises(priority, reason, over=(priority, decision))
 
 
 # ── The label rule and the reply rule, both ways ─────────────────────────────────────────────
@@ -254,14 +404,58 @@ def test_resolve_refusal_names_the_first_rule_the_row_breaks(
 # ── The cursor ───────────────────────────────────────────────────────────────────────────────
 
 
-def test_a_cursor_round_trips_to_the_microsecond() -> None:
-    cursor = QueueCursor(2, CREATED, HANDOFF_ID)
+@pytest.mark.parametrize("rank", range(handoffs.RANK_MAX + 1))
+def test_a_cursor_round_trips_to_the_microsecond(rank: int) -> None:
+    cursor = QueueCursor(rank, CREATED, HANDOFF_ID)
 
     encoded = cursor.encode()
 
+    assert encoded.startswith(f"v2.{rank}.")
     assert re.fullmatch(handoffs.CURSOR_PATTERN, encoded)
+    assert re.fullmatch(handoffs.QUERY_CURSOR_PATTERN, encoded)
+    assert not re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, encoded)
     assert len(encoded) <= handoffs.CURSOR_MAX
     assert QueueCursor.parse(encoded) == cursor
+
+
+def test_the_longest_cursor_fits_the_bound() -> None:
+    longest = QueueCursor(handoffs.RANK_MAX, datetime(5138, 1, 1, tzinfo=UTC), HANDOFF_ID)
+    assert len(longest.encode()) == handoffs.CURSOR_MAX  # 17 digits of microseconds
+
+
+@pytest.mark.parametrize("rank", [1, 2, 3])
+def test_a_retired_cursor_takes_the_route_s_form_and_is_refused(rank: int) -> None:
+    # PR 3's first cursor (`<priority rank>.<micros>.<id>`) had no unscreened rank: read as
+    # today's it would skip unscreened items nobody was shown. The route still takes its form
+    # (so the answer is the typed `invalid_cursor`), and parsing refuses it.
+    retired = f"{rank}.1.{HANDOFF_ID.hex}"
+    assert re.fullmatch(handoffs.QUERY_CURSOR_PATTERN, retired)
+    assert re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, retired)
+    with pytest.raises(ValueError):
+        QueueCursor.parse(retired)
+
+
+def test_a_retired_cursor_has_at_most_17_digits() -> None:
+    # Mutation probe M09: one more digit would take an 18-digit retired cursor (53 characters,
+    # under `CURSOR_MAX`) to `parse`, and so the typed 422 instead of the closed one.
+    assert re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, f"1.{'9' * 17}.{HANDOFF_ID.hex}")
+    assert not re.search(handoffs.RETIRED_CURSOR_PATTERN, f"1.{'9' * 18}.{HANDOFF_ID.hex}")
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        f"v2.1.1.{HANDOFF_ID.hex}x",
+        f"v2.1.1.{HANDOFF_ID.hex}.1",
+        f"x.v2.1.1.{HANDOFF_ID.hex}",
+        f"1.1.{HANDOFF_ID.hex}x",
+        f"x1.1.{HANDOFF_ID.hex}",
+    ],
+)
+def test_the_route_s_pattern_is_anchored_at_both_ends(value: str) -> None:
+    # Mutation probe M10: the route (pydantic) searches, where `re.fullmatch` above would hide a
+    # missing anchor, so test the pattern as the route uses it.
+    assert re.search(handoffs.QUERY_CURSOR_PATTERN, value) is None
 
 
 @pytest.mark.parametrize(
@@ -269,12 +463,17 @@ def test_a_cursor_round_trips_to_the_microsecond() -> None:
     [
         "",
         "1.2",
+        "v2.1.2",
         f"0.1.{HANDOFF_ID.hex}",
-        f"4.1.{HANDOFF_ID.hex}",
-        f"1.x.{HANDOFF_ID.hex}",
-        "1.1.zz",
-        f"1.{'9' * 18}.{HANDOFF_ID.hex}",
-        f"1.1.{HANDOFF_ID.hex}.1",
+        f"v2.4.1.{HANDOFF_ID.hex}",
+        f"v2.-1.1.{HANDOFF_ID.hex}",
+        f"v1.1.1.{HANDOFF_ID.hex}",
+        f"V2.1.1.{HANDOFF_ID.hex}",
+        f"v2.1.x.{HANDOFF_ID.hex}",
+        f"v2.\u0661.1.{HANDOFF_ID.hex}",  # an Arabic-Indic one: a digit to `isdigit`, not ASCII
+        "v2.1.1.zz",
+        f"v2.1.{'9' * 18}.{HANDOFF_ID.hex}",
+        f"v2.1.1.{HANDOFF_ID.hex}.1",
     ],
 )
 def test_anything_else_is_not_a_cursor(value: str) -> None:
@@ -292,20 +491,23 @@ def mine(statement: TextClause) -> None:
     assert "expires_at > now()" in statement.text
 
 
-@pytest.mark.parametrize("statement", [QUEUE, URGENT_OPEN, DETAIL, HANDOFF_STATE, CLAIM, RESOLVE])
+@pytest.mark.parametrize(
+    "statement", [QUEUE, URGENT_OPEN, UNSCREENED_OPEN, DETAIL, HANDOFF_STATE, CLAIM, RESOLVE]
+)
 def test_every_statement_names_the_business_and_the_expiry(statement: TextClause) -> None:
     mine(statement)
 
 
 async def test_the_queue_asks_for_one_row_more_and_returns_the_next_cursor() -> None:
     rows = [item_row(id=UUID(int=n), priority="urgent") for n in range(1, 4)]
-    connection = ScriptedConnection([rows, [urgent_row(3)]])
+    connection = ScriptedConnection([rows, [urgent_row(3)], [unscreened_row(4)]])
 
     page = await queue_page(as_connection(connection), BUSINESS, limit=2)
 
-    [(statement, params), counted] = connection.executed
+    [(statement, params), counted, unscreened] = connection.executed
     assert counted == (URGENT_OPEN.text, {"business_id": BUSINESS})  # after the page
-    assert page.urgent_open == 3
+    assert unscreened == (UNSCREENED_OPEN.text, {"business_id": BUSINESS})  # its own clause
+    assert (page.urgent_open, page.unscreened_open) == (3, 4)
     assert statement == QUEUE.text
     assert params == {
         "business_id": BUSINESS,
@@ -317,12 +519,14 @@ async def test_the_queue_asks_for_one_row_more_and_returns_the_next_cursor() -> 
         "limit": 3,
     }
     assert [row.id for row in page.rows] == [UUID(int=1), UUID(int=2)]
-    assert page.next_cursor == QueueCursor(1, CREATED, UUID(int=2))
+    assert page.next_cursor == QueueCursor(0, CREATED, UUID(int=2))  # urgent: rank 0
 
 
 async def test_the_last_page_has_no_cursor_and_filters_pass_through() -> None:
     after = QueueCursor(3, CREATED, HANDOFF_ID)
-    connection = ScriptedConnection([[item_row(priority="high")], [urgent_row()]])
+    connection = ScriptedConnection(
+        [[item_row(priority="high")], [urgent_row()], [unscreened_row()]]
+    )
 
     page = await queue_page(
         as_connection(connection),
@@ -467,3 +671,25 @@ def test_a_cursor_is_exact_at_any_microsecond() -> None:
     for micros in (0, 1, 999_999):
         moment = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(microseconds=micros)
         assert QueueCursor.parse(QueueCursor(1, moment, HANDOFF_ID).encode()).created_at == moment
+
+
+@pytest.mark.parametrize(
+    ("priority", "reason", "rank"),
+    [
+        ("urgent", "guard_error", 0),
+        ("high", "guard_error", 1),
+        ("normal", "not_covered_language", 1),
+        ("high", "guards_not_configured", 1),
+        ("high", "safety_floor_off", 2),
+        ("normal", "customer_asked", 3),
+    ],
+)
+async def test_a_page_s_cursor_carries_its_last_row_s_rank(
+    priority: str, reason: str, rank: int
+) -> None:
+    rows = [item_row(id=UUID(int=n), priority=priority, reason=reason) for n in (1, 2)]
+    connection = ScriptedConnection([rows, [urgent_row()], [unscreened_row()]])
+
+    page = await queue_page(as_connection(connection), BUSINESS, limit=1)
+
+    assert page.next_cursor == QueueCursor(rank, CREATED, UUID(int=1))

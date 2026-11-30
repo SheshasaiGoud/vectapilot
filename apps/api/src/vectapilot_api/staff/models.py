@@ -103,15 +103,25 @@ class QueueItem(_Closed):
 
 class QueuePageResponse(_Closed):
     """200 of `GET /v1/staff/handoffs`: one page, the cursor of the next (None: the last), and
-    the business's unresolved urgent items (paging can miss one raised or created meanwhile)."""
+    the business's unresolved urgent items and unscreened items below urgent (paging can miss one
+    raised or created meanwhile)."""
 
     items: list[QueueItem]
     next_cursor: str | None
     urgent_open: int = Field(
         ge=0,
         description=(
-            "unresolved urgent hand-offs, whatever the cursor and filters: reload from the first"
-            " page when it rises"
+            "unresolved urgent hand-offs (open or claimed, not resolved, not expired), whatever"
+            " the cursor and filters: reload from the first page when it rises"
+        ),
+    )
+    unscreened_open: int = Field(
+        ge=0,
+        description=(
+            "unresolved hand-offs below urgent (open or claimed, not resolved, not expired) that"
+            " the safety screen may not have read (each reads 'treat as a possible emergency'),"
+            " whatever the cursor and filters; an urgent one is counted in urgent_open only:"
+            " reload from the first page when it rises"
         ),
     )
 

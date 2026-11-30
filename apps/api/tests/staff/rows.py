@@ -74,6 +74,11 @@ def urgent_row(urgent_open: int = 0) -> SimpleNamespace:
     return SimpleNamespace(urgent_open=urgent_open)
 
 
+def unscreened_row(unscreened_open: int = 0) -> SimpleNamespace:
+    """`UNSCREENED_OPEN`'s one row (`staff.handoffs`), read after `URGENT_OPEN`."""
+    return SimpleNamespace(unscreened_open=unscreened_open)
+
+
 def action_row(**changes: Any) -> SimpleNamespace:
     """A pending `create_ticket` action, as `staff.actions.ACTIONS` selects it."""
     row: dict[str, Any] = {
