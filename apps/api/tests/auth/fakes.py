@@ -100,10 +100,14 @@ class ScriptedDatabase:
     fail: BaseException | None = None
     hang: bool = False
     opened: list[str] = field(default_factory=list)
+    snapshots: list[bool] = field(default_factory=list)
 
     @asynccontextmanager
-    async def business_transaction(self, business_id: str) -> AsyncIterator[AsyncConnection]:
+    async def business_transaction(
+        self, business_id: str, *, snapshot: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
         self.opened.append(business_id)
+        self.snapshots.append(snapshot)
         if self.hang:
             await asyncio.Event().wait()
         if self.fail is not None:

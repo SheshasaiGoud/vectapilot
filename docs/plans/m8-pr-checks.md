@@ -274,7 +274,11 @@ today no business route can be served in production (`business.py:24,38`).
   class: `safety` > a decision (`customer_asked`, `other`, `routed`) > a system reason
   (`INFRASTRUCTURE_HANDOFF_REASONS`), so at equal priority a more serious class raises the row,
   and the rank only ever rises: a lower priority never raises it, and a lower class never lowers
-  it (amended 2026-11-25, shesha, Z3 (a); was "when its priority is higher"). The customer's
+  it (amended 2026-11-25, shesha, Z3 (a); was "when its priority is higher"). **Amended
+  2026-11-30 [proposal, open question 12 (a)]:** an unscreened reason (`guard_error`,
+  `guards_not_configured`, `not_covered_language`: the red-flag screen may never have read the
+  message) is its own class between a decision and `safety` (`safety` > unscreened > decision >
+  other system), so at equal priority a screened message never overwrites an unread one. The customer's
   response, guidance included, is unchanged. "Talk to a person" returns the open row's
   `{id, queued: true}` (idempotent per session). Polling and feedback get per-session Redis
   windows that fail closed (neither is the emergency path).
@@ -1016,7 +1020,8 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
     `status` filter never hides an urgent item that is not resolved, and the `system` filter
     never hides any urgent item (the plan's "visible under every `status` and `system` filter
     combination", read literally). Order: urgent, high, normal, then `created_at`, then `id` (a
-    total order for keyset paging); a page holds 1-100 items (50 by default); the cursor is
+    total order for keyset paging; the order, the cursor and a second count amended by the
+    follow-up `m8/staff-unscreened` below); a page holds 1-100 items (50 by default); the cursor is
     opaque (`<rank>.<microseconds>.<id hex>`), a malformed one the one 422 `invalid_cursor`.
     **Paging can miss an item raised to urgent, or created urgent, after page 1** (zara's PR 3
     review: S17 keeps `created_at`, and urgent sorts first): every page carries `urgent_open`, the
@@ -1147,6 +1152,99 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
     (`needs_review` while a field in review is undecided), R07 (a line separator inside a
     corrected value), M04 (no control but a line break and a tab in a reply), Q06 (the store
     bound is the setting).
+- **Follow-up `m8/staff-unscreened` (2026-11-30, diego; its own PR right after #91 merges).**
+  shesha decided: an unscreened hand-off below urgent (`UNSCREENED_REASONS`: `guard_error`,
+  `guards_not_configured`, `not_covered_language`) reads "treat as a possible emergency", so it
+  sorts right after every urgent item and is always counted (it reaches page 1 while the urgent
+  and unscreened items ahead of it fit there; zara's wording, 2026-11-30). API only, no
+  migration.
+  - **Order:** rank 0 urgent, 1 unscreened below urgent, 2 high, 3 normal; then `created_at`, then
+    `id`. One rule, `staff.handoffs.queue_rank`, and its SQL `RANK_SQL` (a `CASE`), the same
+    expression in `QUEUE`'s ORDER BY and its keyset; a unit test evaluates the `CASE` for every
+    priority and reason against `queue_rank`. Since S17's unscreened class (below), a row leaves
+    rank 1 at the same priority only for `safety` (it moves later, so one walk may show it twice,
+    never miss it, and `unscreened_open` falls by one); a higher priority still raises an
+    unscreened row whatever its class (open question 12 (e)).
+  - **The cursor:** `v2.<rank 0-3>.<microseconds>.<id hex>`, still opaque. PR 3's first cursor
+    (`<priority rank 1-3>.<microseconds>.<id>`) cannot be continued correctly under the new order
+    (it would skip unscreened items nobody was shown), so the route still takes its form and
+    refuses it: the one 422 `invalid_cursor`, nothing read (the dashboard already reloads from
+    page 1 on a 422). Any other form is the closed 422 `invalid_request`, as before.
+  - **`unscreened_open`** beside `urgent_open` in every page: the business's items below urgent
+    with an unscreened reason that are not resolved and not expired ("unresolved" exactly as
+    `URGENT_OPEN`), so an urgent unscreened item is counted in `urgent_open` only. Its own
+    statement `UNSCREENED_OPEN` with its own business clause, read after `URGENT_OPEN` in the same
+    transaction, ignoring the cursor and both filters.
+  - **Tests:** unit (`tests/staff/test_handoffs.py`: the rank rule and its SQL for every priority
+    and reason, both counts' predicates for every priority, reason and status, the statement pins,
+    the cursor's round trip at every rank, retired and malformed cursors; `test_queue.py`: the
+    response field and statement order, a retired cursor is the typed 422 reading nothing);
+    canary (`test_leakage`: the count red proof parametrized over both counts, with one high
+    `guard_error` planted per business by `read_paths.plant_unscreened_handoff`;
+    `test_staff_routes`: an unscreened high and normal item created after a page of high and
+    normal items reach page 1 and are counted; the count takes claimed items, not resolved, urgent
+    or another business's, under every filter and a cursor; the 12-combination walk now includes
+    unscreened rows of two priorities). The integration tests are collected, not yet run.
+  - [proposal] No separate `READ_PATHS` entry for the count: a number cannot carry a canary, so
+    its positive control would be vacuous; the queue read path runs it on both connections and
+    the red proof compares the two roles' numbers.
+  - [proposal] PR 5 (`m8/staff-ui`) follows: `QUEUE_CURSOR` becomes
+    `/^v2\.[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/` (today's pattern makes every page with a next
+    cursor unreadable), and `unscreened_open` is announced and reloads from page 1 when it rises,
+    as `urgent_open` (S18: the count only, no text). Also (zara 4, noah 5, noah 7):
+    - **Merge order:** PR 5 and this PR land together, or PR 5 reads both cursor forms until this
+      one merges; otherwise a queue of more than one page shows "could not be loaded", urgent
+      items included.
+    - **A net count misses a swap** (one unscreened item resolved while another arrives behind
+      the cursor): PR 5's page-1 unseen rule covers every item of rank 0 or 1 (`urgent_notice` set
+      below urgent, as well as urgent), keyed by id and `count` (a raise of a row page 1 already
+      showed changes its `count`), not only `unscreened_open > before`.
+    - **Fixtures and parsing:** `apps/web/fixtures/staff/queue.json` gets `v2` cursors and an
+      `unscreened_open` value (the fixture guard validates against the closed
+      `QueuePageResponse`, which requires it), `readQueuePage` reads `unscreened_open`, and unit
+      tests cover the reload when it rises.
+    - **Wording:** both counts include claimed items: the dashboard says "not resolved", never
+      "open" (`status=open` means unclaimed).
+  - **The `status` filter** [proposal, open question 12 (b); was the builder's open question,
+    zara and noah both recommended the bypass, applied]: it never hides an unscreened item below
+    urgent that is not resolved, as for an unresolved urgent item (`OR URGENT_OPEN_SQL OR
+    UNSCREENED_OPEN_SQL`), so under every filter the list shows every row the two counts count.
+  - **Review round (2026-11-30: zara, noah read-only, then noah's mutation pass).** Applied:
+    - zara 1 / noah 1 (major, needs shesha, open question 12 (a)): S17's unscreened class
+      (`handoffs.store`: `ReasonClass.UNSCREENED` between `DECISION` and `SAFETY`, in
+      `reason_class`, `reason_class_sql` and so `RISES`; `UNSCREENED_REASONS` moves there and
+      `staff.handoffs` re-exports it; `SYSTEM_REASONS` is the `SYSTEM` and `UNSCREENED` classes,
+      the same members, so the pins to `INFRASTRUCTURE_HANDOFF_REASONS`, 0009 and 0010 hold; no
+      migration). Tests: the hand-written 12-pair order in `tests/handoffs/test_store.py` (unit,
+      in-memory store, and against Postgres in `test_widget_routes.py` through the same pairs),
+      both scenarios in `test_z3s_sequences`, a unit property (at equal priority only `safety`
+      takes a row out of rank 1), and `test_staff_routes.py`'s
+      `test_s17_never_overwrites_an_unscreened_row_with_a_screened_one_at_equal_priority`.
+    - zara 2 / noah 4 (needs shesha, open question 12 (b)): the status bypass above; the
+      every-filter test, the 12-combination walk (every row of rank 0 or 1 under every
+      combination) and the count test (`status=claimed` and `status=resolved` show the open
+      unscreened item) say so, and a unit test evaluates the bypass for every priority, reason
+      and status.
+    - zara 3 / noah 2:
+      `test_an_unscreened_item_created_or_raised_behind_the_cursor_is_counted_beside_it` (a new
+      high `guard_error` and a normal decision row raised to one, both behind a cursor in rank 3:
+      missing from page 2, `unscreened_open` 0 → 2, both on a fresh page 1; then the raise to
+      `safety` moves the row to rank 2 and the count falls to 1).
+    - zara 4 / noah 5 / noah 7: the PR 5 entry below.
+    - zara 6: the wording above and in `staff/handoffs.py`.
+    - noah 6: `test_neither_count_takes_an_expired_row_even_on_the_owners_connection` (an
+      expired urgent and an expired high `guard_error`, both unresolved, planted by the owner).
+    - Mutation pass (12 mutants, 8 killed): one probe per survivor, each run against its mutant
+      and the source restored byte-identical (sha-checked): M02 (the keyset's whole tail,
+      `test_the_keyset_is_exactly_the_order_tuple_after_the_cursor`), M07 (`ge=0` on both counts,
+      `test_a_negative_count_is_no_queue_page`), M09 (a retired cursor's 17 digits, unit and
+      route), M10 (both patterns anchored as the route searches them, unit and route).
+    - Not applied as asked, with the reason: noah 3 (a server-side `ahead_changed_at`, needs
+      shesha): the unseen-(id, count) rule on PR 5's page-1 poll (below) closes the same swap with
+      the same reach (an item that cannot reach page 1 cannot be shown by a reload either) and no
+      new field; the timestamp stays open question 12 (c). zara 5 (a high `safety` created or
+      raised behind a cursor in rank 3, no recommendation given): recorded in Risks, open
+      question 12 (d).
 
 ## PR 4 — `m8/widget-ui` (sofia; zara reviews the hand-off and guidance states, leo the confirmation card) · L · starts after PR 1, merges after PR 2 · D2, D8, D9, D11
 - **Packaging** [D2 (i)]: one Next app, `apps/web`, with the product pages built for the API's
@@ -2018,6 +2116,30 @@ changed a fix's form, the reason is given.
     only"); ananya's `withdrawn` and decisions on accepted and absent fields; noah's
     `contamination_checked: false` (option (a); (b) at the first import).
 
+12. **The unscreened follow-up's review (zara, noah, 2026-11-30); (a) and (b) applied as
+    recommended, object to revert.**
+    (a) **S17's unscreened class** (changes S17 as decided in Z3 (a)): `safety` > unscreened >
+    decision > other system. Without it a screened message at the same priority overwrote an
+    unread one (a high `guard_error`, then "I want a person": the row became a plain high
+    decision, no notice, not counted), and an unread one was absorbed into an open decision row
+    (a high `routed`, then a Telugu "chest pain": only `count` rose). Trade-off: the screened
+    decision's message is replaced (`count` > 1 still shows there was more). Options: (a) the
+    class (applied); (b) a sticky "unscreened" marker (a migration: set on any unscreened hand-off
+    of the session, kept through a raise; exact at any priority, though the overwritten text is
+    still lost).
+    (b) **The `status` filter never hides an unresolved unscreened item** (applied), so the list
+    and `unscreened_open` agree under every filter; or keep the builder's first reading.
+    (c) **A counter that only grows** (noah 3): `ahead_changed_at`, the latest `coalesce(raised_at,
+    created_at)` over unresolved rows of rank 0 or 1, beside the counts, so a swap behind the
+    cursor is seen at the next page read, not at the next page-1 poll. Not applied: PR 5's
+    unseen-(id, count) rule on page 1 has the same reach. Add it?
+    (d) **A high `safety` item behind the cursor** (zara 5, PR 3's order): created, or raised from
+    a normal decision, after the walk entered rank 3, it is skipped and counted nowhere until the
+    next page-1 poll. Options: (a) a third count (unresolved `safety` below urgent); (b) rank 1
+    for `safety` below urgent too; (c) accept (recorded in Risks, applied for now).
+    (e) **A higher priority still overwrites an unread message** (a normal `not_covered_language`,
+    then a high decision): only (a)'s option (b), the sticky marker, closes it. Accept for M8?
+
 ## Decided 2026-11-24 (shesha)
 Every decision as recommended ("Accept all"); D8 and D14 were asked and answered separately.
 "Decisions for shesha" above keeps the options and reasons. P1–P7 apply (no objection). The six
@@ -2076,6 +2198,21 @@ Open questions 10 and 11 (the PR 3 reviews), and the stuck-claims note, answered
   shown in the default queue) until they expire; a release or reassign route is a follow-up after
   M8.
 
+## Decided 2026-11-30 (shesha, the unscreened follow-up)
+Open question 12 and the follow-up's review, answered in chat, each as recommended.
+- **12 (a) kept:** S17's rank is `safety` > unscreened > decision > other system at equal priority
+  (amends Z3 (a)); a screened message never overwrites an unscreened one at the same priority.
+- **12 (b) kept:** the `status` filter never hides an unresolved unscreened item.
+- **One snapshot per queue page (zara's UI review, Z2):** the page and both counts are read in
+  one `REPEATABLE READ READ ONLY` snapshot (`business_transaction(..., snapshot=True)`), so a
+  hand-off stored between them is never announced twice or a poll late.
+- **12 (c), (d), (e) accepted for M8** (recorded in Risks): no `ahead_changed_at`; a high `safety`
+  item behind the cursor in rank 3 is counted at the next page-1 poll; a higher priority still
+  replaces an unread lower-priority unscreened message. The sticky unscreened marker and the
+  change marker are M9 candidates.
+- **PR 5's wording kept as built:** the alert-style counts line, "new or updated", and the title's
+  "(queue not loaded)" / "(queue not refreshed)".
+
 ## Risks
 - **The real stack shows only hand-offs** (urgent `guard_error` for health businesses while M7's
   H1 is a stub; `safety_floor_off` after it; `agent_error` for other types until M5's H1). Other
@@ -2091,6 +2228,11 @@ Open questions 10 and 11 (the PR 3 reviews), and the stuck-claims note, answered
   strict CSP on the new pages, `no-store` (S9).
 - **Widget and staff share one origin** under D12 (b): narrowed by `connect-src`, COOP and a
   runbook rule, not closed; separate origins are an M10 requirement.
+- **Paging past a new high `safety` item** (zara's review of `m8/staff-unscreened`, open question
+  12 (d), accepted for now): a high `safety` item created, or raised from a normal row, after a
+  walk's cursor entered the normal rank is skipped by that walk and counted by neither count; it
+  appears at the next page-1 poll (P7) when it fits there. A normal `not_covered_language` raised
+  by a higher-priority decision loses its unread message (12 (e)).
 - **Red-flag spam:** red-flag hits skip the limiter (M7 G1). One open hand-off per session (S17)
   bounds the queue by sessions; sessions are limited per business only until M10's edge limits.
 - **Write amplification by one session** (accepted for M8, shesha, 2026-11-25, Z4 (c)): a

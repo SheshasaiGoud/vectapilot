@@ -26,6 +26,7 @@ from tests.staff.rows import (
     item_row,
     slot_row,
     state_row,
+    unscreened_row,
     urgent_row,
 )
 from tests.tools.helpers import SANDBOX_DIR
@@ -44,12 +45,13 @@ from vectapilot_api.staff.handoffs import (
     LANGUAGE_NOTICE,
     QUEUE,
     RESOLVE,
+    UNSCREENED_OPEN,
     URGENT_OPEN,
     URGENT_SYSTEM_NOTICE,
     QueueCursor,
 )
-from vectapilot_api.staff.models import ResolveRequest
-from vectapilot_api.staff.queue import STORE_FAILED, get_staff_queue
+from vectapilot_api.staff.models import QueuePageResponse, ResolveRequest
+from vectapilot_api.staff.queue import INVALID_CURSOR, STORE_FAILED, get_staff_queue
 from vectapilot_api.staff.router import ROUTE_ROLES
 
 QUEUE_PATH: Final = "/v1/staff/handoffs"
@@ -126,15 +128,17 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     floor = item_row(priority="urgent", reason="safety_floor_off", id=UUID(int=2))
     normal = item_row(id=UUID(int=3))
     language = item_row(priority="high", reason="not_covered_language", id=UUID(int=4))
-    database = served.script([staff_row()], [urgent, floor, normal, language], [urgent_row(2)])
+    database = served.script(
+        [staff_row()], [urgent, floor, normal, language], [urgent_row(2)], [unscreened_row(1)]
+    )
 
     response = served.client.get(QUEUE_PATH, headers=COOKIE)
 
     assert response.status_code == 200, response.text
     assert response.headers["cache-control"] == NO_STORE
     body = response.json()
-    assert (body["next_cursor"], body["urgent_open"]) == (None, 2)
-    assert set(body) == {"items", "next_cursor", "urgent_open"}
+    assert (body["next_cursor"], body["urgent_open"], body["unscreened_open"]) == (None, 2, 1)
+    assert set(body) == {"items", "next_cursor", "urgent_open", "unscreened_open"}
     assert [set(item) for item in body["items"]] == [ITEM_KEYS] * 4
     first, second, third, fourth = body["items"]
     # Unscreened at any priority (zara): a possible emergency, never plain "system".
@@ -147,14 +151,17 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     assert (third["takes_label"], third["takes_reply"]) == (True, True)
     assert (first["takes_label"], first["takes_reply"]) == (False, False)
     assert database.opened == [BUSINESS, BUSINESS]  # the lookup, then the queue: the token's
-    assert statements(served)[1:] == [QUEUE.text, URGENT_OPEN.text]  # one transaction
+    # One snapshot for the page and both counts (shesha, 2026-11-30); the lookup is not one.
+    assert database.snapshots == [False, True]
+    # One transaction: the page, then both counts (shesha, 2026-11-30: unscreened below urgent).
+    assert statements(served)[1:] == [QUEUE.text, URGENT_OPEN.text, UNSCREENED_OPEN.text]
 
 
 def test_a_full_page_gives_the_next_cursor_and_the_filters_reach_the_query(
     served: Served,
 ) -> None:
     rows = [item_row(id=UUID(int=n), priority="high") for n in range(1, 4)]
-    database = served.script([staff_row()], rows, [urgent_row()])
+    database = served.script([staff_row()], rows, [urgent_row()], [unscreened_row()])
     after = QueueCursor(1, CREATED, UUID(int=9)).encode()
 
     response = served.client.get(
@@ -195,13 +202,71 @@ def test_a_bad_filter_is_a_422_that_echoes_nothing_and_reads_nothing(
     assert statements(served) == [statements(served)[0]] and len(database.opened) == 1
 
 
-def test_a_cursor_that_matches_the_form_but_not_a_time_is_the_typed_422(served: Served) -> None:
-    # The pattern lets 17 digits through; parsing still refuses what it cannot read exactly.
-    served.script([staff_row()])
-    response = served.client.get(
-        QUEUE_PATH, params={"cursor": f"4.1.{HANDOFF_ID.hex}"}, headers=COOKIE
-    )
+@pytest.mark.parametrize("rank", [1, 2, 3])
+def test_a_retired_cursor_is_the_typed_invalid_cursor_and_reads_nothing(
+    served: Served, rank: int
+) -> None:
+    # shesha, 2026-11-30: PR 3's first cursor ranked by priority alone. Continuing from one under
+    # today's order would skip unscreened items nobody was shown, so it is refused with the one
+    # typed 422 (the dashboard then reloads from page 1), never read as today's rank.
+    database = served.script([staff_row()])
+    retired = f"{rank}.{'9' * 17}.{HANDOFF_ID.hex}"
+
+    response = served.client.get(QUEUE_PATH, params={"cursor": retired}, headers=COOKIE)
+
     assert response.status_code == 422
+    assert response.json() == {"detail": INVALID_CURSOR, "error": "invalid_cursor"}
+    assert response.headers["cache-control"] == NO_STORE
+    assert HANDOFF_ID.hex not in response.text
+    assert len(statements(served)) == 1 and len(database.opened) == 1  # the lookup only
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        f"v2.4.1.{HANDOFF_ID.hex}",
+        f"v1.0.1.{HANDOFF_ID.hex}",
+        f"0.1.{HANDOFF_ID.hex}",
+        # Mutation probes M10 and M09 (the route's pattern searches, so its anchors matter here
+        # and nowhere else): a cursor with a tail, and a retired one with 18 digits, are no form
+        # this queue gave, so the closed `invalid_request`, never the typed `invalid_cursor`.
+        f"v2.1.1.{HANDOFF_ID.hex}x",
+        f"v2.1.1.{HANDOFF_ID.hex}.1",
+        f"1.1.{HANDOFF_ID.hex}x",
+        f"1.{'9' * 18}.{HANDOFF_ID.hex}",
+    ],
+    ids=[
+        "rank 4",
+        "another version",
+        "today's rank without the version",
+        "a tail",
+        "a fifth part",
+        "a retired one with a tail",
+        "a retired one with 18 digits",
+    ],
+)
+def test_a_cursor_of_no_form_this_queue_gave_is_a_closed_422(served: Served, cursor: str) -> None:
+    database = served.script([staff_row()])
+    response = served.client.get(QUEUE_PATH, params={"cursor": cursor}, headers=COOKIE)
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_request"
+    assert HANDOFF_ID.hex not in response.text
+    assert len(database.opened) == 1
+
+
+@pytest.mark.parametrize("count", ["urgent_open", "unscreened_open"])
+def test_a_negative_count_is_no_queue_page(count: str) -> None:
+    # Mutation probe M07: `count(*)` is never negative, so only the model (and the OpenAPI schema
+    # PR 5 reads) shows the bound.
+    page: dict[str, object] = {
+        "items": [],
+        "next_cursor": None,
+        "urgent_open": 0,
+        "unscreened_open": 0,
+    }
+    assert QueuePageResponse.model_validate(page).model_dump() == page
+    with pytest.raises(ValidationError):
+        QueuePageResponse.model_validate({**page, count: -1})
 
 
 # ── GET /v1/staff/handoffs/{id} ──────────────────────────────────────────────────────────────
@@ -288,6 +353,7 @@ def test_a_claim_is_one_update_and_answers_the_item(served: Served) -> None:
     assert (response.json()["status"], response.json()["claimed_by"]) == ("claimed", str(STAFF_ID))
     (statement, params) = database.connection.executed[1]
     assert statement == CLAIM.text
+    assert database.snapshots == [False, False]  # a write is never in a read-only snapshot
     assert params == {"business_id": BUSINESS, "handoff_id": HANDOFF_ID, "staff_id": STAFF_ID}
 
 
@@ -576,7 +642,7 @@ def test_a_reviewer_on_every_admin_route_is_a_403_role_refused(served: Served) -
 
 @pytest.mark.parametrize("role", ["reviewer", "admin"])
 def test_a_reviewer_and_an_admin_may_work_the_queue(served: Served, role: str) -> None:
-    served.script([staff_row(role=role)], [], [urgent_row()])
+    served.script([staff_row(role=role)], [], [urgent_row()], [unscreened_row()])
     response = served.client.get(QUEUE_PATH, headers=COOKIE)
     assert response.status_code == 200, response.text
 

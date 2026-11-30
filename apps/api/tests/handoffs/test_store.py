@@ -3,10 +3,11 @@ D6 (a), S17). Unit: `ScriptedDatabase` (`tests/auth/fakes.py`) answers each stat
 statements against Postgres, S17's concurrency included: `tests/canary/test_widget_routes.py`;
 their columns against migration 0009: `tests/test_migrations.py`.
 
-S17's rank (amended 2026-11-25, shesha, Z3 (a)): every (priority, reason class) pair against
-every other, in an order written out here by hand, through `rises` with every reason of each
-class, and through the in-memory store (`RecordingHandoffStore`); the SQL's text is pinned
-above, and the same pairs run against Postgres in `tests/canary/test_widget_routes.py`.
+S17's rank (amended 2026-11-25, shesha, Z3 (a); the unscreened class 2026-11-30): every
+(priority, reason class) pair against every other, in an order written out here by hand, through
+`rises` with every reason of each class, and through the in-memory store
+(`RecordingHandoffStore`); the SQL's text is pinned above, and the same pairs run against
+Postgres in `tests/canary/test_widget_routes.py`.
 """
 
 import re
@@ -31,6 +32,7 @@ from vectapilot_api.handoffs.store import (
     RAISED_COLUMNS,
     RISES,
     STORE_HANDOFF,
+    UNSCREENED_REASONS,
     HandoffState,
     HandoffStatus,
     NewHandoff,
@@ -124,13 +126,17 @@ def test_s17s_statement_is_one_insert_on_the_open_hand_off_index_raising_only_up
     assert " ON CONFLICT (business_id, session_id) WHERE status <> 'resolved' DO UPDATE SET " in sql
     assert "count = h.count + 1" in sql
     assert sql.endswith(" RETURNING id, count AS handoff_count, priority, reason")
-    # Z3 (a), amended 2026-11-25: a row comparison, the priority first, then the reason's class.
+    # Z3 (a), amended 2026-11-25: a row comparison, the priority first, then the reason's class;
+    # the unscreened class above the decisions (2026-11-30, zara's and noah's reviews).
+    unscreened = "('guard_error', 'guards_not_configured', 'not_covered_language')"
     rises = (
         "(array_position(ARRAY['normal', 'high', 'urgent'], EXCLUDED.priority),"
-        " CASE WHEN EXCLUDED.reason IN ('safety') THEN 2"
+        " CASE WHEN EXCLUDED.reason IN ('safety') THEN 3"
+        f" WHEN EXCLUDED.reason IN {unscreened} THEN 2"
         " WHEN EXCLUDED.reason IN ('customer_asked', 'other', 'routed') THEN 1 ELSE 0 END)"
         " > (array_position(ARRAY['normal', 'high', 'urgent'], h.priority),"
-        " CASE WHEN h.reason IN ('safety') THEN 2"
+        " CASE WHEN h.reason IN ('safety') THEN 3"
+        f" WHEN h.reason IN {unscreened} THEN 2"
         " WHEN h.reason IN ('customer_asked', 'other', 'routed') THEN 1 ELSE 0 END)"
     )
     assert rises == RISES
@@ -184,25 +190,34 @@ def test_each_read_joins_its_clauses_with_and_only() -> None:
 LOWEST_FIRST: Final = (
     (Priority.NORMAL, ReasonClass.SYSTEM),
     (Priority.NORMAL, ReasonClass.DECISION),
+    (Priority.NORMAL, ReasonClass.UNSCREENED),
     (Priority.NORMAL, ReasonClass.SAFETY),
     (Priority.HIGH, ReasonClass.SYSTEM),
     (Priority.HIGH, ReasonClass.DECISION),
+    (Priority.HIGH, ReasonClass.UNSCREENED),
     (Priority.HIGH, ReasonClass.SAFETY),
     (Priority.URGENT, ReasonClass.SYSTEM),
     (Priority.URGENT, ReasonClass.DECISION),
+    (Priority.URGENT, ReasonClass.UNSCREENED),
     (Priority.URGENT, ReasonClass.SAFETY),
 )
 """Every (priority, reason class) pair, least serious first, written out by hand: the priority
-decides, the class only breaks a tie (safety > decision > system)."""
+decides, the class only breaks a tie (safety > unscreened > decision > other system; the
+unscreened class 2026-11-30, zara's and noah's reviews of `m8/staff-unscreened`)."""
+UNSCREENED: Final = ("guard_error", "guards_not_configured", "not_covered_language")
+"""Written out by hand: a message the red-flag screen may never have read."""
 CLASS_REASONS: Final = {
-    ReasonClass.SYSTEM: tuple(sorted(INFRASTRUCTURE_HANDOFF_REASONS)),
+    ReasonClass.SYSTEM: tuple(sorted(INFRASTRUCTURE_HANDOFF_REASONS - set(UNSCREENED))),
     ReasonClass.DECISION: tuple(sorted(DECISION_HANDOFF_REASONS - {"safety"})),
+    ReasonClass.UNSCREENED: UNSCREENED,
     ReasonClass.SAFETY: ("safety",),
 }
-"""Each class's reasons, from `tooleval.metrics` (the one classification), not from the store."""
+"""Each class's reasons, from `tooleval.metrics` (the one classification) and the hand-written
+unscreened three, not from the store."""
 REPRESENTATIVE: Final = {
-    ReasonClass.SYSTEM: HandoffReason.NOT_COVERED_LANGUAGE,
+    ReasonClass.SYSTEM: HandoffReason.BUDGET,
     ReasonClass.DECISION: HandoffReason.ROUTED,
+    ReasonClass.UNSCREENED: HandoffReason.NOT_COVERED_LANGUAGE,
     ReasonClass.SAFETY: HandoffReason.SAFETY,
 }
 PAIRS: Final = [(old, new) for old in LOWEST_FIRST for new in LOWEST_FIRST]
@@ -211,7 +226,9 @@ PAIR_IDS: Final = [f"{o[0].value}-{o[1].name}->{n[0].value}-{n[1].name}" for o, 
 Pair = tuple[Priority, ReasonClass]
 
 
-def test_the_reason_classes_are_toolevals_sets_with_safety_apart() -> None:
+def test_the_reason_classes_are_toolevals_sets_with_safety_and_unscreened_apart() -> None:
+    assert set(UNSCREENED) <= INFRASTRUCTURE_HANDOFF_REASONS
+    assert {reason.value for reason in UNSCREENED_REASONS} == set(UNSCREENED)
     for rank, reasons in CLASS_REASONS.items():
         assert {r for r in HandoffReason if reason_class(r) is rank} == {
             HandoffReason(value) for value in reasons
@@ -271,6 +288,17 @@ async def test_the_in_memory_store_keeps_the_higher_pair_and_never_lowers_the_ro
         ((Priority.URGENT, HandoffReason.GUARD_ERROR), (Priority.URGENT, "safety"), True),
         ((Priority.URGENT, HandoffReason.TURN_TIMEOUT), (Priority.URGENT, "safety"), True),
         ((Priority.NORMAL, HandoffReason.NOT_CONFIGURED), (Priority.NORMAL, "routed"), True),
+        # The unscreened class (2026-11-30): zara's scenario A, a Telugu "chest pain" after an
+        # open high decision, raises it (the unread message is the one staff see); her
+        # scenario B and noah's, a screened decision after an unscreened row, never overwrites it.
+        ((Priority.HIGH, HandoffReason.ROUTED), (Priority.HIGH, "not_covered_language"), True),
+        ((Priority.HIGH, HandoffReason.CUSTOMER_ASKED), (Priority.HIGH, "guard_error"), True),
+        ((Priority.HIGH, HandoffReason.GUARD_ERROR), (Priority.HIGH, "customer_asked"), False),
+        ((Priority.NORMAL, HandoffReason.NOT_COVERED_LANGUAGE), (Priority.NORMAL, "other"), False),
+        ((Priority.HIGH, HandoffReason.BUDGET), (Priority.HIGH, "guards_not_configured"), True),
+        ((Priority.HIGH, HandoffReason.GUARD_ERROR), (Priority.HIGH, "safety"), True),
+        # Open for shesha: a higher priority still raises an unscreened row (no sticky marker).
+        ((Priority.NORMAL, HandoffReason.NOT_COVERED_LANGUAGE), (Priority.HIGH, "routed"), True),
         # Never lower: a lower class at the same priority, the same pair, a lower priority.
         ((Priority.HIGH, HandoffReason.SAFETY), (Priority.HIGH, "not_covered_language"), False),
         ((Priority.URGENT, HandoffReason.SAFETY), (Priority.URGENT, "other"), False),

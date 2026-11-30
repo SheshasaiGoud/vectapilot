@@ -100,7 +100,7 @@ from tests.staff.rows import extraction_row as staff_extraction_row
 from tests.staff.rows import field_row as staff_field_row
 from tests.staff.rows import item_row as staff_item_row
 from tests.staff.rows import review_row as staff_review_row
-from tests.staff.rows import urgent_row
+from tests.staff.rows import unscreened_row, urgent_row
 from tests.tools.helpers import CORPUS_DIR, SANDBOX_DIR
 from tests.ui.helpers import SCRIPT_PATH, write_ui
 from tests.widget.guarded import HANDOFF_ID, stored_row
@@ -688,7 +688,8 @@ def staff_queue(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch)
     def send(client: TestClient) -> httpx2.Response:
         return client.get("/v1/staff/handoffs", params=params, headers=STAFF_COOKIE_HEADER)
 
-    return staff_route(kind, settings, [staff_item_row()], send, (200, 422), ([urgent_row()],))
+    counts = ([urgent_row()], [unscreened_row()])
+    return staff_route(kind, settings, [staff_item_row()], send, (200, 422), counts)
 
 
 def staff_detail(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:

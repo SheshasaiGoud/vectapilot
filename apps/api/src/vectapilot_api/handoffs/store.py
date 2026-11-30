@@ -10,14 +10,19 @@ runs the read on the owner's connection too, with the same id planted in two bus
 already has an open one (the partial unique index `handoffs_one_open_per_session`), updates that
 row in the same statement: `count` plus one, and when the new hand-off ranks higher, the
 priority, reason, origin, intent, trace id, guidance and message replaced and `raised_at` set.
-**The rank** (amended 2026-11-25, shesha, Z3 (a)) is the priority, then the reason's class
-(`ReasonClass`: `safety` above a decision above a system reason), compared as a pair: at equal
-priority a `safety` or decision hand-off raises a system row (a red flag after a `turn_timeout`
-or a `not_covered_language` row is labelled and never filtered as "system"), and a lower priority
-never raises, whatever its class. The rank only ever rises, so a lower class never lowers the
-row. The status and the staff columns are never touched, so a claimed row stays claimed and
-shows the raise. `INSERT ... ON CONFLICT ... DO UPDATE` is atomic under concurrency: two hand-offs
-of one session in parallel give one row with `count` 2, never two rows and never an error.
+**The rank** (amended 2026-11-25, shesha, Z3 (a); unscreened class added 2026-11-30, zara's and
+noah's reviews of `m8/staff-unscreened`, applied as recommended, open for shesha) is the priority,
+then the reason's class (`ReasonClass`: `safety` above an unscreened reason above a decision above
+any other system reason), compared as a pair: at equal priority a `safety` hand-off raises any
+other row (a red flag after a `turn_timeout` or a `not_covered_language` row is labelled and never
+filtered as "system"), an unscreened one (`UNSCREENED_REASONS`, a message the red-flag screen may
+never have read) raises a decision or another system row, so its message replaces the screened one
+and the staff queue reads it as a possible emergency, and a decision never overwrites an
+unscreened row; a lower priority never raises, whatever its class. The rank only ever rises, so a
+lower class never lowers the row. The status and the staff columns are never touched, so a
+claimed row stays claimed and shows the raise. `INSERT ... ON CONFLICT ... DO UPDATE` is atomic
+under concurrency: two hand-offs of one session in parallel give one row with `count` 2, never two
+rows and never an error.
 **"Talk to a person"** (`PRESS_BUTTON`) is the same insert with an update that only records the
 first press (`pressed_at = coalesce(h.pressed_at, now())`, noah's PR 2 review): it returns the
 open row's id whatever made it and changes nothing else on it, so pressing twice, or in parallel,
@@ -227,30 +232,47 @@ class HandoffState:
 
 
 class ReasonClass(IntEnum):
-    """S17's tie-break at equal priority (amended 2026-11-25, shesha, Z3 (a)), least serious
-    first: a system reason (the system fell back, nobody decided), a decision (the model, the
-    router or the customer decided), `safety`. The classes are `tooleval.metrics`' two sets with
-    `safety` taken out of the decisions (tested); imported from there they would pull the eval
-    harness into the API."""
+    """S17's tie-break at equal priority (amended 2026-11-25, shesha, Z3 (a); `UNSCREENED` added
+    2026-11-30, open for shesha), least serious first: a system reason (the system fell back,
+    nobody decided), a decision (the model, the router or the customer decided), an unscreened
+    reason (a system reason whose message the red-flag screen may never have read), `safety`.
+    `SYSTEM` and `UNSCREENED` together are `tooleval.metrics.INFRASTRUCTURE_HANDOFF_REASONS`, and
+    `DECISION` and `SAFETY` its `DECISION_HANDOFF_REASONS` (tested); imported from there they
+    would pull the eval harness into the API."""
 
     SYSTEM = 0
     DECISION = 1
-    SAFETY = 2
+    UNSCREENED = 2
+    SAFETY = 3
 
 
 SAFETY_REASONS: Final[frozenset[HandoffReason]] = frozenset({HandoffReason.SAFETY})
+UNSCREENED_REASONS: Final[frozenset[HandoffReason]] = frozenset(
+    {
+        HandoffReason.GUARD_ERROR,
+        HandoffReason.GUARDS_NOT_CONFIGURED,
+        HandoffReason.NOT_COVERED_LANGUAGE,
+    }
+)
+"""System reasons whose message the red-flag screen may never have read: `guard_error` (the
+screen raised or timed out), `guards_not_configured` (no screen at all) and
+`not_covered_language` (a script nobody reviewed terms for). Above a decision at equal priority
+(module docstring), so a screened message never overwrites one; the staff queue reads each as a
+possible emergency (`staff.handoffs`)."""
 DECISION_REASONS: Final[frozenset[HandoffReason]] = frozenset(
     {HandoffReason.CUSTOMER_ASKED, HandoffReason.OTHER, HandoffReason.ROUTED}
 )
 """`tooleval.metrics.DECISION_HANDOFF_REASONS` but `safety`. Every other reason is a system one
 (`INFRASTRUCTURE_HANDOFF_REASONS`, tested), so a reason nobody sorted ranks lowest: it can never
-displace a decision or a `safety` row."""
+displace a decision, an unscreened or a `safety` row."""
 
 
 def reason_class(reason: HandoffReason) -> ReasonClass:
     """`reason`'s class (`ReasonClass`)."""
     if reason in SAFETY_REASONS:
         return ReasonClass.SAFETY
+    if reason in UNSCREENED_REASONS:
+        return ReasonClass.UNSCREENED
     if reason in DECISION_REASONS:
         return ReasonClass.DECISION
     return ReasonClass.SYSTEM
@@ -280,6 +302,7 @@ def reason_class_sql(reason: str) -> str:
         f" WHEN {reason} IN ({_quoted(reasons)}) THEN {rank.value}"
         for rank, reasons in (
             (ReasonClass.SAFETY, SAFETY_REASONS),
+            (ReasonClass.UNSCREENED, UNSCREENED_REASONS),
             (ReasonClass.DECISION, DECISION_REASONS),
         )
     )
@@ -296,7 +319,8 @@ def _rank_sql(row: str) -> str:
 
 
 RISES: Final = f"{_rank_sql('EXCLUDED')} > {_rank_sql('h')}"
-"""The new hand-off ranks above the open row (S17, amended 2026-11-25, Z3 (a)): a row comparison,
+"""The new hand-off ranks above the open row (S17, amended 2026-11-25, Z3 (a), and 2026-11-30, the
+unscreened class): a row comparison,
 the priority first and the reason's class only at equal priority (Postgres compares a row
 constructor's fields left to right, stopping at the first unequal pair)."""
 RAISED_COLUMNS: Final = (
