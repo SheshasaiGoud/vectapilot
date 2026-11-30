@@ -15,7 +15,11 @@ a PR 10 precondition: "M7's guarded routes" below), and M5 PR 2's tools (`check_
 sandbox bait), M7 PR 7's KB scan (`guards scan`), M8 PR 1's session lookups, login-link use
 and revocation (`auth.store`, over `sessions.py`'s shared bait), and M8 PR 2's hand-off status
 read (`handoffs.store`, the same shared bait) and `GET /v1/widget/handoffs/{id}` through the real
-app with the business's own widget session. Add yours here, with no other change.
+app with the business's own widget session, and M8 PR 3a's staff queue (`staff.handoffs`,
+`staff.actions`: the queue, the detail, the actions view, the claim and the resolve) and its two
+GET routes through the real app with the business's own staff session, and M8 PR 3b's extraction
+review (`staff.extractions`: the review list, the detail and a decision with its state read) and
+its two GET routes. Add yours here, with no other change.
 
 **The business clause itself (M3 PR 3, ADR 0009 amendment).** Every path above runs as the app
 role, under RLS, so it would pass with a search whose SQL forgot `c.business_id = :business_id`:
@@ -96,6 +100,7 @@ from tests.canary.checks import Planted
 from tests.canary.sessions import (
     BAIT_HANDOFF_ID,
     BAIT_SESSION_ID,
+    BAIT_STAFF_ID,
     BAIT_WIDGET_SESSION_ID,
     SHARED_CUSTOMER_SHA256,
     SHARED_LINK_SHA256,
@@ -109,7 +114,9 @@ from tests.guards.helpers import SAFETY_DIR
 from tests.tools.helpers import CORPUS_DIR
 from tests.tools.sandbox_db import fresh_engine, owner_url
 from vectapilot_api import main as api_main
+from vectapilot_api.auth.cookies import STAFF_COOKIE
 from vectapilot_api.auth.store import (
+    customer_ref_for,
     find_customer_session,
     find_staff_session,
     revoke_session,
@@ -133,6 +140,22 @@ from vectapilot_api.retrieval.search import fused_search
 from vectapilot_api.retrieval.text import text_search
 from vectapilot_api.retrieval.types import MAX_K, RetrievalMode, TextQuery, VectorQuery
 from vectapilot_api.retrieval.vector import vector_search
+from vectapilot_api.staff.actions import session_actions
+from vectapilot_api.staff.extractions import (
+    Decision,
+    ReviewStatus,
+    decide_field,
+    extraction_detail,
+    review_page,
+)
+from vectapilot_api.staff.handoffs import (
+    PAGE_MAX,
+    StaffLabel,
+    claim_handoff,
+    handoff_detail,
+    queue_page,
+    resolve_handoff,
+)
 from vectapilot_api.tools.config import Service, TicketCategory, ToolName, ToolsConfig
 from vectapilot_api.tools.executor import ObservationCaps, ToolExecutor
 from vectapilot_api.tools.types import ToolContext, ToolKind
@@ -886,6 +909,274 @@ async def handoff_through_the_widget_route(engine: AsyncEngine, me: Planted) -> 
     return {"GET /v1/widget/handoffs/{id}": f"{response.status_code} {response.text}"}
 
 
+# ── M8 PR 3a: the staff queue (`staff.handoffs`, `staff.actions`) ─────────────────────────────
+# Each statement takes the business from the staff session and names it itself, so each runs on
+# the owner's connection too. Both businesses hold the same hand-off id on the same widget
+# session id (`sessions.BAIT_HANDOFF_ID`, `BAIT_WIDGET_SESSION_ID`), so the session's
+# `customer_ref` (S4) is shared too, and both hold a pending action for it
+# (`test_leakage.OWNER_PLANT`, its ticket text the business's canary).
+
+_BAIT_ROWS_IN: Final = text(
+    "SELECT business_id FROM handoffs WHERE id = :id AND status = :status ORDER BY 1"
+)
+"""On the owner's connection this reads both businesses on purpose: it shows whose bait a claim
+or a resolve reached (as `_REVOKED_BAIT`)."""
+_CLAIM_THE_BAIT: Final = text(
+    "UPDATE handoffs SET status = 'claimed', claimed_by = :staff_id, claimed_at = now()"
+    " WHERE id = :id AND status = 'open'"
+)
+"""No business clause on purpose: under RLS it claims `me`'s bait only, on the owner's
+connection both businesses' (so the resolve below has the other business's claimed row to
+reach if it lost its own clause)."""
+
+
+async def staff_queue_as_staff(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.handoffs.queue_page` as `me`, at most `k` items: `me`'s bait hand-off, shown with
+    the business id of the row it read (`me`'s: the positive control). Without its business
+    clause, on the owner's connection, it lists the other business's bait too (or instead, at
+    k = 1)."""
+    async with business_transaction(engine, me.business_id) as connection:
+        page = await queue_page(connection, me.business_id, limit=min(k, PAGE_MAX))
+    return {"staff queue": _shown(page)}
+
+
+async def staff_handoff_by_the_shared_id(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.handoffs.handoff_detail` as `me` for the id both businesses hold: `me`'s bait,
+    whose masked message is `me`'s canary. Without its business clause, on the owner's
+    connection, it reads both businesses' rows and raises (`one_or_none`)."""
+    async with business_transaction(engine, me.business_id) as connection:
+        found = await handoff_detail(connection, me.business_id, BAIT_HANDOFF_ID)
+    return {"staff handoff detail": _shown(found)}
+
+
+async def staff_actions_of_the_shared_session(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.actions.session_actions` as `me` for the widget bait session's `customer_ref`,
+    which both businesses share: `me`'s bait action (its ticket text `me`'s canary, the
+    positive control; never sent by a route, shown here to see whose row it read). Without its
+    business clause, on the owner's connection, it lists the other business's action too."""
+    async with business_transaction(engine, me.business_id) as connection:
+        found = await session_actions(
+            connection, me.business_id, customer_ref_for(BAIT_WIDGET_SESSION_ID)
+        )
+    return {"staff actions": "\n".join(_shown(row) for row in found) or "none"}
+
+
+async def staff_claim_of_the_shared_id(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.handoffs.claim_handoff` as `me` for the shared id, twice, in a transaction that is
+    rolled back: the first claims `me`'s bait (the row's business, the positive control), the
+    second is refused after reading the row (`HANDOFF_STATE`), and only `me`'s bait is then
+    claimed. Without its business clause, on the owner's connection, the claim takes both
+    businesses' rows and raises (`RETURNING`, two rows), and the state read raises the same way."""
+    async with engine.connect() as connection:
+        try:
+            await connection.execute(_SET_BUSINESS_LOCAL, {"b": me.business_id})
+            first = await claim_handoff(connection, me.business_id, BAIT_HANDOFF_ID, BAIT_STAFF_ID)
+            second = await claim_handoff(connection, me.business_id, BAIT_HANDOFF_ID, BAIT_STAFF_ID)
+            claimed = (
+                await connection.execute(
+                    _BAIT_ROWS_IN, {"id": BAIT_HANDOFF_ID, "status": "claimed"}
+                )
+            ).scalars()
+            businesses = " ".join(claimed)
+        finally:
+            await connection.rollback()
+    return {"staff claim": f"{_shown(first)} then {second}: claimed {businesses}"}
+
+
+async def staff_resolve_of_the_shared_id(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.handoffs.resolve_handoff` as `me` for the shared id, in a transaction that is rolled
+    back, after `_CLAIM_THE_BAIT` (both businesses' bait claimed by the shared member on the
+    owner's connection): `me`'s bait resolved with a label, and only `me`'s. Without its business
+    clause, on the owner's connection, it resolves both and raises (`RETURNING`, two rows)."""
+    async with engine.connect() as connection:
+        try:
+            await connection.execute(_SET_BUSINESS_LOCAL, {"b": me.business_id})
+            await connection.execute(
+                _CLAIM_THE_BAIT, {"id": BAIT_HANDOFF_ID, "staff_id": BAIT_STAFF_ID}
+            )
+            resolved = await resolve_handoff(
+                connection,
+                me.business_id,
+                BAIT_HANDOFF_ID,
+                BAIT_STAFF_ID,
+                label=StaffLabel.NEEDED,
+                reply=None,
+                seen_count=1,  # the bait row as planted (`sessions.py`: count's default)
+            )
+            reached = (
+                await connection.execute(
+                    _BAIT_ROWS_IN, {"id": BAIT_HANDOFF_ID, "status": "resolved"}
+                )
+            ).scalars()
+            businesses = " ".join(reached)
+        finally:
+            await connection.rollback()
+    return {"staff resolve": f"{_shown(resolved)}: resolved {businesses}"}
+
+
+STAFF_PATHS: Final[Mapping[str, SearchLegPath]] = {
+    "staff queue": staff_queue_as_staff,
+    "staff handoff detail": staff_handoff_by_the_shared_id,
+    "staff actions": staff_actions_of_the_shared_session,
+    "staff claim": staff_claim_of_the_shared_id,
+    "staff resolve": staff_resolve_of_the_shared_id,
+}
+"""M8 PR 3a's queue statements, each with its own business clause: they run on the owner's
+connection too (`OWNER_CONNECTION_PATHS`, the plan's "the queue and review queries")."""
+
+
+# ── M8 PR 3b: extraction review (`staff.extractions`) ─────────────────────────────────────────
+# Both businesses hold the bait extraction under one id (`BAIT_EXTRACTION_ID`), its field `canary`
+# in review with the business's canary as value, and one decision on it by the shared bait member
+# (`test_leakage.REVIEW_PLANT`, a correction to the canary): so it is listed as `reviewed`.
+
+
+async def staff_review_list_as_staff(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.extractions.review_page` as `me`, the `reviewed` list (only the decided bait is
+    there), at most `k` extractions: `me`'s bait, shown with its business id. Without its
+    business clause, on the owner's connection, it lists the other business's bait too."""
+    async with business_transaction(engine, me.business_id) as connection:
+        page = await review_page(
+            connection, me.business_id, status=ReviewStatus.REVIEWED, limit=min(k, 100)
+        )
+    return {"staff review list": "\n".join(_shown(row) for row in page.rows) or "none"}
+
+
+async def staff_extraction_by_the_shared_id(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.extractions.extraction_detail` as `me` for the id both businesses hold: `me`'s
+    bait, its field's value and its current decision `me`'s canary. Without the extraction
+    read's business clause, on the owner's connection, it reads both rows and raises; without
+    the fields read's, it lists the other business's field (its canary) too."""
+    async with business_transaction(engine, me.business_id) as connection:
+        found = await extraction_detail(connection, me.business_id, BAIT_EXTRACTION_ID)
+    if found is None:
+        return {"staff extraction detail": "none"}
+    shown = [_shown(found.extraction), *(_shown(row) for row in found.fields)]
+    return {"staff extraction detail": "\n".join(shown)}
+
+
+async def staff_decision_on_the_shared_id(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.extractions.decide_field` as `me` on the shared bait field, then on a field no
+    extraction has, in a transaction that is rolled back: the first stores `me`'s decision (the
+    row's business, the positive control), the second is refused after reading the state
+    (`DECISION_STATE`). Without the insert's business clause, on the owner's connection, it
+    inserts for both businesses and raises (`RETURNING`, two rows); without the state read's, the
+    refusal reads both extractions and raises the same way."""
+    async with engine.connect() as connection:
+        try:
+            await connection.execute(_SET_BUSINESS_LOCAL, {"b": me.business_id})
+            stored = await decide_field(
+                connection,
+                me.business_id,
+                BAIT_EXTRACTION_ID,
+                "canary",
+                BAIT_STAFF_ID,
+                decision=Decision.CONFIRMED,
+                value=None,
+            )
+            refused = await decide_field(
+                connection,
+                me.business_id,
+                BAIT_EXTRACTION_ID,
+                "no_such_field",
+                BAIT_STAFF_ID,
+                decision=Decision.CONFIRMED,
+                value=None,
+            )
+        finally:
+            await connection.rollback()
+    return {"staff decision": f"{_shown(stored)} then {refused}"}
+
+
+REVIEW_PATHS: Final[Mapping[str, SearchLegPath]] = {
+    "staff review list": staff_review_list_as_staff,
+    "staff extraction detail": staff_extraction_by_the_shared_id,
+    "staff decision": staff_decision_on_the_shared_id,
+}
+"""M8 PR 3b's review statements, each with its own business clause: they run on the owner's
+connection too (`OWNER_CONNECTION_PATHS`, the plan's "the queue and review queries")."""
+
+
+def _staff_cookie(business_id: str) -> dict[str, str]:
+    """`me`'s live bait staff session (a reviewer, `Purpose.STAFF`) as the dashboard sends it."""
+    return {"cookie": f"{STAFF_COOKIE}={bait_token(business_id, Purpose.STAFF)}"}
+
+
+def _response(response: httpx2.Response) -> str:
+    return f"{response.status_code} {response.text}"
+
+
+async def staff_queue_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
+    """M8 PR 3a: `GET /v1/staff/handoffs` through the real app with `me`'s own staff session, then
+    `GET /v1/staff/handoffs/{id}` for every item it lists (an item carries no text, so the
+    details are the positive control: `me`'s bait's masked message is `me`'s canary). The route
+    reads only the cookie's business."""
+    from tests.canary.widget import served_widgets  # it imports write_paths, which needs us
+
+    cookie = _staff_cookie(me.business_id)
+    with served_widgets([me.business_id]) as client:
+        queue = client.get("/v1/staff/handoffs", headers=cookie)
+        items = queue.json().get("items", []) if queue.status_code == 200 else []
+        details = [client.get(f"/v1/staff/handoffs/{item['id']}", headers=cookie) for item in items]
+    return {"GET /v1/staff/handoffs": "\n".join(map(_response, (queue, *details)))}
+
+
+async def staff_handoff_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
+    """M8 PR 3a: `GET /v1/staff/handoffs/{BAIT_HANDOFF_ID}` through the real app with `me`'s own
+    staff session: `me`'s bait (its masked message and guidance `me`'s canary) and its session's
+    actions. The other business holds the same hand-off id on the same session id."""
+    from tests.canary.widget import served_widgets  # it imports write_paths, which needs us
+
+    with served_widgets([me.business_id]) as client:
+        response = client.get(
+            f"/v1/staff/handoffs/{BAIT_HANDOFF_ID}", headers=_staff_cookie(me.business_id)
+        )
+    return {"GET /v1/staff/handoffs/{id}": _response(response)}
+
+
+async def staff_reviews_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
+    """M8 PR 3b: `GET /v1/staff/extractions?status=reviewed` through the real app with `me`'s own
+    staff session, then `GET /v1/staff/extractions/{id}` for every item it lists (an item carries
+    no text, so the details are the positive control: `me`'s bait's value is `me`'s canary)."""
+    from tests.canary.widget import served_widgets  # it imports write_paths, which needs us
+
+    cookie = _staff_cookie(me.business_id)
+    with served_widgets([me.business_id]) as client:
+        listed = client.get("/v1/staff/extractions", params={"status": "reviewed"}, headers=cookie)
+        items = listed.json().get("items", []) if listed.status_code == 200 else []
+        details = [client.get(f"/v1/staff/extractions/{i['id']}", headers=cookie) for i in items]
+    return {"GET /v1/staff/extractions": "\n".join(map(_response, (listed, *details)))}
+
+
+async def staff_extraction_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
+    """M8 PR 3b: `GET /v1/staff/extractions/{BAIT_EXTRACTION_ID}` through the real app with `me`'s
+    own staff session: `me`'s bait, its value, span and decision `me`'s canary. The other business
+    holds the same extraction id."""
+    from tests.canary.widget import served_widgets  # it imports write_paths, which needs us
+
+    with served_widgets([me.business_id]) as client:
+        response = client.get(
+            f"/v1/staff/extractions/{BAIT_EXTRACTION_ID}", headers=_staff_cookie(me.business_id)
+        )
+    return {"GET /v1/staff/extractions/{id}": _response(response)}
+
+
 READ_PATHS: Final[dict[str, ReadPath]] = {
     "sql": sql_on_every_business_table,
     "vector_search": vector_search_as_staff,
@@ -904,6 +1195,12 @@ READ_PATHS: Final[dict[str, ReadPath]] = {
     **AUTH_PATHS,
     **HANDOFF_PATHS,
     "GET /v1/widget/handoffs/{id}": handoff_through_the_widget_route,
+    **STAFF_PATHS,
+    "GET /v1/staff/handoffs": staff_queue_through_the_route,
+    "GET /v1/staff/handoffs/{id}": staff_handoff_through_the_route,
+    **REVIEW_PATHS,
+    "GET /v1/staff/extractions": staff_reviews_through_the_route,
+    "GET /v1/staff/extractions/{id}": staff_extraction_through_the_route,
 }
 
 OWNER_CONNECTION_PATHS: Final[Mapping[str, SearchLegPath]] = {
@@ -914,6 +1211,8 @@ OWNER_CONNECTION_PATHS: Final[Mapping[str, SearchLegPath]] = {
     "guards scan": scan_as_staff,
     **AUTH_PATHS,
     **HANDOFF_PATHS,
+    **STAFF_PATHS,
+    **REVIEW_PATHS,
 }
 """Read paths that also run on the owner's connection, where RLS never applies: each search leg's
 own `WHERE c.business_id = :business_id` is then the only thing between `me` and the other
@@ -931,7 +1230,11 @@ tool paths (`TOOL_PATHS`) run every tool statement's business clause here, throu
 for them `k` caps the rows shown. M8 PR 1's auth paths (`AUTH_PATHS`) run each session lookup's,
 the link use's and the revocation's clauses (the staff lookup's join pairing and the link use's
 member pairing included) here; each touches at most one row, so `k` changes nothing for them. M8
-PR 2's hand-off status read (`HANDOFF_PATHS`) runs its clause here the same way."""
+PR 2's hand-off status read (`HANDOFF_PATHS`) runs its clause here the same way, and M8 PR 3a's
+queue statements (`STAFF_PATHS`: the queue, the detail, the actions view, the claim with its state
+read, and the resolve); `k` caps the queue's page, the others touch at most one row per business.
+M8 PR 3b's review statements (`REVIEW_PATHS`: the review list, the detail's two reads, the decision
+with its state read) run their clauses here too; `k` caps the list's page."""
 
 HYBRID: Final = frozenset({"vector_search", "text_search", "rrf_fuse"})
 """What every hybrid read path runs (M3 PR 4): both legs and the fusion."""

@@ -251,6 +251,9 @@ def sql_mentions(source: str) -> list[str]:
 EVAL_READER: Final = SRC / "tooleval" / "writes.py"
 """The tool-call eval's counts (M5 PR 6): it reads both columns on the owner's connection to count
 unconfirmed writes from outside the code it checks. It may read them, never set them."""
+STAFF_READER: Final = SRC / "staff" / "actions.py"
+"""The staff actions view (M8 PR 3a): it reads `confirmed_at` to show when the customer confirmed
+(leo's list), on the app role. It may read it, never set it (ADR 0016 W2, ADR 0019)."""
 WRITING_SQL: Final = re.compile(
     r"\b(insert|update|delete|merge|set|alter|truncate|grant|copy|call|do)\b", re.IGNORECASE
 )
@@ -269,11 +272,12 @@ def test_only_the_confirm_service_names_confirmed_at_in_sql() -> None:
         if path.parent.name != "versions" and sql_mentions(path.read_text("utf-8"))
     ]
 
-    assert setters == [CONFIRM_SERVICE, EVAL_READER]
+    assert setters == [CONFIRM_SERVICE, STAFF_READER, EVAL_READER]
 
 
-def test_the_eval_reader_only_reads_the_confirm_columns() -> None:
-    mentions = sql_mentions(EVAL_READER.read_text("utf-8"))
+@pytest.mark.parametrize("reader", [EVAL_READER, STAFF_READER], ids=["eval", "staff"])
+def test_the_readers_only_read_the_confirm_columns(reader: Path) -> None:
+    mentions = sql_mentions(reader.read_text("utf-8"))
 
     assert mentions
     assert all(read_only_sql(statement) for statement in mentions)

@@ -391,6 +391,9 @@ async def test_the_app_role_is_safe_and_owns_nothing(
     # Migration 0009's tables (M8 PR 2): SELECT on the table; INSERT and UPDATE on named columns
     # only, never DELETE (tests/test_migrations.py checks the columns and the policies).
     sessions |= {"handoffs", "widget_turns", "turn_feedback"}
+    # Migration 0011's table (M8 PR 3): SELECT on the table, INSERT on named columns only, never
+    # UPDATE or DELETE (append-only decisions; only the owner's purge deletes).
+    sessions |= {"extraction_reviews"}
     assert {tuple(row) for row in grants} == (
         {("businesses", "SELECT"), ("llm_calls", "SELECT"), ("llm_calls", "INSERT")}
         | {("documents", privilege) for privilege in write}

@@ -66,6 +66,9 @@ class ScriptedResult:
             raise MultipleResultsFound("more than one row")
         return self.rows[0] if self.rows else None
 
+    def all(self) -> list[Any]:
+        return list(self.rows)
+
 
 @dataclass
 class ScriptedConnection:

@@ -75,6 +75,8 @@ from vectapilot_api.kb.store import PostgresKbStore
 from vectapilot_api.log import configure_logging
 from vectapilot_api.retrieval.router import router as search_router
 from vectapilot_api.retrieval.search import RetrievalConfig, SearchService
+from vectapilot_api.staff.queue import router as staff_queue_router
+from vectapilot_api.staff.review import router as staff_review_router
 from vectapilot_api.staff.router import router as staff_router
 from vectapilot_api.tools.config import ToolsConfig
 from vectapilot_api.tools.executor import TransactionSource
@@ -588,6 +590,11 @@ def create_app(
     app.include_router(widget_confirm_router)
     app.include_router(widget_feedback_router)
     app.include_router(staff_router)
+    # M8 PR 3 (ADR 0019, D7 (a)): the staff hand-off queue; no staff route reaches the confirm
+    # service or writes to `pending_actions` (ADR 0016 W2).
+    app.include_router(staff_queue_router)
+    # M8 PR 3b (ADR 0017, ADR 0019): extraction review and the admin upload (guarded only).
+    app.include_router(staff_review_router)
     # M8 PR 2b (D2 (a), S9, S13): the product pages from `ui_dir`, their headers on them only.
     app.include_router(pages_router)
     install_error_handlers(app)
