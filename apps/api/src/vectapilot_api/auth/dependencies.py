@@ -12,6 +12,10 @@
   `Origin` equal to `public_origin` (absent is refused), `Sec-Fetch-Site: same-origin` when sent,
   and a body only as `application/json`. Origin is the control on a bodiless request (claim,
   logout); SameSite=Strict on the cookie is the other.
+- **`require_same_origin_pdf`** (M8 PR 3b: the one staff upload, `POST /v1/staff/extractions`):
+  the same Origin and Sec-Fetch-Site rules, and the request only as `application/pdf`, the raw
+  body the extraction reads. Like JSON, it is not a type a cross-site form can send without a
+  CORS preflight (only `text/plain`, a form and multipart can), which the API never answers.
 
 **Order and answers** (each a typed `{detail, error}` body that echoes nothing, with
 `Cache-Control: no-store`, S9). Before any of these, FastAPI refuses a JSON body it cannot decode
@@ -28,7 +32,7 @@ refusal writes nothing. Then:
    `session_store_unavailable` (S14), never a 500 and never a pass.
 4. A staff member whose role may not use the route → 403 `role_refused`.
 CSRF answers 403 `cross_site_refused` (Origin, Sec-Fetch-Site) and 415 `json_only` (a body that is
-not JSON).
+not JSON) or, on the upload, `pdf_only` (a request that is not one PDF).
 
 **Never logged** (S3): a token, its hash, a cookie or an `Authorization` value is never put in a
 log record or an exception message here. A 503 logs `session_lookup_unavailable` with the error's
@@ -75,6 +79,8 @@ ROLE_REFUSED: Final = "this staff role may not use this route"
 CROSS_SITE_REFUSED: Final = "this request must come from the API's own origin"
 JSON_ONLY: Final = "a request body must be application/json"
 JSON_MEDIA_TYPE: Final = "application/json"
+PDF_ONLY: Final = "this upload must be one application/pdf body"
+PDF_MEDIA_TYPE: Final = "application/pdf"
 LOOKUP_UNAVAILABLE: Final = "session_lookup_unavailable"
 """The warning a 503 logs, with `reason` (the error's class name) only."""
 
@@ -200,16 +206,16 @@ def _has_body(request: Request) -> bool:
     return "transfer-encoding" in request.headers or (length is not None and length != "0")
 
 
-def _is_json(request: Request) -> bool:
+def _media_type(request: Request) -> str | None:
+    """The one `Content-Type`'s media type, lower case (None: no header, or more than one)."""
     values = request.headers.getlist("content-type")
     if len(values) != 1:
-        return False
-    media_type = values[0].partition(";")[0].strip().lower()
-    return media_type == JSON_MEDIA_TYPE
+        return None
+    return values[0].partition(";")[0].strip().lower()
 
 
-async def require_same_origin(request: Request) -> None:
-    """S5's CSRF check for a non-GET staff route (module docstring)."""
+def _check_origin(request: Request) -> None:
+    """S5's Origin and Sec-Fetch-Site rules (module docstring)."""
     settings: Settings = request.app.state.settings
     origins = request.headers.getlist("origin")
     if settings.public_origin is None or origins != [settings.public_origin]:
@@ -217,5 +223,18 @@ async def require_same_origin(request: Request) -> None:
     fetch_site = request.headers.getlist("sec-fetch-site")
     if fetch_site and fetch_site != ["same-origin"]:
         raise _refused(status.HTTP_403_FORBIDDEN, "cross_site_refused", CROSS_SITE_REFUSED)
-    if _has_body(request) and not _is_json(request):
+
+
+async def require_same_origin(request: Request) -> None:
+    """S5's CSRF check for a non-GET staff route (module docstring)."""
+    _check_origin(request)
+    if _has_body(request) and _media_type(request) != JSON_MEDIA_TYPE:
         raise _refused(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "json_only", JSON_ONLY)
+
+
+async def require_same_origin_pdf(request: Request) -> None:
+    """S5's CSRF check for the staff upload (module docstring): `require_same_origin`'s Origin
+    rules, and the request only as `application/pdf`, with or without a body."""
+    _check_origin(request)
+    if _media_type(request) != PDF_MEDIA_TYPE:
+        raise _refused(status.HTTP_415_UNSUPPORTED_MEDIA_TYPE, "pdf_only", PDF_ONLY)

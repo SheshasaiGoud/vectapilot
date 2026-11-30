@@ -300,6 +300,11 @@ Planned: `scripts/`.
   Playwright and axe as dev-only packages (each install still needs a yes), the wrong-answer rate
   moved to M11 (a deviation from §6). M8 builds against M7's stand-in matchers: nothing waits on H1.
   PR 1 (`m8/sessions`): migration 0008, `auth/`, widget config, session and staff routes, owner CLI.
+  Merged: PR 0 plan, PR 1 sessions, PR 2 widget API (migration 0009), PR 4 widget UI (#90).
+  PR 3 (`m8/staff-api`, 2026-11-30): the staff hand-off queue (urgent and unscreened items never
+  hidden, `urgent_open`), claim and resolve with labels and `seen_count`, the read-only actions
+  view, extraction review (migration 0010 label rule, 0011 `extraction_reviews`, `withdrawn`),
+  the admin upload, `export-candidates` and `purge-handoffs`. Next: PR 5 staff UI, PR 6 close-out.
 
 ## Environment
 - Node **24 LTS** via nvm, pinned in `.nvmrc` (CI reads the same file). Node 22.11 is still

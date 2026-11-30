@@ -26,7 +26,14 @@ from tests.auth.fakes import (
     customer_row,
     staff_row,
 )
-from tests.auth.probes import ADMIN_PROBE, CSRF_PROBE, CUSTOMER_PROBE, REVIEWER_PROBE, probe_app
+from tests.auth.probes import (
+    ADMIN_PROBE,
+    CSRF_PDF_PROBE,
+    CSRF_PROBE,
+    CUSTOMER_PROBE,
+    REVIEWER_PROBE,
+    probe_app,
+)
 from tests.conftest import make_settings
 from vectapilot_api.auth.cookies import DEV_STAFF_COOKIE, STAFF_COOKIE
 from vectapilot_api.auth.dependencies import (
@@ -34,6 +41,7 @@ from vectapilot_api.auth.dependencies import (
     CROSS_SITE_REFUSED,
     JSON_ONLY,
     LOOKUP_UNAVAILABLE,
+    PDF_ONLY,
     ROLE_REFUSED,
     SESSION_STORE_UNAVAILABLE,
     UNAUTHORIZED,
@@ -438,6 +446,74 @@ def test_without_a_public_origin_nothing_passes() -> None:
     for probe in probe_with(make_settings(public_origin=None)):
         response = post(probe, {"origin": ORIGIN, "sec-fetch-site": "same-origin"})
         assert refused_as(response, 403, CROSS_SITE_REFUSED, "cross_site_refused")
+
+
+# ── M8 PR 3b: the upload's variant (require_same_origin_pdf) ─────────────────────────────────
+
+
+def post_pdf(probe: Probe, headers: dict[str, str], **kwargs: Any) -> httpx2.Response:
+    return probe.client.post(CSRF_PDF_PROBE, headers=headers, **kwargs)
+
+
+def test_the_upload_passes_from_the_apis_own_origin_as_a_pdf(probe: Probe) -> None:
+    pdf = {"origin": ORIGIN, "content-type": "application/pdf"}
+
+    assert post_pdf(probe, pdf, content=b"%PDF-1.4").json() == {"passed": True}
+    assert post_pdf(probe, {**pdf, "sec-fetch-site": "same-origin"}).status_code == 200
+    assert post_pdf(probe, {**pdf, "content-type": "Application/PDF; x=1"}).status_code == 200
+
+
+@pytest.mark.parametrize(
+    "headers",
+    [
+        pytest.param({}, id="no origin"),
+        pytest.param({"origin": "https://evil.example"}, id="another origin"),
+        pytest.param({"origin": ORIGIN, "sec-fetch-site": "cross-site"}, id="cross-site"),
+    ],
+)
+def test_the_upload_from_any_other_origin_is_a_403_whatever_its_type(
+    probe: Probe, headers: dict[str, str]
+) -> None:
+    response = post_pdf(probe, {**headers, "content-type": "application/pdf"}, content=b"%PDF")
+
+    assert refused_as(response, 403, CROSS_SITE_REFUSED, "cross_site_refused")
+
+
+@pytest.mark.parametrize(
+    ("content_type", "body"),
+    [
+        pytest.param("application/json", b"{}", id="json"),
+        pytest.param("text/plain", b"%PDF", id="text/plain"),
+        pytest.param("multipart/form-data; boundary=x", b"--x--", id="multipart"),
+        pytest.param("application/x-www-form-urlencoded", b"a=1", id="form"),
+        pytest.param(None, b"%PDF", id="no content type"),
+        pytest.param(None, b"", id="no content type and no body"),
+    ],
+)
+def test_the_upload_as_anything_but_one_pdf_is_a_415(
+    probe: Probe, content_type: str | None, body: bytes
+) -> None:
+    headers = {"origin": ORIGIN}
+    if content_type is not None:
+        headers["content-type"] = content_type
+
+    response = post_pdf(probe, headers, content=body)
+
+    assert refused_as(response, 415, PDF_ONLY, "pdf_only")
+
+
+def test_two_content_types_on_the_upload_are_a_415(probe: Probe) -> None:
+    response = probe.client.post(
+        CSRF_PDF_PROBE,
+        headers=[
+            ("origin", ORIGIN),
+            ("content-type", "application/pdf"),
+            ("content-type", "application/pdf"),
+        ],
+        content=b"%PDF",
+    )
+
+    assert refused_as(response, 415, PDF_ONLY, "pdf_only")
 
 
 # ── S3: never in a log line ──────────────────────────────────────────────────────────────────

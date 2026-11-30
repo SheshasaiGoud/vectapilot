@@ -14,8 +14,9 @@ escapes the app, "Exception in ASGI application" with `exc_info` (`uvicorn.error
 both as uvicorn does.
 
 **The two server lines PR 1 pinned as known gaps are hard assertions since PR 3:**
-- **G10-S1** (25 cases, one per route in `ESCAPES`: M7's 11, M8 PR 1's 6 session routes, PR 2a's
-  hand-off status, PR 2b's widget confirm and feedback and its 5 page routes): a forced exception
+- **G10-S1** (33 cases, one per route in `ESCAPES`: M7's 11, M8 PR 1's 6 session routes, PR 2a's
+  hand-off status, PR 2b's widget confirm and feedback and its 5 page routes, PR 3a's 4 queue
+  routes, PR 3b's 4 review and upload routes): a forced exception
   that escapes a route was
   written by the server's error line with its message, canary included. Decided 2026-11-16
   (shesha, D-error-line): the `uvicorn.error` record's `exception` is the exception's class name
@@ -65,6 +66,7 @@ from tests.agent.test_service import ALL, RETAIL, CannedAnswers, RecordingStore
 from tests.answer.apps import answer_service, gateway_for
 from tests.answer.providers import CitingProvider
 from tests.auth.fakes import (
+    OTHER_TOKEN,
     TOKEN,
     ScriptedConnection,
     ScriptedDatabase,
@@ -89,6 +91,16 @@ from tests.guards.helpers import sample_guard_dir, use_answer_key_selftest
 from tests.kb.test_routes import PARAMS as KB_PARAMS
 from tests.kb.test_routes import build_kb
 from tests.retrieval.standins import build_search, hit
+from tests.staff.rows import EXTRACTION_ID as STAFF_EXTRACTION_ID
+from tests.staff.rows import HANDOFF_ID as STAFF_HANDOFF_ID
+from tests.staff.rows import action_row as staff_action_row
+from tests.staff.rows import decision_row as staff_decision_row
+from tests.staff.rows import detail_row as staff_detail_row
+from tests.staff.rows import extraction_row as staff_extraction_row
+from tests.staff.rows import field_row as staff_field_row
+from tests.staff.rows import item_row as staff_item_row
+from tests.staff.rows import review_row as staff_review_row
+from tests.staff.rows import urgent_row
 from tests.tools.helpers import CORPUS_DIR, SANDBOX_DIR
 from tests.ui.helpers import SCRIPT_PATH, write_ui
 from tests.widget.guarded import HANDOFF_ID, stored_row
@@ -643,6 +655,170 @@ def staff_me(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) ->
     return Exchange(app, send, {"success": 200, "refusal": 401, "forced": 500}[kind], started)
 
 
+STAFF_ID_PATH: Final = f"/v1/staff/handoffs/{STAFF_HANDOFF_ID}"
+STAFF_COOKIE_HEADER: Final = {"cookie": f"{STAFF_COOKIE}={TOKEN}"}
+
+
+def staff_route(
+    kind: Kind,
+    settings: Settings,
+    found: list[Any],
+    send: Callable[[TestClient], httpx2.Response],
+    statuses: tuple[int, int],
+    then: tuple[list[Any], ...] = (),
+) -> Exchange:
+    """M8 PR 3a's queue routes: the staff lookup, then the route's statement (`found`, and on
+    success the statements `then` answers), or a forced exception from it that escapes (a store
+    error that is not a database or timeout error, as on every session route)."""
+    script: list[list[Any] | BaseException] = [[staff_row()]]
+    if kind == "forced":
+        script.append(RuntimeError(FORCED))
+    else:
+        script += [found, *(then if kind == "success" else ())]
+    app, started = session_app(settings, script)
+    success, refusal = statuses
+    status = {"success": success, "refusal": refusal, "forced": 500}[kind]
+    return Exchange(app, send, status, started)
+
+
+def staff_queue(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # The refusal: a cursor that is not one (the 422 echoes nothing; the access line has no query).
+    params = {"note": CANARY, **({"cursor": CANARY} if kind == "refusal" else {})}
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.get("/v1/staff/handoffs", params=params, headers=STAFF_COOKIE_HEADER)
+
+    return staff_route(kind, settings, [staff_item_row()], send, (200, 422), ([urgent_row()],))
+
+
+def staff_detail(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # The canary is the stored masked message and guidance (sent to staff, never logged), and the
+    # session's action is read after the hand-off; the refusal is an unknown id (the one 404).
+    stored = staff_detail_row(message_masked=CANARY, guidance_shown=[CANARY])
+    found = [] if kind == "refusal" else [stored]
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.get(STAFF_ID_PATH, params={"note": CANARY}, headers=STAFF_COOKIE_HEADER)
+
+    return staff_route(kind, settings, found, send, (200, 404), ([staff_action_row()],))
+
+
+def staff_claim(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    origin = {} if kind == "refusal" else SAME_ORIGIN  # no Origin: S5's 403
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.post(
+            f"{STAFF_ID_PATH}/claim",
+            params={"note": CANARY},
+            headers={**origin, **STAFF_COOKIE_HEADER},
+        )
+
+    return staff_route(kind, settings, [staff_item_row(status="claimed")], send, (200, 403))
+
+
+def staff_resolve(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # The canary is the staff reply (stored, never logged); the refusal a closed body naming one
+    # more field (the 422 echoes nothing).
+    body = {
+        "seen_count": 1,
+        "label": "needed",
+        "reply": CANARY,
+        **({"note": CANARY} if kind == "refusal" else {}),
+    }
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.post(
+            f"{STAFF_ID_PATH}/resolve",
+            json=body,
+            params={"note": CANARY},
+            headers={**SAME_ORIGIN, **STAFF_COOKIE_HEADER},
+        )
+
+    return staff_route(kind, settings, [staff_item_row(status="resolved")], send, (200, 422))
+
+
+# ── M8 PR 3b: extraction review and the admin upload ─────────────────────────────────────────
+
+REVIEW_PATH: Final = f"/v1/staff/extractions/{STAFF_EXTRACTION_ID}"
+
+
+def staff_reviews(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # The refusal: a cursor that is not one (the 422 echoes nothing; the access line has no query).
+    params = {"note": CANARY, **({"cursor": CANARY} if kind == "refusal" else {})}
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.get("/v1/staff/extractions", params=params, headers=STAFF_COOKIE_HEADER)
+
+    return staff_route(kind, settings, [staff_review_row()], send, (200, 422))
+
+
+def staff_extraction(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # The canary is a stored value and span (document text, sent to staff, never logged); the
+    # refusal an unknown id (the one 404).
+    found = [] if kind == "refusal" else [staff_extraction_row()]
+    fields = [staff_field_row(value=CANARY, span=CANARY[:40])]
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.get(REVIEW_PATH, params={"note": CANARY}, headers=STAFF_COOKIE_HEADER)
+
+    return staff_route(kind, settings, found, send, (200, 404), (fields,))
+
+
+def staff_decision(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # The canary is the corrected value (stored, never logged); the refusal a closed body naming
+    # one more field (the 422 echoes nothing).
+    value = CANARY[:200]
+    body = {"decision": "corrected", "value": value}
+    if kind == "refusal":
+        body["note"] = CANARY
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.post(
+            f"{REVIEW_PATH}/fields/pet_name/decisions",
+            json=body,
+            params={"note": CANARY},
+            headers={**SAME_ORIGIN, **STAFF_COOKIE_HEADER},
+        )
+
+    stored = [staff_decision_row(value=value)]
+    return staff_route(kind, settings, stored, send, (201, 422))
+
+
+def staff_upload(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # As `extractions` (the same PDF, model reply and stand-ins), through an admin's session of
+    # the business with the kind; the refusal is a body that is not a PDF (S5's 415, first).
+    answer = with_changes(
+        REFERRAL_ANSWER, patient_name=(f"Asha {MARK}", f"Patient name: Asha {MARK}")
+    )
+    provider = FakeProvider([reply(referral(), answer)])
+    store = ExtractionStore(error=RuntimeError(FORCED) if kind == "forced" else None)
+    app = create_app(settings, limiter=FakeLimiter(), matcher=LookupMatcher())
+    admin = staff_row(business_id=SUNRISE_ID, token_sha256=token_sha256(OTHER_TOKEN), role="admin")
+
+    def started(app: FastAPI) -> None:
+        app.state.database = ScriptedDatabase(ScriptedConnection([[admin]]))
+        app.state.extraction_service = ExtractionService(
+            FieldExtractor(gateway_on(provider)), route=accept_everything
+        )
+        app.state.extraction_store = store
+
+    def send(client: TestClient) -> httpx2.Response:
+        content_type = "text/plain" if kind == "refusal" else "application/pdf"
+        return client.post(
+            "/v1/staff/extractions",
+            content=EXTRACTION_PDF,
+            params={"kind": "referral_letter"},
+            headers={
+                **SAME_ORIGIN,
+                "cookie": f"{STAFF_COOKIE}={OTHER_TOKEN}",
+                "Content-Type": content_type,
+            },
+        )
+
+    status = {"success": 201, "refusal": 415, "forced": 500}[kind]
+    return Exchange(app, send, status, started)
+
+
 BEARER: Final = {"authorization": f"Bearer {TOKEN}"}
 
 
@@ -809,6 +985,14 @@ ROUTES: Final[dict[tuple[str, str], Builder]] = {
     ("POST", "/v1/staff/login"): staff_login,
     ("POST", "/v1/staff/logout"): staff_logout,
     ("GET", "/v1/staff/me"): staff_me,
+    ("GET", "/v1/staff/handoffs"): staff_queue,
+    ("GET", "/v1/staff/handoffs/{handoff_id}"): staff_detail,
+    ("POST", "/v1/staff/handoffs/{handoff_id}/claim"): staff_claim,
+    ("POST", "/v1/staff/handoffs/{handoff_id}/resolve"): staff_resolve,
+    ("GET", "/v1/staff/extractions"): staff_reviews,
+    ("GET", "/v1/staff/extractions/{extraction_id}"): staff_extraction,
+    ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"): staff_decision,
+    ("POST", "/v1/staff/extractions"): staff_upload,
     ("GET", "/widget/{business_id}"): page(f"/widget/{WIDGET_BUSINESS}", f"/widget/no-{MARK}"),
     ("GET", "/staff/"): page("/staff/", "/staff/", 405),
     ("GET", "/staff/{page}"): page("/staff/login", f"/staff/{MARK}"),
@@ -837,6 +1021,14 @@ ESCAPES: Final = frozenset(
         ("POST", "/v1/staff/login"),
         ("POST", "/v1/staff/logout"),
         ("GET", "/v1/staff/me"),
+        ("GET", "/v1/staff/handoffs"),
+        ("GET", "/v1/staff/handoffs/{handoff_id}"),
+        ("POST", "/v1/staff/handoffs/{handoff_id}/claim"),
+        ("POST", "/v1/staff/handoffs/{handoff_id}/resolve"),
+        ("GET", "/v1/staff/extractions"),
+        ("GET", "/v1/staff/extractions/{extraction_id}"),
+        ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"),
+        ("POST", "/v1/staff/extractions"),
         ("GET", "/widget/{business_id}"),
         ("GET", "/staff/"),
         ("GET", "/staff/{page}"),
@@ -845,8 +1037,9 @@ ESCAPES: Final = frozenset(
     }
 )
 """The routes whose forced exception escapes the app (a 500, written by the server's error line):
-25 of them (M7's 11, M8 PR 1's 6, PR 2a's hand-off status, PR 2b's widget confirm, feedback and 5
-page routes), so G10-S1 has 25 cases. `/readyz`
+33 of them (M7's 11, M8 PR 1's 6, PR 2a's hand-off status, PR 2b's widget confirm, feedback and 5
+page routes, PR 3a's 4 queue routes, PR 3b's 4 review and upload routes), so G10-S1 has 33
+cases. `/readyz`
 turns it into a failed check and `/v1/agent` into its `agent_error` hand-off. A session route
 turns only a database or timeout error into its typed 503; anything else escapes, as here. PR 2's
 message route and "talk to a person" turn a failed store into `queued: false` (S8, S14), so their
@@ -880,8 +1073,9 @@ def test_every_route_of_the_app_has_its_canary_paths(settings: Settings) -> None
     # is missing from the schema, and FastAPI wraps included routers so `app.routes` hides it.
     routers = [router for router in vars(main).values() if isinstance(router, APIRouter)]
     # health, kb, search, answer, actions, agent, extraction, widget, widget messages (PR 2a),
-    # widget confirm and widget feedback (PR 2b), staff, and the product pages (PR 2b)
-    assert len(routers) == 13
+    # widget confirm and widget feedback (PR 2b), staff, the product pages (PR 2b), the staff
+    # hand-off queue (PR 3a) and extraction review (PR 3b)
+    assert len(routers) == 15
     routes |= {
         (method, route.path)
         for router in routers
@@ -891,7 +1085,7 @@ def test_every_route_of_the_app_has_its_canary_paths(settings: Settings) -> None
     }
 
     assert routes == ROUTES.keys()
-    assert ROUTES.keys() >= ESCAPES and len(ESCAPES) == 25
+    assert ROUTES.keys() >= ESCAPES and len(ESCAPES) == 33
     # The startup self-test ran on the answer-key stand-in (the autouse fixture), not on H1.
     assert app.state.guard_selftest.status is SelftestStatus.PASSED
 

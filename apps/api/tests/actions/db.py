@@ -208,17 +208,28 @@ WAITING: Final = text(
 RACE_BUDGET_S: Final = 30.0
 """The write budget a race test gives its racing requests (patched in the test only), so they
 stay at the lock until `until_waiting` sees them: on a loaded CI runner under coverage the
-routes' own budgets (2-5 s) ran out first (PR 4's CI runs, 2026-11-25). Production unchanged."""
+second request can arrive seconds after the first, past the routes' own budgets (2-5 s).
+Production unchanged."""
 
 
 async def until_waiting(owner: AsyncEngine, n: int, *, timeout_s: float = 20.0) -> None:
     """Return once `n` app-role backends wait on a lock; fail after `timeout_s`, naming the most
-    waiters seen (it returns as soon as `n` wait)."""
+    waiters seen (it returns as soon as `n` wait).
+
+    Each read is its own transaction (the rollback below). Postgres takes its view of other
+    backends (`pg_stat_activity`) at the first read in a transaction and shows that same view
+    until the transaction ends, so a poll inside one transaction never sees a waiter that
+    arrives after its first read: on CI that froze it at 1 for the whole window (#91's run,
+    2026-11-30; `test_race_helpers.py` pins the fix)."""
     most = 0
     try:
         async with asyncio.timeout(timeout_s), owner.connect() as connection:
             # Polling on purpose: the waiters are other Postgres backends, no event to await.
-            while (seen := await connection.scalar(WAITING) or 0) < n:
+            while True:
+                seen = await connection.scalar(WAITING) or 0
+                await connection.rollback()  # a fresh view of the other backends next time
+                if seen >= n:
+                    return
                 most = max(most, seen)
                 await asyncio.sleep(0.02)
     except TimeoutError:

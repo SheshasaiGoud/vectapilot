@@ -48,6 +48,7 @@ from sqlalchemy.pool import NullPool
 
 from tests.actions.db import (
     CONFIRM_TRACE,
+    RACE_BUDGET_S,
     Bench,
     action_row,
     active_on,
@@ -65,6 +66,7 @@ from tests.actions.db import (
 from tests.conftest import integration
 from tests.tools.core import TRACE, config_for
 from tests.tools.sandbox_db import app_url, fingerprint, fresh_engine, owner_url
+from vectapilot_api.actions import confirm as confirm_module
 from vectapilot_api.actions.confirm import BrokenWrite, ConfirmService
 from vectapilot_api.actions.pending import PendingActionStore
 from vectapilot_api.actions.tokens import ConfirmToken, token_sha256
@@ -241,6 +243,16 @@ LOCK_THE_ACTION: Final = (
 )
 
 
+@pytest.fixture
+def race_budget(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Test-only (tests/actions/db.py's RACE_BUDGET_S, as #90's widget races): the confirm write
+    budget (its asyncio backstop and Postgres's lock_timeout both come from it) stays above
+    `until_waiting`'s window, so on a loaded machine a confirm cannot give up at the held lock
+    before the poll sees both waiters. Production keeps WRITE_TIMEOUT_S."""
+    monkeypatch.setattr(confirm_module, "WRITE_TIMEOUT_S", RACE_BUDGET_S)
+
+
+@pytest.mark.usefixtures("race_budget")
 async def test_concurrent_confirms_of_one_action_leave_one_booking(
     owner: AsyncEngine, paws: Bench
 ) -> None:
@@ -290,6 +302,7 @@ TAKE_THE_SLOT: Final = (
 )
 
 
+@pytest.mark.usefixtures("race_budget")
 async def test_two_actions_for_one_slot_confirmed_at_once_leave_one_booking(
     owner: AsyncEngine, paws: Bench
 ) -> None:
@@ -367,6 +380,7 @@ LOCK_THE_BOOKING: Final = (
 )
 
 
+@pytest.mark.usefixtures("race_budget")
 async def test_two_reschedules_of_one_booking_confirmed_at_once_move_it_once(
     owner: AsyncEngine, paws: Bench
 ) -> None:
@@ -388,6 +402,7 @@ async def test_two_reschedules_of_one_booking_confirmed_at_once_move_it_once(
     assert await written_by(owner, paws.business_id, loser_action) == 0
 
 
+@pytest.mark.usefixtures("race_budget")
 async def test_without_the_booking_lock_the_guarded_retire_still_moves_it_once(
     owner: AsyncEngine, paws: Bench, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -722,6 +737,7 @@ async def serializable_app() -> AsyncIterator[AsyncEngine]:
     await engine.dispose()
 
 
+@pytest.mark.usefixtures("race_budget")
 async def test_the_write_transaction_is_read_committed_whatever_the_default(
     owner: AsyncEngine, paws: Bench, serializable_app: AsyncEngine
 ) -> None:

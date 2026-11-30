@@ -33,6 +33,11 @@ hand-off id on it (`BAIT_HANDOFF_ID`, its masked message, guidance line and repl
 canary), and the same turn trace id (`BAIT_TRACE_ID`) with a rating. A hand-off read that lost its
 business clause reads both businesses' rows on the owner's connection (and raises), and a route
 that read across would show the other canary.
+
+**M8 PR 3a** reads the widget bait session's actions through its S4 `customer_ref`
+(`owner_session_params`' `widget_customer_ref`, the same in both businesses): the leakage suite
+plants one pending action under it per business (`test_leakage.OWNER_PLANT`, where its uproot
+order already removes `pending_actions` after the write rows).
 """
 
 import base64
@@ -44,7 +49,12 @@ from uuid import NAMESPACE_URL, uuid5
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from vectapilot_api.auth.store import SessionKind, insert_session, revoke_session
+from vectapilot_api.auth.store import (
+    SessionKind,
+    customer_ref_for,
+    insert_session,
+    revoke_session,
+)
 from vectapilot_api.auth.tokens import parse_token, token_sha256
 
 BAIT_SESSION_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-session")
@@ -146,6 +156,9 @@ OWNER_SESSION_PLANT: Final = (
 """What only the owner may plant (staff members, links, chosen ids, a past `created_at`)."""
 
 SESSION_UPROOT: Final = (
+    # M8 PR 3b (migration 0011): review decisions before the staff members they name (the
+    # extractions themselves go later, with their fields).
+    text("DELETE FROM extraction_reviews WHERE business_id = :b"),
     # M8 PR 2 (migration 0009): ratings, turns and hand-offs before the sessions they name.
     text("DELETE FROM turn_feedback WHERE business_id = :b"),
     text("DELETE FROM widget_turns WHERE business_id = :b"),
@@ -154,8 +167,8 @@ SESSION_UPROOT: Final = (
     text("DELETE FROM staff_login_links WHERE business_id = :b"),
     text("DELETE FROM staff_users WHERE business_id = :b"),
 )
-"""Children first (0009's tables reference `sessions` and `staff_users`; both of 0008's children
-reference `staff_users`), before the business itself."""
+"""Children first (0011's decisions and 0009's tables reference `staff_users`, 0009's `sessions`;
+both of 0008's children reference `staff_users`), before the business itself."""
 
 
 def owner_session_params(business_id: str) -> dict[str, Any]:
@@ -174,6 +187,7 @@ def owner_session_params(business_id: str) -> dict[str, Any]:
         "widget_sha256": bait_sha256(business_id, Purpose.WIDGET),
         "handoff_id": BAIT_HANDOFF_ID,
         "trace_id": BAIT_TRACE_ID,
+        "widget_customer_ref": customer_ref_for(BAIT_WIDGET_SESSION_ID),
     }
 
 

@@ -904,9 +904,10 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
 
 ## PR 3 — `m8/staff-api` (diego; ananya reviews extraction review, noah the labels and export, leo the actions view, zara the queue filters) · M · after PR 2, D14
 - **Migration M8-c `extraction_reviews`:** `(business_id, id, extraction_id, field, decision ∈
-  {confirmed, corrected, rejected}, value (only when corrected, ≤ 0007's bound), decided_by,
-  decided_at)`, append-only: the latest row per field wins and an undo is a new row
-  [proposal]. FK to `extraction_fields` with `ON DELETE CASCADE`, so the owner's purge still
+  {confirmed, corrected, rejected, withdrawn}, value (only when corrected, ≤ 0007's bound),
+  decided_by, decided_at)`, append-only: the latest row per field wins, a change of mind is a new
+  row, and an undo is a `withdrawn` row that makes the field undecided again [proposal; amended
+  2026-11-30, ananya's PR 3 review]. FK to `extraction_fields` with `ON DELETE CASCADE`, so the owner's purge still
   works; hidden when the parent extraction expires (0007's `EXISTS` pattern). SELECT and column
   INSERT only.
 - **Routes** (cookie and role, S5; S5's CSRF dependency on every non-GET route;
@@ -928,6 +929,14 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
   `guards/agent.py:552-563`) reads "Safety check could not run: treat as a possible emergency";
   any other urgent system item (today `safety_floor_off`) reads "Urgent: the automatic safety
   step did not clear this message". `system` still excludes them from precision.
+  **Tightened 2026-11-30 (zara's PR 3 review, applied as recommended; changes no Decided item;
+  shesha may object):** the system filter also never hides, at any priority, a reason whose
+  message the red-flag screen may never have read (`UNSCREENED_REASONS`: `guard_error`,
+  `guards_not_configured`, `not_covered_language`), and each carries a fixed reading at any
+  priority: `guard_error` and `guards_not_configured` read "Safety check could not run: treat as
+  a possible emergency", `not_covered_language` "The safety check could not read this language:
+  treat as a possible emergency". Example: a health business's high Telugu "chest pain" message,
+  or a non-health high `guard_error` while H1 is a stub. They stay `system: true`.
 - **Labels** [noah]: at resolve, a label is required on decision rows (`origin = turn`, reason in
   `DECISION_HANDOFF_REASONS`) and refused on system and button rows (the CHECK of PR 2). The
   metric, written now and computed in M11 (D10): "x needed of n labelled decision hand-offs with
@@ -941,8 +950,13 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
   (status <> 'resolved' OR origin <> 'turn' OR reason IN (<system reasons>) OR staff_label IS NOT
   NULL)`, so unlabelled resolved decision rows are provably 0; the resolve then checks the rule
   against the row in the same `UPDATE`, because a claimed row can still be raised.
+  **Open (noah's PR 3 review, Open question 10):** whether `unsure` is inside n, and whether the
+  unit of n is the hand-off row or the session. PR 3's data assumes neither reading: every label
+  (`unsure` included), the row's `count`, `raised_at`, `pressed_at` and `session_id` are stored, and
+  the export carries `count`, `raised` and `pressed`, so M11 can compute either.
 - **The actions view** [leo]: per pending action, only `tool`, a derived state (`pending`,
-  `expired`, `executed` or `failed`; expired is `expires_at <= now()` by the database clock, in
+  `expired`, `executed` or `failed`; expired is `expires_at <= clock_timestamp()` by the
+  database clock, as confirm's `LOCK_ACTION` (leo's PR 3 review), in
   the query), `created_at`, `expires_at`, `confirmed_at`, `finished_at`, `failure_reason`, the
   typed `result`, and the summary re-rendered by the tool's fixed template, with ticket text
   through S11's masking helper and rendered as text. Never `confirm_token_sha256` or raw
@@ -955,7 +969,16 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
   hashes the `doc_extraction` dataset's document files without printing them and leaves out any
   extraction whose `file_sha256` matches, reporting the count (no test-split leak into a future
   dataset). Its tests use a temporary fixture directory; agents never open that dataset's
-  `documents/`.
+  `documents/`. **(noah's PR 3 review)** Every line records the exclusion's own state
+  (`dataset_documents_hashed`, `dataset_versions` with each version's document count and its
+  `freeze.json` `slots_sha256` once frozen, `excluded_extractions`), and the CLI prints the number
+  hashed: today v0.1's slots are empty, so 0 are hashed and a line says so. The match is exact
+  bytes against `documents/` at export time only: any later import of candidates into a dataset
+  re-runs the hash check against the documents present then. Hand-off lines are **not** checked
+  against any held-out set (M4's intent rows, the red-team suite, support_qa's test split) and
+  carry `contamination_checked: false` [option (a), applied as recommended]: never copy them into
+  such a dataset without a contamination check; option (b), an excluding hash check, waits for the
+  first import.
 - **Purge:** `python -m vectapilot_api.staff purge-handoffs --business <id>` (owner role, by hand)
   NULLs the text columns of expired rows and keeps their metadata (S11).
 - **Tests:** canary (staff A against B's hand-offs, actions, extractions and decisions; the queue
@@ -968,6 +991,162 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
   label CHECK both ways; the export's refusals, provenance fields and hash exclusion; the purge
   keeps labels.
 - **Acceptance also shows:** the S13 diff-stat; `make check`; `make test-integration`, then 0005.
+- **Part 3a (built 2026-11-30, diego): the hand-off queue.** `staff/handoffs.py` (the queue,
+  detail, claim and resolve statements, the one system set, the two urgent readings, the label and
+  reply rules, the keyset cursor), `staff/actions.py` (the actions view), `staff/models.py`,
+  `staff/queue.py` (the four routes, `QUEUE_ROLES` joined into `ROUTE_ROLES`), migration 0010
+  (the optional CHECK); unit tests (`tests/staff/test_handoffs.py`, `test_actions.py`,
+  `test_queue.py`), the route inventory, the canary read paths (`STAFF_PATHS` in
+  `OWNER_CONNECTION_PATHS`, both GET routes in `READ_PATHS`, a pending action under the widget bait
+  session in `test_leakage.OWNER_PLANT`) with a clause red proof per statement and a no-Postgres
+  red proof per route, `tests/canary/test_staff_routes.py` and 0010's tests in
+  `tests/test_migrations.py`. Extraction review, the admin upload, the export and the purge are
+  part 3b; the extraction-review table then takes 0011. The integration tests (the canary read
+  paths and red proofs, `test_staff_routes.py`, 0010's and the store's migration tests, 0009's
+  round trip now stepping through 0010) are collected, not yet run.
+  - **Migration 0010** `handoffs_decision_label_at_resolve`: `CHECK (status <> 'resolved' OR
+    origin <> 'turn' OR reason IN (<system reasons>) OR staff_label IS NOT NULL)`; with 0009's
+    `LABEL_CHECK`, a resolved row has a label exactly when it is a decision a turn made. The
+    resolve checks the same rule against the row in its own `UPDATE` and answers a typed 422
+    first.
+  - **One classification:** `staff.handoffs.SYSTEM_REASONS` is derived from S17's
+    `reason_class` (its lowest class) and pinned equal to `INFRASTRUCTURE_HANDOFF_REASONS`, to
+    0009's and to 0010's copies.
+  - [proposal] The queue's default `status` is the working queue (`open` and `claimed`). The
+    `status` filter never hides an urgent item that is not resolved, and the `system` filter
+    never hides any urgent item (the plan's "visible under every `status` and `system` filter
+    combination", read literally). Order: urgent, high, normal, then `created_at`, then `id` (a
+    total order for keyset paging); a page holds 1-100 items (50 by default); the cursor is
+    opaque (`<rank>.<microseconds>.<id hex>`), a malformed one the one 422 `invalid_cursor`.
+    **Paging can miss an item raised to urgent, or created urgent, after page 1** (zara's PR 3
+    review: S17 keeps `created_at`, and urgent sorts first): every page carries `urgent_open`, the
+    business's unresolved urgent items, read in the same transaction after the page, ignoring the
+    cursor and both filters; PR 5 announces it and reloads from page 1 when it rises.
+  - [proposal] Each item carries `system`, `urgent_notice` (the two fixed readings, on urgent
+    system items only), `takes_label` and `takes_reply` (so PR 5 shows the label control on
+    decision rows only and the reply box only where the widget polls), and no customer text: the
+    masked message, the guidance and the reply are in the detail only.
+  - [proposal] Resolve is from `claimed`, by the member who claimed it (409 `not_claimed`
+    otherwise), **of the version the member read** (zara's PR 3 review): the body carries
+    `seen_count` (the item's `count`; 1 to 2^31 - 1, strict) and the `UPDATE` needs `count =
+    :seen_count`, so a tab opened before S17 raised or repeated the claimed row gets 409
+    `handoff_changed`, never a `not_needed` label on an emergency nobody read. A member disabled while holding claims leaves those rows claimed until they
+    expire; a release or reassign route (admin) is a follow-up after M8 (shesha, 2026-11-30).
+  - [proposal] The one reply (D7 (a)) is refused (422 `reply_not_shown`) on an urgent or `safety`
+    row, checked in the same `UPDATE`: the widget never polls those (D11), so nobody would read
+    it. A reply is 1-2,000 characters, not blank, with no control, format or unassigned character
+    but a line break, a tab, ZWNJ and ZWJ (Hindi and Telugu).
+  - [proposal] Each store call is bounded by `handoff_store_timeout_seconds` (no new setting); a
+    call that cannot run is 503 `handoff_store_unavailable`, logged as `staff_store_failed` with
+    the error's class name only. A row that changed between the resolve and the read that
+    explains it is 409 `handoff_changed`.
+  - [proposal] The actions view shows the session's newest 50 actions; its summary is None
+    whenever it cannot be rendered exactly by the template (no tool configuration, arguments that
+    no longer validate, a slot or booking gone, masking failed, a masked text over the template's
+    bound). A `reschedule` reads the session's booking whatever its status now (a confirmed one
+    retired it). No action id is sent (not in the plan's list).
+  - **Reviewer on an admin route:** part 3a has no admin route; `tests/staff/test_queue.py` pins
+    the admin set (empty) and checks every member of it, so part 3b's upload is checked the day it
+    is added; the dependency's 403 stays pinned on `ADMIN_PROBE`.
+- **Part 3b (built 2026-11-30, diego): extraction review, the admin upload, the export and the
+  purge.** Migration **0011** `extraction_reviews` (0010 is part 3a's CHECK), `staff/extractions.py`
+  (the list, the detail and the decision statements), `staff/review.py` (the four routes,
+  `REVIEW_ROLES` joined into `ROUTE_ROLES`), `auth.dependencies.require_same_origin_pdf`,
+  `staff/export.py` and `staff/purge.py` with the CLI's `export-candidates` and `purge-handoffs`;
+  unit tests (`tests/staff/test_extractions.py`, `test_review.py`, `test_export.py`,
+  `test_cli_export.py`, `test_purge.py`, the PDF check in `tests/auth/test_dependencies.py`), the
+  route inventory (19 session routes; the upload's PDF check), the log canary (33 escapes), the
+  canary read paths (`REVIEW_PATHS` in `OWNER_CONNECTION_PATHS`, both GET routes in `READ_PATHS`,
+  a decision per business in `test_leakage.REVIEW_PLANT`, a clause red proof per review statement
+  and a no-Postgres red proof per route), `tests/canary/test_staff_review_routes.py`,
+  `tests/staff/test_export_db.py` and 0011's tests in `tests/test_migrations.py` (0007's and
+  0008's round trips now step through 0011). The integration tests are collected, not yet run.
+  - **Migration 0011:** append-only decisions `(business_id, id, extraction_id, field, decision,
+    value, decided_by, decided_at)`; `value` exactly on `corrected` (≤ 200, 0007's bound);
+    `decided_at` is `clock_timestamp()` (two decisions in one transaction still order); FK to
+    `extraction_fields` `ON DELETE CASCADE` (M6's purge takes decisions with their fields) and to
+    `staff_users`, both pairing the business; RLS enabled and forced, `business_isolation`, a
+    restrictive `SELECT` policy `hidden_at_expiry` (0007's `EXISTS` on the parent extraction);
+    `SELECT` and `INSERT` on six named columns only (never `id` or `decided_at`).
+  - [proposal] A restrictive `INSERT` policy `decided_on_a_live_field`: the app role writes a
+    decision only on a field of a live extraction, and `confirmed` only on a field in `review`, by
+    the database's own rule; the route's `INSERT ... SELECT` carries the same conditions and so
+    inserts nothing instead.
+  - [proposal, amended 2026-11-30 by ananya's PR 3 review, applied as recommended; changes no
+    Decided item] Decisions: `confirmed` (the stored value, or its absence, is right; on a field
+    in review only, 409 `field_not_in_review` otherwise), `corrected` (with one line of plain text,
+    no space around it, no control, format or unassigned character but ZWNJ and ZWJ, and not the
+    stored value: 422 `correction_unchanged`), `rejected` (wrong, no value given) and `withdrawn`
+    (takes back the field's current decision; 409 `nothing_to_withdraw` without one).
+    `corrected` and `rejected` are taken on accepted and absent fields too, so a silent error found
+    in review (ADR 0017) is recorded, and the export names the field's stored status. 404
+    `field_not_found` for an unknown name; the latest by `decided_at`, then `id`, is current (none
+    when it is `withdrawn`); the detail shows the field's number of decisions beside it. The
+    list's counts stay over fields in review, each field's latest decision read through the
+    `extraction_reviews_latest` index (never a scan of the business's whole history per page). No
+    check of a corrected value against the field's own type yet (a date, an enum).
+  - [proposal] The list's `status`: `needs_review` (default; a field in review still undecided),
+    `reviewed` (every field in review decided) or `complete`; oldest first, keyset paging (1-100,
+    50 by default), an opaque cursor. Items carry counts only; the detail sends values and spans
+    as JSON strings (E7, S9) and never the file's hash.
+  - [proposal] Each review store call is bounded by `handoff_store_timeout_seconds` (no new
+    setting); failure is 503 `extraction_store_unavailable`, logged as `staff_store_failed` with
+    the class name only.
+  - **The upload** (admin): the session's business, M6's `find_kind` and `extract_and_store`, and
+    M7's `ExtractionGuard` (limits before the body, the document screen before the store, one
+    `guard` record). With `guard_routes = off` it is a 503 `document_scan_unavailable` before the
+    body is read: no unguarded branch (S6's rule, carried) [proposal]. S5's JSON-only rule cannot
+    hold for a PDF body, so the upload carries `require_same_origin_pdf` [proposal]: the same
+    Origin and Sec-Fetch-Site rules, and the request only as `application/pdf` (415 `pdf_only`),
+    which like JSON is not a type a cross-site form can send without a preflight. The route
+    inventory pins the PDF variant to that one route.
+  - **The export** (`export-candidates`): JSONL into `evals/reports/tmp/staff-candidates/<business>-
+    <UTC time>.jsonl`, a new file each run (never overwritten). `handoff_label` lines (labelled
+    hand-offs, masked message only, never guidance or reply, with `count`, `raised`, `pressed`,
+    `resolved_at` and `contamination_checked: false`) and `extraction_decision` lines (each
+    reviewed field's current decision unless `withdrawn`, the stored and decided values, the
+    field's stored status, `decided_at` and its number of decisions: the table keeps the history,
+    the export sends the current decision with its count); each with `business_id`,
+    `source_table`, `source_id`, `commit`, `uncommitted_changes`, `exported_at`, `synthetic: true`,
+    `labeller_role` and the exclusion's state. Every file under each version's `documents/` of `doc_extraction` is
+    hashed (never printed) and a decision whose extraction's `file_sha256` matches is left out and
+    counted. [proposal] The whole export is refused unless the business's corpus manifest says
+    `"synthetic": true` (every line says so), and also when the dataset folder is missing (no
+    exclusion, no export) or git names no commit; only rows inside retention are read.
+  - **The purge** (`purge-handoffs`, owner): NULLs `message_masked`, `guidance_shown` and `reply`
+    of the business's expired hand-offs, keeps label, reason, priority, origin, status and times.
+    [proposal] `replied_at` is NULLed with `reply`, because 0009's CHECK pairs them; keeping it
+    would need a migration that changes that CHECK (open for shesha).
+  - **Not covered against Postgres:** the admin upload has unit tests only (its stand-ins prove the
+    session's business reaches the guard, the service and the store, and a screen that cannot run
+    is the 503 with nothing stored); M6's own extraction write path stays the canary's `POST
+    /v1/extractions`.
+- **Review round (2026-11-30: ananya, noah, leo, zara read-only, then a mutation pass).** All
+  findings applied, none rejected:
+  - zara: `seen_count` on resolve; `urgent_open` beside every page; unscreened reasons never
+    hidden by the system filter and read as a possible emergency (needs_shesha, applied as
+    recommended); `guards_not_configured` reads like `guard_error`; a cursor walk against
+    Postgres under all 12 filter combinations.
+  - leo: the actions view's expiry by `clock_timestamp()`; the `pending_actions` scan matches a
+    schema prefix, quotes and row locks, plus two dynamic checks (only `ACTIONS` names the table
+    on any staff path; both businesses' pending actions identical around detail, claim and
+    resolve); a tools-configured canary test (a masked ticket summary, each slot read from its own
+    business) with a red proof for `SLOT`'s and `BOOKING_SLOT`'s business clauses.
+  - ananya: `withdrawn` and decisions on accepted and absent fields (both needs_shesha, applied as
+    recommended); the list's per-field latest read; `correction_unchanged`; the decision count on
+    export lines; the upload's screen-failure test.
+  - noah: the exclusion records itself; hand-off lines carry `count`, `raised`, `pressed`,
+    `resolved_at`, decision lines `decided_at`; `contamination_checked: false` (needs_shesha,
+    option (a)); the purge test compares every column but the purged four, on a row that was
+    claimed, raised and pressed. The metric's n is Open question 10.
+  - Mutation pass (90 of 103 non-equivalent mutants killed before): one unit probe per survivor,
+    each confirmed to kill its mutant (applied, run red, restored byte-identical): H05/H06 (the
+    queue's order and strict keyset), A04 (stored outcome before the clock), X09 (the review list's
+    strict keyset), A06/A12 (the newest 50 actions), A08 (a reschedule reads the session's own
+    booking), H18 (the reply rule's SQL equals D11's), H27 (`replied_at` exactly with a reply), X07
+    (`needs_review` while a field in review is undecided), R07 (a line separator inside a
+    corrected value), M04 (no control but a line break and a tab in a reply), Q06 (the store
+    bound is the setting).
 
 ## PR 4 — `m8/widget-ui` (sofia; zara reviews the hand-off and guidance states, leo the confirmation card) · L · starts after PR 1, merges after PR 2 · D2, D8, D9, D11
 - **Packaging** [D2 (i)]: one Next app, `apps/web`, with the product pages built for the API's
@@ -1465,8 +1644,10 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
 - **Login** [D4 (a)]: the page reads the fragment, POSTs JSON, then clears the fragment from the
   address bar. Nothing to type (3.3.8).
 - **Queue:** priority as text and shape, never colour alone; reason in plain words; a "system"
-  label and filter for non-urgent items only, and PR 3's wording for urgent system items (never
-  hidden, never plain "system"); a new urgent item announced (`aria-live="assertive"`) and counted
+  label and filter that never hides an urgent or an unscreened item, and PR 3's `urgent_notice`
+  wording wherever it is set (never hidden, never plain "system"); `urgent_open` announced and the
+  queue reloaded from its first page when it rises; resolve sends the item's `count` as
+  `seen_count` and reloads on 409 `handoff_changed` (PR 3's review); a new urgent item announced (`aria-live="assertive"`) and counted
   in the title, both with priority and count only, never message text (S18); counts only, never
   rates (S19); polling (P7). **Detail:** masked message, the guidance shown, intent, `count`, a
   copyable `trace_id`, the session's actions read-only (PR 3's projection); claim and resolve by
@@ -1513,7 +1694,8 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
 - **CSRF:** SameSite=Strict, Origin and JSON-only. sofia's extra custom header is dropped as
   redundant: a cross-site JSON request needs a preflight, which fails with CORS off.
 - **Extraction decisions:** sofia's append-only "latest wins" over diego's one immutable row per
-  field: an undo is a new row, the grant stays INSERT-only, and the export keeps the history.
+  field: an undo is a new row, the grant stays INSERT-only, and the table keeps the history (the
+  export sends the current decision with its count: amended 2026-11-30, ananya's PR 3 review).
 - **Labels:** set once at resolve, in the hand-off row (diego), over a labels table (sofia).
   "Answer was wrong" is dropped: answered turns are not stored under D6 (a).
 - **System hand-offs:** tooleval's existing sets over a new list (one classification).
@@ -1821,6 +2003,21 @@ changed a fix's form, the reason is given.
    route to the turn kinds PR 4 shows the control on (any other kind the one 404), once PR 4
    names them, so the stored ratings are the metric's population.
 
+10. **The escalation-precision metric's n** (noah's PR 3 review; M11 computes it, D10). (1) Is
+    `unsure` inside n? With 6 needed, 2 not_needed and 4 unsure: in n, 6 of 12 (Wilson 25.4 %–74.6
+    %); out of n, 6 of 8 (40.9 %–92.9 %). (2) Is the unit the hand-off row (a session can give
+    several labelled rows: after a resolve, its next hand-off opens a new row) or the session
+    (Wilson assumes independent trials)? Options: (a) n = needed + not_needed, `unsure` reported
+    beside it with a bound (x of n + unsure, as if every unsure were not_needed); the unit is the
+    row, distinct sessions reported beside n, and one row per session (the first) when a session
+    has more than one; (b) `unsure` inside n, the row as unit, sessions beside it; (c) decide in
+    M11. **Recommendation: (a)**, decided before M11. PR 3's data supports every option (PR 3's
+    "Labels" bullet).
+11. **Applied as recommended at PR 3's review, each changing no Decided item; object to revert:**
+    zara's unscreened reasons in the system filter (a tightening of PR 3's "non-urgent items
+    only"); ananya's `withdrawn` and decisions on accepted and absent fields; noah's
+    `contamination_checked: false` (option (a); (b) at the first import).
+
 ## Decided 2026-11-24 (shesha)
 Every decision as recommended ("Accept all"); D8 and D14 were asked and answered separately.
 "Decisions for shesha" above keeps the options and reasons. P1–P7 apply (no objection). The six
@@ -1866,6 +2063,18 @@ Open questions 7–9 (the PR 2 reviews), answered in chat; 1–6 stay open.
   the rate windows until M10).
 - **N5 (c), question 9:** deferred to M11 with the deviation recorded (Deviations); the feedback
   route is not limited yet, because PR 4 names no rated kinds.
+
+## Decided 2026-11-30 (shesha)
+Open questions 10 and 11 (the PR 3 reviews), and the stuck-claims note, answered in chat.
+- **Question 10 (a):** escalation precision's n = needed + not_needed, `unsure` reported beside it
+  with a bound; the hand-off row is the unit, distinct sessions reported beside n, and one row per
+  session (the first) when a session has more than one. M11 computes it.
+- **Question 11 ("Keep all three"):** zara's unscreened reasons in the system filter, ananya's
+  `withdrawn` and decisions on accepted and absent fields, and noah's `contamination_checked:
+  false` stay as built.
+- **Stuck claims (defer):** a member disabled while holding claims leaves those rows claimed (still
+  shown in the default queue) until they expire; a release or reassign route is a follow-up after
+  M8.
 
 ## Risks
 - **The real stack shows only hand-offs** (urgent `guard_error` for health businesses while M7's

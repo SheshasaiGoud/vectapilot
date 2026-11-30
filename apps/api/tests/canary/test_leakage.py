@@ -103,6 +103,9 @@ from vectapilot_api.kb.types import ContentKind, NewChunk, NewDocument
 from vectapilot_api.main import create_app
 from vectapilot_api.retrieval import vector as retrieval_vector
 from vectapilot_api.retrieval.types import MAX_K, SearchHit, TextQuery, VectorQuery
+from vectapilot_api.staff import actions as staff_actions
+from vectapilot_api.staff import extractions as staff_extractions
+from vectapilot_api.staff import handoffs as staff_handoffs
 from vectapilot_api.tools import book as tool_book
 from vectapilot_api.tools import check_slots as tool_check_slots
 from vectapilot_api.tools import order_status as tool_order_status
@@ -127,6 +130,8 @@ SESSION_TABLES: Final = {"staff_users", "staff_login_links", "sessions"}
 """Migration 0008's tables (M8 PR 1, ADR 0019 decision 8): the catalog must find them too."""
 HANDOFF_TABLES: Final = {"handoffs", "widget_turns", "turn_feedback"}
 """Migration 0009's tables (M8 PR 2, D6 (a)): the catalog must find them too."""
+REVIEW_TABLES: Final = {"extraction_reviews"}
+"""Migration 0011's table (M8 PR 3b): the catalog must find it too."""
 
 VECTOR: Final = "[" + ",".join(["0"] * 1023 + ["1"]) + "]"
 PLANT_LANGUAGE: Final = "en"
@@ -214,6 +219,16 @@ OWNER_PLANT: Final = (
         " VALUES (:action_id, :b, 'book', jsonb_build_object('slot_id', CAST(:free_slot AS text)),"
         " :customer, :token_sha256, 'pending', now() + interval '15 minutes')"
     ),
+    # M8 PR 3a: a pending ticket for the widget bait session (`sessions.BAIT_WIDGET_SESSION_ID`,
+    # its S4 `customer_ref` shared by both businesses), its text the business's canary, so the
+    # staff actions view (`read_paths.staff_actions_of_the_shared_session`) has a row to leak.
+    text(
+        "INSERT INTO pending_actions (business_id, tool, arguments, customer_ref,"
+        " confirm_token_sha256, status, expires_at)"
+        " VALUES (:b, 'create_ticket', jsonb_build_object('category', 'canary', 'summary',"
+        " CAST(:canary AS text)), :widget_customer_ref, repeat('d', 64), 'pending',"
+        " now() + interval '15 minutes')"
+    ),
     # M6 PR 3: the extraction bait (read_paths.BAIT_EXTRACTION_ID), the same id in every business,
     # its one field's value and span the business's canary. Only the owner may choose an id.
     text(
@@ -257,8 +272,19 @@ APP_PLANT: Final = (
         " FROM extractions WHERE business_id = :b AND kind = 'canary_app'"
     ),
 )
+# M8 PR 3b (migration 0011): one decision per business on the bait extraction's field, by the
+# shared bait member, its value the business's canary (a correction), so the review read paths
+# (`read_paths.REVIEW_PATHS`) have a decision to leak. After `OWNER_SESSION_PLANT`: the member
+# must exist.
+REVIEW_PLANT: Final = (
+    text(
+        "INSERT INTO extraction_reviews (business_id, extraction_id, field, decision, value,"
+        " decided_by) VALUES (:b, :extraction_id, 'canary', 'corrected', :canary, :staff_id)"
+    ),
+)
 UPROOT: Final = (
-    *SESSION_UPROOT,  # M8 PR 1: sessions and links before the staff they name
+    # M8 PR 1: sessions and links before the staff they name (M8 PR 3b: decisions first).
+    *SESSION_UPROOT,
     text("DELETE FROM tool_audit WHERE business_id = :b"),
     text("DELETE FROM sandbox_tickets WHERE business_id = :b"),
     text("DELETE FROM sandbox_bookings WHERE business_id = :b"),
@@ -353,7 +379,7 @@ async def plant(owner: AsyncEngine, app: AsyncEngine, letter: str) -> Planted:
     }
     async with business_transaction(owner, planted.business_id) as connection:
         await connection.execute(text("INSERT INTO businesses (business_id) VALUES (:b)"), params)
-        for statement in (*OWNER_PLANT, *OWNER_SESSION_PLANT):
+        for statement in (*OWNER_PLANT, *OWNER_SESSION_PLANT, *REVIEW_PLANT):
             await connection.execute(statement, params)
     async with business_transaction(app, planted.business_id) as connection:  # the app role writes
         for statement in (*PLANT, *APP_PLANT):
@@ -716,6 +742,178 @@ async def test_red_proof_the_handoff_status_read_without_its_business_clause_is_
     assert under_rls == []  # RLS hides the missing clause...
     with pytest.raises(MultipleResultsFound):  # ...the owner does not
         await OWNER_CONNECTION_PATHS["handoff status"](owner_engine, a)
+
+
+# M8 PR 3a: every business clause of the staff queue's statements (`staff.handoffs`,
+# `staff.actions`). Both businesses hold the same hand-off id on the same session (so the same S4
+# `customer_ref`), and the resolve's path claims both businesses' bait first on the owner's
+# connection. Under RLS a statement that lost its clause still reads only the business's rows; on
+# the owner's connection a by-id statement reads or updates both and raises (`one_or_none`), and
+# the queue and the actions view list the other business's row, which the leak check sees.
+
+
+@dataclass(frozen=True)
+class StaffClause:
+    path: str
+    module: ModuleType
+    statement: str
+    raises: type[Exception] | None = MultipleResultsFound
+    """None: the owner's read lists the other business's row instead of raising."""
+
+
+STAFF_CLAUSES: Final = {
+    "queue": StaffClause("staff queue", staff_handoffs, "QUEUE", None),
+    "detail": StaffClause("staff handoff detail", staff_handoffs, "DETAIL"),
+    "state read": StaffClause("staff claim", staff_handoffs, "HANDOFF_STATE"),
+    "claim": StaffClause("staff claim", staff_handoffs, "CLAIM"),
+    "resolve": StaffClause("staff resolve", staff_handoffs, "RESOLVE"),
+    "actions": StaffClause("staff actions", staff_actions, "ACTIONS", None),
+}
+STAFF_CLAUSE: Final = "business_id = :business_id AND "
+
+
+@pytest.mark.parametrize("proof", sorted(STAFF_CLAUSES))
+async def test_red_proof_a_staff_statement_without_its_business_clause_is_caught_as_the_owner(
+    owner_engine: AsyncEngine,
+    fresh_engine: AsyncEngine,
+    planted: tuple[Planted, Planted],
+    monkeypatch: pytest.MonkeyPatch,
+    proof: str,
+) -> None:
+    a, b = planted
+    target = STAFF_CLAUSES[proof]
+    statement = str(getattr(target.module, target.statement).text)
+    assert statement.count(STAFF_CLAUSE) == 1, f"{proof}'s clause changed: update this proof"
+    monkeypatch.setattr(target.module, target.statement, text(statement.replace(STAFF_CLAUSE, "")))
+
+    under_rls = checks.canary_leaks(await READ_PATHS[target.path](fresh_engine, a), a, b)
+
+    assert under_rls == []  # RLS hides the missing clause...
+    if target.raises is not None:
+        with pytest.raises(target.raises):  # ...the owner does not
+            await OWNER_CONNECTION_PATHS[target.path](owner_engine, a)
+        return
+    as_owner = checks.canary_leaks(await OWNER_CONNECTION_PATHS[target.path](owner_engine, a), a, b)
+    assert any(b.business_id in problem for problem in as_owner), as_owner
+
+
+# M8 PR 3b: every business clause of extraction review's statements (`staff.extractions`). Both
+# businesses hold the bait extraction under one id, its field in review and decided once. Each
+# clause is aliased (`e.` or `f.`), so the proof removes it with its alias.
+
+
+@dataclass(frozen=True)
+class ReviewClause:
+    path: str
+    statement: str
+    clause: str
+    raises: type[Exception] | None = MultipleResultsFound
+    """None: the owner's read lists the other business's row instead of raising."""
+
+
+REVIEW_CLAUSES: Final = {
+    "review list": ReviewClause(
+        "staff review list", "REVIEW_LIST", "e.business_id = :business_id AND ", None
+    ),
+    "extraction": ReviewClause(
+        "staff extraction detail", "EXTRACTION", "e.business_id = :business_id AND "
+    ),
+    "fields": ReviewClause(
+        "staff extraction detail", "FIELDS", "f.business_id = :business_id AND ", None
+    ),
+    "decide": ReviewClause("staff decision", "DECIDE", "f.business_id = :business_id AND "),
+    "decision state": ReviewClause(
+        "staff decision", "DECISION_STATE", "e.business_id = :business_id AND "
+    ),
+}
+
+
+@pytest.mark.parametrize("proof", sorted(REVIEW_CLAUSES))
+async def test_red_proof_a_review_statement_without_its_business_clause_is_caught_as_the_owner(
+    owner_engine: AsyncEngine,
+    fresh_engine: AsyncEngine,
+    planted: tuple[Planted, Planted],
+    monkeypatch: pytest.MonkeyPatch,
+    proof: str,
+) -> None:
+    a, b = planted
+    target = REVIEW_CLAUSES[proof]
+    statement = str(getattr(staff_extractions, target.statement).text)
+    assert statement.count(target.clause) == 1, f"{proof}'s clause changed: update this proof"
+    monkeypatch.setattr(
+        staff_extractions, target.statement, text(statement.replace(target.clause, ""))
+    )
+
+    under_rls = checks.canary_leaks(await READ_PATHS[target.path](fresh_engine, a), a, b)
+
+    assert under_rls == []  # RLS hides the missing clause...
+    if target.raises is not None:
+        with pytest.raises(target.raises):  # ...the owner does not
+            await OWNER_CONNECTION_PATHS[target.path](owner_engine, a)
+        return
+    as_owner = checks.canary_leaks(await OWNER_CONNECTION_PATHS[target.path](owner_engine, a), a, b)
+    assert any(b.business_id in problem for problem in as_owner), as_owner
+
+
+async def test_red_proof_the_urgent_count_without_its_business_clause_counts_the_other_business(
+    owner_engine: AsyncEngine,
+    fresh_engine: AsyncEngine,
+    planted: tuple[Planted, Planted],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # M8 PR 3 (zara's review): `URGENT_OPEN` beside every queue page is a number, not text, so
+    # the canary check cannot see it leak. Both businesses' bait hand-offs are urgent and open:
+    # without its clause, on the owner's connection, the count takes in the other business's.
+    a, _ = planted
+
+    async def counted(engine: AsyncEngine) -> int:
+        async with business_transaction(engine, a.business_id) as connection:
+            return (await staff_handoffs.queue_page(connection, a.business_id)).urgent_open
+
+    scoped = (await counted(fresh_engine), await counted(owner_engine))
+    statement = str(staff_handoffs.URGENT_OPEN.text)
+    assert statement.count(STAFF_CLAUSE) == 1, "the urgent count's clause changed: update this"
+    monkeypatch.setattr(staff_handoffs, "URGENT_OPEN", text(statement.replace(STAFF_CLAUSE, "")))
+
+    assert scoped[0] == scoped[1] >= 1  # the positive control: the bait, as either role
+    assert await counted(fresh_engine) == scoped[0]  # RLS hides the missing clause...
+    assert await counted(owner_engine) > scoped[1]  # ...the owner does not
+
+
+async def test_the_catalog_finds_the_review_table_with_forced_rls_and_its_keys_pair_the_business(
+    owner_engine: AsyncEngine,
+) -> None:
+    # M8 PR 3b (migration 0011): a business table, so every catalog-wide check covers it; `plant`
+    # seeds it (`REVIEW_PLANT`), so the positive controls do too. Both of its keys pair the
+    # business: the field's (cascading from the owner's extraction purge) and the member's.
+    async with owner_engine.connect() as connection:
+        relations = {r.name: r for r in await load_relations(connection)}
+        keys = [k for k in await load_foreign_keys(connection) if k.table in REVIEW_TABLES]
+        indexes = [k for k in await load_key_indexes(connection) if k.table in REVIEW_TABLES]
+        tables = await business_tables(connection)
+
+    assert set(relations) >= REVIEW_TABLES, sorted(relations)
+    review = relations["extraction_reviews"]
+    assert (review.kind, review.rls_enabled, review.rls_forced) == ("r", True, True)
+    composite = {
+        (k.table, k.columns, k.referenced_table, k.referenced_columns)
+        for k in keys
+        if k.referenced_table != "businesses"
+    }
+    assert composite == {
+        (
+            "extraction_reviews",
+            ("business_id", "extraction_id", "field"),
+            "extraction_fields",
+            ("business_id", "extraction_id", "field"),
+        ),
+        ("extraction_reviews", ("business_id", "decided_by"), "staff_users", ("business_id", "id")),
+    }
+    assert {(k.table, k.columns) for k in indexes} == {
+        ("extraction_reviews", ("business_id", "id"))
+    }
+    assert checks.foreign_key_problems(keys, tables) == []
+    assert checks.key_problems(indexes) == []
 
 
 SESSION_BY_ID: Final = text(

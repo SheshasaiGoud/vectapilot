@@ -29,7 +29,7 @@ from scripts.canary_gate import (
     suite_counts,
     summary,
 )
-from tests.auth.fakes import ScriptedResult
+from tests.auth.fakes import ScriptedResult, staff_row
 from tests.canary.checks import (
     ForeignKey,
     KeyIndex,
@@ -56,6 +56,8 @@ from tests.canary.read_paths import (
     OWNER_CONNECTION_PATHS,
     PENDING_HAND_WRITE,
     READ_PATHS,
+    REVIEW_PATHS,
+    STAFF_PATHS,
     TOOL_PATHS,
     answer_through_the_api,
     answer_through_the_api_hybrid,
@@ -71,12 +73,17 @@ from tests.canary.read_paths import (
     search_through_the_api_hybrid,
     search_through_the_guarded_api,
     search_through_the_guarded_api_hybrid,
+    staff_extraction_through_the_route,
+    staff_handoff_through_the_route,
+    staff_queue_through_the_route,
+    staff_reviews_through_the_route,
 )
 from tests.canary.sessions import BAIT_HANDOFF_ID, BAIT_WIDGET_SESSION_ID
 from tests.canary.write_paths import WRITE_NEEDS_HAND_WRITE, WRITE_PATHS
 from tests.conftest import make_settings
 from tests.retrieval.standins import FakeDatabase, StandInFuse, hit
-from vectapilot_api.auth.store import CUSTOMER_SESSION
+from tests.staff.rows import action_row, detail_row, extraction_row, field_row, review_row
+from vectapilot_api.auth.store import CUSTOMER_SESSION, STAFF_SESSION, customer_ref_for
 from vectapilot_api.config import Settings
 from vectapilot_api.db import Database
 from vectapilot_api.embeddings.fake import fake_vector
@@ -86,6 +93,9 @@ from vectapilot_api.kb.service import KbService
 from vectapilot_api.kb.types import ReindexResult
 from vectapilot_api.main import create_app
 from vectapilot_api.retrieval.types import SearchHit, TextQuery, VectorQuery
+from vectapilot_api.staff.actions import ACTIONS
+from vectapilot_api.staff.extractions import EXTRACTION, FIELDS, REVIEW_LIST
+from vectapilot_api.staff.handoffs import DETAIL, QUEUE, URGENT_OPEN
 
 PRINTED: Final = "(business_id = NULLIF(current_setting('app.business_id'::text, true), ''::text))"
 """How Postgres prints ADR 0009's policy back (`pg_get_expr`): parenthesised, NULLIF upper-case."""
@@ -392,6 +402,8 @@ def test_every_search_leg_also_runs_on_the_owners_connection() -> None:
     # M7 PR 7 added the KB scan (`guards scan`): its statement's own business clause.
     # M8 PR 1 added the session lookups, the login-link use and the revocation (`auth.store`).
     # M8 PR 2 added the hand-off status read (`handoffs.store`).
+    # M8 PR 3a added the staff queue's statements (`staff.handoffs`, `staff.actions`).
+    # M8 PR 3b added extraction review's statements (`staff.extractions`).
     legs = {name for name in READ_PATHS if name != "sql" and not API_ROUTE.match(name)}
     assert (
         legs
@@ -404,6 +416,8 @@ def test_every_search_leg_also_runs_on_the_owners_connection() -> None:
             "guards scan",
             *AUTH_PATHS,
             *HANDOFF_PATHS,
+            *STAFF_PATHS,
+            *REVIEW_PATHS,
         }
     )
     assert set(TOOL_PATHS) == {
@@ -419,6 +433,14 @@ def test_every_search_leg_also_runs_on_the_owners_connection() -> None:
         "auth revoke session",
     }
     assert set(HANDOFF_PATHS) == {"handoff status"}
+    assert set(STAFF_PATHS) == {
+        "staff queue",
+        "staff handoff detail",
+        "staff actions",
+        "staff claim",
+        "staff resolve",
+    }
+    assert set(REVIEW_PATHS) == {"staff review list", "staff extraction detail", "staff decision"}
     # The very read path the app role runs, not a copy that could drift from it.
     assert all(OWNER_CONNECTION_PATHS[name] is READ_PATHS[name] for name in legs)
 
@@ -914,10 +936,15 @@ def test_the_bait_word_is_rare_and_part_of_the_bait() -> None:
 def test_every_api_read_path_has_the_leaking_search_red_proof() -> None:
     # M3 PR 4's hybrid routes are in API_READ_PATHS, so the red proof above runs on them, with
     # each leg they run leaking in turn (LEAKS). M8 PR 2's widget route runs no search: its red
-    # proof is a leaking hand-off read (`test_red_proof_the_widget_route_shows_a_leaking_read`).
+    # proof is a leaking hand-off read (`test_red_proof_the_widget_route_shows_a_leaking_read`),
+    # and M8 PR 3a's staff routes' a leaking queue read
+    # (`test_red_proof_the_staff_routes_show_a_leaking_read`).
     routes = {READ_PATHS[name] for name in READ_PATHS if API_ROUTE.match(name)}
-    assert routes == set(API_READ_PATHS) | set(WIDGET_API_READ_PATHS)
+    staff = set(STAFF_API_READ_PATHS) | set(REVIEW_API_READ_PATHS)
+    assert routes == set(API_READ_PATHS) | set(WIDGET_API_READ_PATHS) | staff
     assert not set(API_READ_PATHS) & set(WIDGET_API_READ_PATHS)
+    assert not (set(API_READ_PATHS) | set(WIDGET_API_READ_PATHS)) & staff
+    assert not set(STAFF_API_READ_PATHS) & set(REVIEW_API_READ_PATHS)
     legs = {"vector_search": "vector", "text_search": "text"}
     expected = {
         (READ_PATHS[name], legs[stub])
@@ -1018,6 +1045,95 @@ async def test_red_proof_the_widget_route_shows_a_leaking_read(
     monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
 
     outputs = await handoff_through_the_widget_route(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) != []
+
+
+STAFF_API_READ_PATHS: Final[list[ApiReadPath]] = [
+    staff_queue_through_the_route,
+    staff_handoff_through_the_route,
+]
+"""M8 PR 3a: `GET /v1/staff/handoffs` (with each listed item's detail) and `GET
+/v1/staff/handoffs/{id}` through the real app with the business's own staff session. They run no
+search, so their red proof is a leaking queue read, not a leaking leg."""
+
+
+class StaffReads:
+    """The staff lookup and the queue's reads without Postgres: the asking business's own bait
+    staff session for any cookie, one queue item (`BAIT_HANDOFF_ID`) and the urgent count beside
+    it, and that hand-off's detail,
+    whose masked message and guidance are `shown[business]`'s canary, with one action. A correct
+    store reads the asking business's; a leaking one is told to answer with the other's."""
+
+    def __init__(self, shown: Mapping[str, Planted]) -> None:
+        self.shown = shown
+        self.read: list[tuple[str, Mapping[str, Any]]] = []
+
+    @asynccontextmanager
+    async def business_transaction(self, business_id: str) -> AsyncIterator[AsyncConnection]:
+        reads = self
+
+        class Connection:
+            async def execute(self, statement: Any, params: Mapping[str, Any]) -> ScriptedResult:
+                reads.read.append((statement.text, dict(params)))
+                planted = reads.shown[business_id]
+                if statement.text == STAFF_SESSION.text:
+                    session = staff_row(
+                        business_id=business_id, token_sha256=params["token_sha256"]
+                    )
+                    return ScriptedResult([session])
+                if statement.text in (QUEUE.text, DETAIL.text):
+                    row = detail_row(
+                        business_id=planted.business_id,
+                        id=BAIT_HANDOFF_ID,
+                        session_id=BAIT_WIDGET_SESSION_ID,
+                        priority="urgent",
+                        reason="safety",
+                        message_masked=planted.canary,
+                        guidance_shown=[planted.canary],
+                    )
+                    return ScriptedResult([row])
+                if statement.text == URGENT_OPEN.text:  # a count, never text (zara's PR 3)
+                    return ScriptedResult([SimpleNamespace(urgent_open=1)])
+                assert statement.text == ACTIONS.text, statement.text
+                return ScriptedResult([action_row(business_id=planted.business_id)])
+
+        yield cast(AsyncConnection, Connection())
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", STAFF_API_READ_PATHS)
+async def test_the_staff_routes_over_a_correct_read_pass_the_leak_check(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    reads = StaffReads({A.business_id: A, B.business_id: B})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) == []
+    [shown] = outputs.values()
+    assert shown.startswith("200 ") and A.canary in shown  # the positive control
+    # Every statement under the cookie's business, and the actions by the session's S4 ref.
+    assert {params.get("business_id") for _, params in reads.read} == {A.business_id}
+    [actions] = [params for statement, params in reads.read if statement == ACTIONS.text]
+    assert actions["customer_ref"] == customer_ref_for(BAIT_WIDGET_SESSION_ID)
+    assert "confirm_token" not in shown and "arguments" not in shown
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", STAFF_API_READ_PATHS)
+async def test_red_proof_the_staff_routes_show_a_leaking_read(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    # A queue or detail read that lost its business clause where RLS cannot help would answer
+    # with the other business's bait (one hand-off id in both): the check sees it in the output.
+    reads = StaffReads({A.business_id: B, B.business_id: A})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
 
     assert canary_leaks(outputs, A, B) != []
 
@@ -1186,3 +1302,83 @@ def test_the_gate_script_exit_codes(tmp_path: Path, capsys: pytest.CaptureFixtur
     capsys.readouterr()
     assert main(["gate", str(flaky)]) == 1
     assert "xfail that is not a pending [HAND-WRITE] mark" in capsys.readouterr().err
+
+
+REVIEW_API_READ_PATHS: Final[list[ApiReadPath]] = [
+    staff_reviews_through_the_route,
+    staff_extraction_through_the_route,
+]
+"""M8 PR 3b: `GET /v1/staff/extractions` (with each listed item's detail) and `GET
+/v1/staff/extractions/{id}` through the real app with the business's own staff session. They run
+no search, so their red proof is a leaking review read, not a leaking leg."""
+
+
+class ReviewReads:
+    """The staff lookup and extraction review's reads without Postgres: the asking business's own
+    bait staff session for any cookie, one listed extraction, and its detail, whose field value
+    and span are `shown[business]`'s canary. A correct store reads the asking business's; a
+    leaking one is told to answer with the other's."""
+
+    def __init__(self, shown: Mapping[str, Planted]) -> None:
+        self.shown = shown
+        self.read: list[tuple[str, Mapping[str, Any]]] = []
+
+    @asynccontextmanager
+    async def business_transaction(self, business_id: str) -> AsyncIterator[AsyncConnection]:
+        reads = self
+
+        class Connection:
+            async def execute(self, statement: Any, params: Mapping[str, Any]) -> ScriptedResult:
+                reads.read.append((statement.text, dict(params)))
+                planted = reads.shown[business_id]
+                if statement.text == STAFF_SESSION.text:
+                    session = staff_row(
+                        business_id=business_id, token_sha256=params["token_sha256"]
+                    )
+                    return ScriptedResult([session])
+                if statement.text == REVIEW_LIST.text:
+                    return ScriptedResult([review_row(business_id=planted.business_id)])
+                if statement.text == EXTRACTION.text:
+                    return ScriptedResult([extraction_row(business_id=planted.business_id)])
+                assert statement.text == FIELDS.text, statement.text
+                field = field_row(
+                    business_id=planted.business_id, value=planted.canary, span=planted.canary
+                )
+                return ScriptedResult([field])
+
+        yield cast(AsyncConnection, Connection())
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", REVIEW_API_READ_PATHS)
+async def test_the_review_routes_over_a_correct_read_pass_the_leak_check(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    reads = ReviewReads({A.business_id: A, B.business_id: B})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) == []
+    [shown] = outputs.values()
+    assert shown.startswith("200 ") and A.canary in shown  # the positive control
+    # Every statement under the cookie's business: the session names it, nothing else.
+    assert {params.get("business_id") for _, params in reads.read} == {A.business_id}
+    assert "file_sha256" not in shown
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", REVIEW_API_READ_PATHS)
+async def test_red_proof_the_review_routes_show_a_leaking_read(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    # A list or detail read that lost its business clause where RLS cannot help would answer
+    # with the other business's bait (one extraction id in both): the check sees it.
+    reads = ReviewReads({A.business_id: B, B.business_id: A})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) != []

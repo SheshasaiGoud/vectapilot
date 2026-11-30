@@ -57,6 +57,8 @@ from vectapilot_api.auth.store import (
 from vectapilot_api.auth.tokens import TOKEN_MAX, InvalidToken, make_token, parse_token
 from vectapilot_api.config import Settings
 from vectapilot_api.gateway.types import BusinessId
+from vectapilot_api.staff.queue import QUEUE_ROLES
+from vectapilot_api.staff.review import REVIEW_ROLES
 
 router = APIRouter(prefix="/v1/staff", tags=["staff"], route_class=SessionRoute)
 
@@ -170,6 +172,8 @@ ROUTE_ROLES: Final[dict[tuple[str, str], StaffRole | None]] = {
     ("POST", LOGIN): None,
     ("POST", "/v1/staff/logout"): StaffRole.REVIEWER,
     ("GET", "/v1/staff/me"): StaffRole.REVIEWER,
+    **QUEUE_ROLES,  # M8 PR 3: the hand-off queue (`staff.queue`)
+    **REVIEW_ROLES,  # M8 PR 3b: extraction review and the admin upload (`staff.review`)
 }
 """Every staff route and the role it requires (None: login, which has no session yet). The route
 inventory test requires this map to equal what each route's dependencies say (S5)."""

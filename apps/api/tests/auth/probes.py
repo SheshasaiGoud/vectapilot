@@ -13,6 +13,7 @@ from fastapi import Depends, FastAPI
 from vectapilot_api.auth.dependencies import (
     get_customer_session,
     require_same_origin,
+    require_same_origin_pdf,
     require_staff,
 )
 from vectapilot_api.auth.store import CustomerSession, StaffRole, StaffSession
@@ -23,6 +24,8 @@ CUSTOMER_PROBE: Final = "/probe/customer"
 REVIEWER_PROBE: Final = "/probe/reviewer"
 ADMIN_PROBE: Final = "/probe/admin"
 CSRF_PROBE: Final = "/probe/csrf"
+CSRF_PDF_PROBE: Final = "/probe/csrf-pdf"
+"""M8 PR 3b: the upload's variant (`require_same_origin_pdf`)."""
 
 
 def customer_echo(session: CustomerSession) -> dict[str, str]:
@@ -67,6 +70,10 @@ def probe_app(settings: Settings) -> FastAPI:
 
     @app.post(CSRF_PROBE, dependencies=[Depends(require_same_origin)])
     async def csrf() -> dict[str, bool]:
+        return {"passed": True}
+
+    @app.post(CSRF_PDF_PROBE, dependencies=[Depends(require_same_origin_pdf)])
+    async def csrf_pdf() -> dict[str, bool]:
         return {"passed": True}
 
     return app

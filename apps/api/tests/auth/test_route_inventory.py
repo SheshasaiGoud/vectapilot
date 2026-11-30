@@ -21,6 +21,9 @@ so a route added later is checked the day it is added:
   every session route that takes a body.
 - **ADR 0016 W2, ADR 0019 decision 2:** no staff route reaches the confirm service, and exactly
   two routes can serialize the confirm token: `/v1/agent` and `/v1/widget/messages` (leo's (6)).
+  M8 PR 3 (leo): no staff route's endpoint or dependency comes from a module that holds the
+  confirm service or the pending-action store, and no statement in those modules (or in the
+  queue's store and actions view) writes to `pending_actions`.
 - **S6 (M8 PR 2):** the widget's message route takes the guard and both services from the same
   dependency functions as `/v1/agent`, and widget confirm (PR 2b) the confirm service and limits
   from the confirm route's, so a test override wires both identically.
@@ -33,7 +36,10 @@ so a route added later is checked the day it is added:
 """
 
 import json
+import re
+import sys
 from collections.abc import Callable, Iterator
+from types import ModuleType
 from typing import Any, Final
 
 import httpx2
@@ -42,10 +48,15 @@ from fastapi import FastAPI
 from fastapi.dependencies.models import Dependant
 from fastapi.routing import APIRoute
 from fastapi.testclient import TestClient
+from sqlalchemy import TextClause
 
 from tests.auth.fakes import TOKEN, ScriptedDatabase
 from tests.conftest import make_settings
 from tests.guards.test_settings import PRODUCTION
+from vectapilot_api.actions import confirm as confirm_module
+from vectapilot_api.actions import pending as pending_module
+from vectapilot_api.actions.confirm import ConfirmService
+from vectapilot_api.actions.pending import PendingActionStore
 from vectapilot_api.actions.router import get_confirm_limits, get_confirm_service
 from vectapilot_api.agent.router import (
     get_agent_guard,
@@ -59,10 +70,14 @@ from vectapilot_api.auth.dependencies import (
     get_customer_session,
     refuse_business_header,
     require_same_origin,
+    require_same_origin_pdf,
 )
 from vectapilot_api.auth.http import UNREADABLE_REQUEST, SessionRoute
 from vectapilot_api.business import REFUSED_ENVIRONMENT, get_business_id
 from vectapilot_api.main import create_app
+from vectapilot_api.staff import actions as staff_actions
+from vectapilot_api.staff import extractions as staff_extractions
+from vectapilot_api.staff import handoffs as staff_handoffs
 from vectapilot_api.staff.router import ROUTE_ROLES
 from vectapilot_api.widget.messages import request_started
 
@@ -89,6 +104,8 @@ PATH_VALUES: Final = {
     "{business_id}": "paws-and-co",
     "{action_id}": "0f0e0d0c-0b0a-4908-8706-050403020100",
     "{handoff_id}": "1f0e0d0c-0b0a-4908-8706-050403020100",
+    "{extraction_id}": "2f0e0d0c-0b0a-4908-8706-050403020100",
+    "{field}": "policy_number",
 }
 UNAUTHORIZED_BODY: Final = {"detail": UNAUTHORIZED, "error": "unauthorized"}
 PAGE_ROUTES: Final[frozenset[Key]] = frozenset(
@@ -178,8 +195,9 @@ def test_the_inventory_is_every_route_the_app_documents(
 
     assert set(routes) - PAGE_ROUTES == schema
     assert set(routes) >= PAGE_ROUTES and not PAGE_ROUTES & schema
-    # PR 1's three widget and three staff routes, PR 2a's three widget routes and PR 2b's two.
-    assert len(session_keys(routes)) == 11
+    # PR 1's three widget and three staff routes, PR 2a's three widget routes, PR 2b's two,
+    # PR 3a's four (the hand-off queue) and PR 3b's four (extraction review and the upload).
+    assert len(session_keys(routes)) == 19
 
 
 def test_the_pages_need_no_session_no_header_and_no_origin(routes: dict[Key, APIRoute]) -> None:
@@ -296,9 +314,18 @@ EVERY_SESSION_ROUTE: Final[frozenset[Key]] = frozenset(
         ("POST", "/v1/staff/login"),
         ("POST", "/v1/staff/logout"),
         ("GET", "/v1/staff/me"),
+        ("GET", "/v1/staff/handoffs"),
+        ("GET", "/v1/staff/handoffs/{handoff_id}"),
+        ("POST", "/v1/staff/handoffs/{handoff_id}/claim"),
+        ("POST", "/v1/staff/handoffs/{handoff_id}/resolve"),
+        ("GET", "/v1/staff/extractions"),
+        ("GET", "/v1/staff/extractions/{extraction_id}"),
+        ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"),
+        ("POST", "/v1/staff/extractions"),
     }
 )
-"""PR 1's six routes, PR 2a's three widget routes and PR 2b's two (confirm, feedback)."""
+"""PR 1's six routes, PR 2a's three widget routes, PR 2b's two (confirm, feedback), PR 3a's four
+(the staff hand-off queue) and PR 3b's four (extraction review and the admin upload)."""
 
 
 @pytest.mark.parametrize("key", sorted(EVERY_SESSION_ROUTE), ids=" ".join)
@@ -345,11 +372,21 @@ def test_every_staff_route_maps_to_exactly_one_role_and_the_map_is_the_routers(
     assert [key for key, role in derived.items() if role is None] == [("POST", "/v1/staff/login")]
 
 
+PDF_UPLOADS: Final[frozenset[Key]] = frozenset({("POST", "/v1/staff/extractions")})
+"""M8 PR 3b: the one staff route whose body is a PDF, checked by `require_same_origin_pdf` (the
+same Origin rules; the request only as `application/pdf`) instead of the JSON check."""
+
+
 def test_every_non_get_staff_route_and_session_creation_check_the_origin(
     routes: dict[Key, APIRoute],
 ) -> None:
     for key in session_keys(routes):
-        checked = require_same_origin in calls(routes[key].dependant)
+        found = calls(routes[key].dependant)
+        json_check = require_same_origin in found
+        pdf_check = require_same_origin_pdf in found
+        assert not (json_check and pdf_check), key  # exactly one of them, never both
+        assert pdf_check == (key in PDF_UPLOADS), key
+        checked = json_check or pdf_check
         staff_write = key[1].startswith("/v1/staff/") and key[0] != "GET"
         if staff_write or key == ("POST", "/v1/widget/sessions"):
             assert checked, key
@@ -400,6 +437,93 @@ def test_no_staff_route_reaches_the_confirm_service_or_its_token(
         operation = schema["paths"][key[1]][key[0].lower()]
         assert "ConfirmationResponse" not in response_schemas(schema, operation), key
         assert "confirm_token" not in json.dumps(operation), key
+
+
+FORBIDDEN_TO_STAFF: Final = (ConfirmService, PendingActionStore, confirm_module, pending_module)
+"""What a staff route may never reach (ADR 0016 W2, ADR 0019): the confirm service (it executes a
+customer's action) and the pending-action store (it creates one)."""
+PENDING_ACTIONS_NAME: Final = r'(?:public\.)?"?pending_actions"?(?![a-z0-9_])'
+"""The table, with or without its schema and quotes (leo's PR 3 review)."""
+WRITES_PENDING_ACTIONS: Final = re.compile(
+    rf"\b(?:INSERT\s+INTO|UPDATE|DELETE\s+FROM)\s+{PENDING_ACTIONS_NAME}", re.IGNORECASE
+)
+LOCKS_ROWS: Final = re.compile(r"\bFOR\s+(?:NO\s+KEY\s+)?UPDATE\b|\bFOR\s+(?:KEY\s+)?SHARE\b", re.I)
+
+
+def touches_pending_actions(sql: str) -> bool:
+    """A write to `pending_actions`, or a row lock in a statement that reads it: a lock is not a
+    write, but taken by a staff route it would hold up a customer's confirm (leo)."""
+    if WRITES_PENDING_ACTIONS.search(sql):
+        return True
+    return re.search(PENDING_ACTIONS_NAME, sql, re.IGNORECASE) is not None and bool(
+        LOCKS_ROWS.search(sql)
+    )
+
+
+@pytest.mark.parametrize(
+    ("sql", "touches"),
+    [
+        ("UPDATE public.pending_actions SET status = 'failed'", True),
+        ('UPDATE "pending_actions" SET x = 1', True),
+        ("SELECT id FROM pending_actions WHERE business_id = :b FOR UPDATE", True),
+        ("SELECT id FROM pending_actions WHERE business_id = :b FOR NO KEY UPDATE", True),
+        ("SELECT id FROM pending_actions FOR SHARE", True),
+        ("WITH t AS (DELETE FROM pending_actions WHERE id = :id) SELECT 1", True),
+        ("insert into pending_actions (id) values (:id)", True),
+        ("SELECT tool FROM pending_actions WHERE business_id = :b", False),
+        ("UPDATE handoffs SET status = 'claimed' RETURNING id", False),
+        ("SELECT id FROM handoffs WHERE id = :id FOR UPDATE", False),
+        ("UPDATE pending_actions_archive SET x = 1", False),
+    ],
+)
+def test_the_pending_actions_scan_sees_every_spelling_of_a_write_or_a_lock(
+    sql: str, touches: bool
+) -> None:
+    # The scan's own proof (leo's four inputs, and the near misses it must not flag).
+    assert touches_pending_actions(sql) is touches
+
+
+def module_of(call: Callable[..., Any]) -> ModuleType:
+    """The module that defines `call` (a function, or a dependency object's class)."""
+    return sys.modules[getattr(call, "__module__", None) or type(call).__module__]
+
+
+def test_no_staff_route_depends_on_confirm_or_writes_to_pending_actions(
+    routes: dict[Key, APIRoute],
+) -> None:
+    # PR 3 (leo): read from each staff route's own endpoint and dependency tree, so a route added
+    # later is checked the day it is added. Every module those come from is scanned: it holds no
+    # confirm service, no pending-action store, and no statement that writes `pending_actions`.
+    staff = [key for key in session_keys(routes) if key[1].startswith("/v1/staff/")]
+    scanned: set[str] = set()
+    statements = 0
+    for key in staff:
+        route = routes[key]
+        for call in (route.endpoint, *calls(route.dependant)):
+            module = module_of(call)
+            scanned.add(module.__name__)
+            names = list(vars(module).values())
+            for forbidden in FORBIDDEN_TO_STAFF:
+                assert not any(value is forbidden for value in names), (key, module.__name__)
+            for value in names:
+                if isinstance(value, TextClause):
+                    statements += 1
+                    assert not touches_pending_actions(value.text), (key, value.text)
+    # The statements the queue's store and the actions view run are scanned too.
+    for module in (staff_handoffs, staff_actions, staff_extractions):
+        scanned.add(module.__name__)
+        for value in vars(module).values():
+            if isinstance(value, TextClause):
+                statements += 1
+                assert not touches_pending_actions(value.text), value.text
+    # Positive controls: the queue's routes were among them, the scan found statements, and the
+    # pattern catches the confirm service's own write.
+    assert {"vectapilot_api.staff.queue", "vectapilot_api.staff.review"} <= scanned
+    assert statements >= 13
+    assert any(
+        isinstance(value, TextClause) and touches_pending_actions(value.text)
+        for value in vars(confirm_module).values()
+    )
 
 
 def test_exactly_the_agent_and_the_widget_message_routes_can_serialize_the_confirm_token(
@@ -464,8 +588,11 @@ BODY_ROUTES: Final = [
     ("POST", "/v1/widget/actions/{action_id}/confirm"),
     ("POST", "/v1/widget/feedback"),
     ("POST", "/v1/staff/login"),
+    ("POST", "/v1/staff/handoffs/{handoff_id}/resolve"),
+    ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"),
 ]
-"""The session routes that take a body (FastAPI decodes it before any dependency runs)."""
+"""The session routes that take a body (FastAPI decodes it before any dependency runs). The
+staff upload's PDF is read by the route itself (`kb.router.read_body`), so it is not one."""
 UNDECODABLE: Final = [
     pytest.param(b'{"token": "\xff\xfe zqxmarker"}', 400, id="not UTF-8"),
     pytest.param(b'{"token": "zqxmarker', 422, id="not JSON"),
@@ -513,6 +640,14 @@ NEEDS_A_SESSION: Final = [
     ("POST", "/v1/widget/feedback", "bearer"),
     ("POST", "/v1/staff/logout", "cookie"),
     ("GET", "/v1/staff/me", "cookie"),
+    ("GET", "/v1/staff/handoffs", "cookie"),
+    ("GET", "/v1/staff/handoffs/{handoff_id}", "cookie"),
+    ("POST", "/v1/staff/handoffs/{handoff_id}/claim", "cookie"),
+    ("POST", "/v1/staff/handoffs/{handoff_id}/resolve", "cookie"),
+    ("GET", "/v1/staff/extractions", "cookie"),
+    ("GET", "/v1/staff/extractions/{extraction_id}", "cookie"),
+    ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions", "cookie"),
+    ("POST", "/v1/staff/extractions", "cookie"),
 ]
 
 
@@ -538,8 +673,10 @@ def test_every_session_route_gives_the_same_401_before_any_lookup(
 
     answers: list[httpx2.Response] = []
     for method, path, kind in NEEDS_A_SESSION:
+        # The upload's CSRF check wants its PDF type first (`require_same_origin_pdf`).
+        pdf = {"content-type": "application/pdf"} if (method, path) in PDF_UPLOADS else {}
         for headers in ({}, credentials(kind)):
-            response = client.request(method, concrete(path), headers={**origin, **headers})
+            response = client.request(method, concrete(path), headers={**origin, **pdf, **headers})
             assert response.json() == UNAUTHORIZED_BODY, (method, path, headers)
             assert response.headers["cache-control"] == "no-store"
             assert response.headers.get("www-authenticate") == (

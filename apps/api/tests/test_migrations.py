@@ -787,13 +787,15 @@ def test_migration_0007s_checks_mirror_the_extraction_core() -> None:
 async def test_migration_0007_downgrades_and_upgrades_to_the_same_schema() -> None:
     # As 0006: its own downgrade and upgrade SQL in one rolled-back transaction; the catalog
     # afterwards equals the one before, so the database at head is exactly this file.
-    module = migration_0007()
+    # M8 PR 3b: 0011's `extraction_reviews` references `extraction_fields`, so it goes first and
+    # comes back last, as alembic would step down and up through both.
+    module, later = migration_0007(), migration_0011()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0007)
-        for statement in module.DOWNGRADE:
+        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0007)
-        for statement in module.UPGRADE:
+        for statement in (*module.UPGRADE, *later.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0007)
 
@@ -1285,14 +1287,17 @@ async def test_migration_0008_downgrades_and_upgrades_to_the_same_schema() -> No
     # As 0006 and 0007: its own downgrade and upgrade SQL in one rolled-back transaction; the
     # catalog afterwards equals the one before, so the database at head is exactly this file.
     # M8 PR 2: 0009's tables reference 0008's, so they go first and come back last, as alembic
-    # would step down and up through both.
-    module, later = migration_0008(), migration_0009()
+    # would step down and up through both. M8 PR 3: so do 0010's CHECK on `handoffs` and 0011's
+    # `extraction_reviews` (its `decided_by` references `staff_users`).
+    module, later = migration_0008(), (migration_0009(), migration_0010(), migration_0011())
+    down = tuple(statement for step in reversed(later) for statement in step.DOWNGRADE)
+    up = tuple(statement for step in later for statement in step.UPGRADE)
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0008)
-        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
+        for statement in (*down, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0008)
-        for statement in (*module.UPGRADE, *later.UPGRADE):
+        for statement in (*module.UPGRADE, *up):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0008)
 
@@ -1823,13 +1828,15 @@ def test_migration_0009s_checks_mirror_the_code() -> None:
 @integration
 @pytest.mark.anyio
 async def test_migration_0009_downgrades_and_upgrades_to_the_same_schema() -> None:
-    module = migration_0009()
+    # M8 PR 3: 0010 adds a CHECK to `handoffs`, so it goes first and comes back last, as alembic
+    # would step down and up through both.
+    module, later = migration_0009(), migration_0010()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0009)
-        for statement in module.DOWNGRADE:
+        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0009)
-        for statement in module.UPGRADE:
+        for statement in (*module.UPGRADE, *later.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0009)
 
@@ -2237,3 +2244,626 @@ async def test_migration_0009_hides_an_expired_hand_off_from_the_app_and_sets_ex
 
     assert span == timedelta(days=30)  # generated from the retention, in UTC
     assert seen == {live} and old not in seen  # the expired one is hidden by `hidden_at_expiry`
+
+
+# ── Migration 0010: a resolved decision hand-off always carries its label (M8 PR 3) ──────────
+
+MIGRATION_0010 = VERSIONS / "0010_decision_label_required.py"
+
+
+def migration_0010() -> ModuleType:
+    return load_migration(MIGRATION_0010)
+
+
+def test_migration_0010_upgrade_and_downgrade_run_their_statements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = migration_0010()
+    recorder = RecordingOp()
+    monkeypatch.setattr(module, "op", recorder)
+
+    module.upgrade()
+    module.downgrade()
+
+    assert recorder.executed == [*module.UPGRADE, *module.DOWNGRADE]
+    assert (module.revision, module.down_revision) == ("0010", "0009")
+    assert (
+        "ALTER TABLE handoffs ADD CONSTRAINT handoffs_decision_label_at_resolve CHECK ("
+        f"{module.LABEL_REQUIRED})",
+    ) == module.UPGRADE
+    assert module.DOWNGRADE == (
+        "ALTER TABLE handoffs DROP CONSTRAINT handoffs_decision_label_at_resolve",
+    )
+    dialect = postgresql.asyncpg.dialect()  # type: ignore[no-untyped-call]
+    for statement in (*module.UPGRADE, *module.DOWNGRADE):
+        compiled = text(statement).compile(dialect=dialect)
+        assert (compiled.params, str(compiled)) == ({}, statement)
+
+
+def test_migration_0010s_system_set_is_the_codes_and_0009s() -> None:
+    from vectapilot_api.staff.handoffs import SYSTEM_REASONS
+    from vectapilot_api.tooleval.metrics import INFRASTRUCTURE_HANDOFF_REASONS
+
+    module = migration_0010()
+
+    assert module.SYSTEM_REASONS == migration_0009().SYSTEM_REASONS
+    assert tuple(sorted(INFRASTRUCTURE_HANDOFF_REASONS)) == module.SYSTEM_REASONS
+    assert tuple(sorted(reason.value for reason in SYSTEM_REASONS)) == module.SYSTEM_REASONS
+    assert module.LABEL_REQUIRED.startswith("status <> 'resolved' OR origin <> 'turn' OR reason")
+    assert module.LABEL_REQUIRED.endswith(" OR staff_label IS NOT NULL")
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0010_downgrades_and_upgrades_to_the_same_schema() -> None:
+    module = migration_0010()
+    async with owner_rolled_back() as connection:
+        before = await catalog_rows(connection, ("handoffs",))
+        for statement in module.DOWNGRADE:
+            await connection.execute(text(statement))  # as op.execute does
+        gone = await catalog_rows(connection, ("handoffs",))
+        for statement in module.UPGRADE:
+            await connection.execute(text(statement))  # as op.execute does
+        after = await catalog_rows(connection, ("handoffs",))
+
+    names = {row[1] for row in before["constraints"]}
+    assert "handoffs_decision_label_at_resolve" in names
+    assert {row[1] for row in gone["constraints"]} == names - {"handoffs_decision_label_at_resolve"}
+    assert after == before
+
+
+RESOLVE_AS: Final = text(
+    "UPDATE handoffs SET status = 'resolved', resolved_at = now(), resolved_by = :staff,"
+    " staff_label = CAST(:label AS text), origin = :origin, reason = :reason,"
+    " pressed_at = coalesce(pressed_at, now())"
+    " WHERE business_id = :b AND id = :id"
+)
+"""The owner's direct resolve of one row as `origin` and `reason`, with or without a label (a
+press time set, so 0009's "a button has its press time" never decides a case)."""
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0010_requires_a_label_exactly_on_a_resolved_decision_turn() -> None:
+    # The label rule both ways, by the database alone (0009's CHECK refuses a label where none
+    # belongs; 0010's requires one where it does): on the owner's connection, so no RLS or grant
+    # decides anything here.
+    a = f"mig-a-{secrets.token_hex(4)}"
+    cases = {
+        "a decision turn without a label": ("turn", "customer_asked", None),
+        "a safety turn without a label": ("turn", "safety", None),
+        "a decision turn with a label": ("turn", "routed", "needed"),
+        "a system turn without a label": ("turn", "guard_error", None),
+        "a system turn with a label": ("turn", "safety_floor_off", "unsure"),
+        "a button without a label": ("button", "customer_asked", None),
+        "a button with a label": ("button", "customer_asked", "not_needed"),
+    }
+    async with owner_rolled_back() as connection:
+        await connection.execute(text("INSERT INTO businesses (business_id) VALUES (:b)"), {"b": a})
+        staff = await connection.scalar(STAFF, {"b": a})
+        outcomes: dict[str, str | None] = {}
+        for case, (origin, reason, label) in cases.items():
+            session = await connection.scalar(
+                SESSION_FOR, {"b": a, "sha256": fresh_token(a).sha256}
+            )
+            row = await connection.scalar(
+                HANDOFF_AS_OWNER,
+                {"b": a, "s": session, "t": secrets.token_hex(16), "days": 30, "age": 0},
+            )
+            params = {"b": a, "id": row, "staff": staff, "label": label}
+            statement = RESOLVE_AS.bindparams(origin=origin, reason=reason)
+            try:
+                async with connection.begin_nested():
+                    await connection.execute(statement, params)
+                outcomes[case] = None
+            except DBAPIError as error:
+                outcomes[case] = getattr(error.orig, "sqlstate", None)
+
+    assert outcomes == {
+        "a decision turn without a label": "23514",  # 0010
+        "a safety turn without a label": "23514",  # 0010: `safety` is a decision
+        "a decision turn with a label": None,
+        "a system turn without a label": None,
+        "a system turn with a label": "23514",  # 0009
+        "a button without a label": None,
+        "a button with a label": "23514",  # 0009
+    }
+
+
+@integration
+@pytest.mark.anyio
+async def test_the_staff_statements_claim_once_and_check_the_label_rule_in_the_resolve() -> None:
+    # PR 3a's store as the app role, under RLS, with 0009's grants and policies and 0010's CHECK:
+    # one claim wins, a second is refused; a claimed system row raised by S17 to a decision row
+    # now needs a label, checked in the resolve's own UPDATE; the resolve is final.
+    from vectapilot_api.staff import handoffs as staff
+
+    a = f"mig-a-{secrets.token_hex(4)}"
+    async with owner_rolled_back() as connection:
+        await connection.execute(text("INSERT INTO businesses (business_id) VALUES (:b)"), {"b": a})
+        member = await connection.scalar(STAFF, {"b": a})
+        other = await connection.scalar(STAFF, {"b": a})
+        await as_app(connection, a)
+        session = await connection.scalar(SESSION_FOR, {"b": a, "sha256": fresh_token(a).sha256})
+        row = await handoff_store.store_handoff(
+            connection, new_handoff(a, session, "high", "not_covered_language")
+        )
+        claimed = await staff.claim_handoff(connection, a, row.id, member)
+        again = await staff.claim_handoff(connection, a, row.id, other)
+        unknown = await staff.claim_handoff(connection, a, UUID(int=1), member)
+        # S17 raises the claimed system row to a decision at the same priority (Z3 (a)), and
+        # bumps its count: a resolve of the version read before (count 1) is refused (zara).
+        await handoff_store.store_handoff(connection, new_handoff(a, session, "high", "safety"))
+        stale = await staff.resolve_handoff(
+            connection,
+            a,
+            row.id,
+            member,
+            label=staff.StaffLabel.NOT_NEEDED,
+            reply=None,
+            seen_count=1,
+        )
+        by_other = await staff.resolve_handoff(
+            connection, a, row.id, other, label=staff.StaffLabel.NEEDED, reply=None, seen_count=2
+        )
+        unlabelled = await staff.resolve_handoff(
+            connection, a, row.id, member, label=None, reply=None, seen_count=2
+        )
+        replied = await staff.resolve_handoff(
+            connection,
+            a,
+            row.id,
+            member,
+            label=staff.StaffLabel.NEEDED,
+            reply="Hello",
+            seen_count=2,
+        )
+        resolved = await staff.resolve_handoff(
+            connection, a, row.id, member, label=staff.StaffLabel.NEEDED, reply=None, seen_count=2
+        )
+        twice = await staff.resolve_handoff(
+            connection, a, row.id, member, label=staff.StaffLabel.NEEDED, reply=None, seen_count=2
+        )
+        page = await staff.queue_page(connection, a, status=handoff_store.HandoffStatus.RESOLVED)
+
+    assert not isinstance(claimed, staff.Refusal) and claimed.claimed_by == member
+    assert (again, unknown) == (staff.Refusal.ALREADY_CLAIMED, staff.Refusal.NOT_FOUND)
+    assert stale is staff.Refusal.CHANGED  # never a `not_needed` label on an unread emergency
+    assert by_other is staff.Refusal.NOT_CLAIMED
+    assert unlabelled is staff.Refusal.LABEL_REQUIRED  # the raise made it a decision row
+    assert replied is staff.Refusal.REPLY_NOT_SHOWN  # `safety`: the widget never polls it
+    assert not isinstance(resolved, staff.Refusal)
+    assert (resolved.status, resolved.reason) == (
+        handoff_store.HandoffStatus.RESOLVED,
+        HandoffReason.SAFETY,
+    )
+    assert twice is staff.Refusal.NOT_CLAIMED  # `resolved_is_final`: no second resolve
+    assert [item.id for item in page.rows] == [row.id]
+    assert page.urgent_open == 0  # high, then resolved: nothing urgent is open
+
+
+# ── Migration 0011: extraction review decisions, append-only (M8 PR 3, part 3b) ──────────────
+
+MIGRATION_0011 = VERSIONS / "0011_extraction_reviews.py"
+TABLES_0011: Final = ("extraction_reviews",)
+COLUMNS_0011: Final = {
+    "business_id",
+    "id",
+    "extraction_id",
+    "field",
+    "decision",
+    "value",
+    "decided_by",
+    "decided_at",
+}
+"""The decision, its value and who decided when: no other text."""
+
+
+def migration_0011() -> ModuleType:
+    return load_migration(MIGRATION_0011)
+
+
+def test_migration_0011_upgrade_and_downgrade_run_their_statements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = migration_0011()
+    recorder = RecordingOp()
+    monkeypatch.setattr(module, "op", recorder)
+
+    module.upgrade()
+    module.downgrade()
+
+    assert recorder.executed == [*module.UPGRADE, *module.DOWNGRADE]
+    assert (module.revision, module.down_revision) == ("0011", "0010")
+    assert module.DOWNGRADE == ("DROP TABLE extraction_reviews",)
+
+
+def test_migration_0011_is_under_the_business_policy_and_grants_no_change() -> None:
+    module = migration_0011()
+
+    assert (module.TABLE,) == TABLES_0011 and module.APP_ROLE == APP_ROLE
+    for statement in module.row_security("extraction_reviews"):
+        assert statement in module.UPGRADE, statement
+    for mode in ("ENABLE", "FORCE"):
+        assert f"ALTER TABLE extraction_reviews {mode} ROW LEVEL SECURITY" in module.UPGRADE
+    grants = " ".join(module.GRANTS)
+    for privilege in ("UPDATE", "DELETE", "TRUNCATE", " ALL "):
+        assert privilege not in grants, privilege  # append-only: the app never changes a row
+    assert not {"id", "decided_at"} & set(module.INSERT_COLUMNS)
+    # The field's key, ON DELETE CASCADE (the owner's extraction purge takes decisions too), and
+    # the staff member's, without: both pair the business.
+    assert (
+        "FOREIGN KEY (business_id, extraction_id, field)\n"
+        "            REFERENCES extraction_fields (business_id, extraction_id, field) ON DELETE"
+        " CASCADE" in module.CREATE_TABLE
+    )
+    assert (
+        "FOREIGN KEY (business_id, decided_by) REFERENCES staff_users (business_id, id),"
+        in module.CREATE_TABLE
+    )
+    dialect = postgresql.asyncpg.dialect()  # type: ignore[no-untyped-call]
+    for statement in (*module.UPGRADE, *module.DOWNGRADE):
+        compiled = text(statement).compile(dialect=dialect)
+        assert (compiled.params, str(compiled)) == ({}, statement)
+
+
+def test_migration_0011s_checks_mirror_the_code_and_0007() -> None:
+    from vectapilot_api.staff.extractions import DECIDE, VALUE_MAX, Decision
+
+    module, extraction_tables = migration_0011(), migration_0007()
+
+    assert tuple(decision.value for decision in Decision) == module.DECISIONS
+    assert Decision.CORRECTED.value == module.CORRECTED
+    assert Decision.CONFIRMED.value == module.CONFIRMED
+    assert module.VALUE_MAX == extraction_tables.VALUE_MAX == VALUE_MAX == STORED_VALUE_MAX
+    assert (module.SNAKE, module.SNAKE_LENGTH) == (
+        extraction_tables.SNAKE,
+        extraction_tables.SNAKE_LENGTH,
+    )
+    assert extraction_routing.FieldStatus.REVIEW.value == module.REVIEW_STATUS
+    # The route's insert names exactly the granted columns.
+    inserted = DECIDE.text.split("(", 1)[1].split(")", 1)[0]
+    assert tuple(column.strip() for column in inserted.split(",")) == module.INSERT_COLUMNS
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0011_downgrades_and_upgrades_to_the_same_schema() -> None:
+    module = migration_0011()
+    async with owner_rolled_back() as connection:
+        before = await catalog_rows(connection, TABLES_0011)
+        for statement in module.DOWNGRADE:
+            await connection.execute(text(statement))  # as op.execute does
+        gone = await catalog_rows(connection, TABLES_0011)
+        for statement in module.UPGRADE:
+            await connection.execute(text(statement))  # as op.execute does
+        after = await catalog_rows(connection, TABLES_0011)
+
+    assert before["tables"] == [("extraction_reviews", True, True)]
+    assert all(rows == [] for rows in gone.values()), gone
+    assert after == before
+    columns = {row[1] for row in before["columns"]}
+    assert columns == COLUMNS_0011
+    defaults = {row[1]: row[4] for row in before["columns"]}
+    assert defaults["decided_at"] == "clock_timestamp()"
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0011s_app_grants_and_policies_are_the_decided_ones() -> None:
+    module = migration_0011()
+    async with owner_rolled_back() as connection:
+        schema = await catalog_rows(connection, TABLES_0011)
+        granted = await privileged_roles_of(connection, TABLES_0011)
+
+    assert set(schema["table_grants"]) == {("extraction_reviews", "SELECT")}
+    assert set(schema["column_grants"]) == {
+        ("extraction_reviews", column, "INSERT") for column in module.INSERT_COLUMNS
+    }
+    restrictive = {p[1]: p for p in schema["policies"] if p[2] == "RESTRICTIVE"}
+    assert set(restrictive) == {"hidden_at_expiry", "decided_on_a_live_field"}
+    hidden, decided = restrictive["hidden_at_expiry"], restrictive["decided_on_a_live_field"]
+    assert (hidden[3], hidden[4], hidden[6]) == ([APP_ROLE], "SELECT", None)
+    assert "FROM extractions e" in str(hidden[5]) and "(e.expires_at > now())" in str(hidden[5])
+    assert (decided[3], decided[4], decided[5]) == ([APP_ROLE], "INSERT", None)
+    assert "(f.status = 'review'::text)" in str(decided[6])
+    assert "(extraction_reviews.decision <> 'confirmed'::text)" in str(decided[6])
+    assert "(e.expires_at > now())" in str(decided[6])
+    permissive = [(p[0], p[1]) for p in schema["policies"] if p[2] == "PERMISSIVE"]
+    assert permissive == [("extraction_reviews", "business_isolation")]
+    assert granted == {"extraction_reviews": {APP_ROLE}}
+
+
+REVIEW_FIELD: Final = text(
+    "INSERT INTO extraction_fields (business_id, extraction_id, field, status, level, reasons,"
+    " value, span, page) VALUES (:b, :e, :field, 'review', 'medium', ARRAY['always_review'],"
+    " to_jsonb(CAST('Bella' AS text)), 'Pet name: Bella', 1)"
+)
+ACCEPTED_FIELD: Final = text(
+    "INSERT INTO extraction_fields (business_id, extraction_id, field, status, level, reasons,"
+    " value, span, page) VALUES (:b, :e, 'pet_species', 'accepted', 'high', '{}',"
+    " to_jsonb(CAST('dog' AS text)), 'Species: dog', 1)"
+)
+RAW_DECISION: Final = text(
+    "INSERT INTO extraction_reviews (business_id, extraction_id, field, decision, value,"
+    " decided_by) VALUES (:b, :e, :field, :decision, :value, :staff)"
+)
+"""A decision written directly, past the route's own conditions: only the database stops it."""
+VISIBLE_DECISIONS: Final = text("SELECT extraction_id FROM extraction_reviews")
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0011_appends_decisions_on_live_fields_and_confirms_only_in_review() -> (
+    None
+):
+    from vectapilot_api.staff import extractions as review
+
+    a, b = (f"mig-{letter}-{secrets.token_hex(4)}" for letter in "ab")
+    async with owner_rolled_back() as connection:
+        for business in (a, b):
+            await connection.execute(
+                text("INSERT INTO businesses (business_id) VALUES (:b)"), {"b": business}
+            )
+        member = await connection.scalar(STAFF, {"b": a})
+        other_member = await connection.scalar(STAFF, {"b": b})
+        live = (await connection.execute(NEW_EXTRACTION, {"b": a, "days": 30})).one()
+        expired = (await connection.execute(NEW_EXTRACTION, {"b": a, "days": 7})).one()
+        others = (await connection.execute(NEW_EXTRACTION, {"b": b, "days": 30})).one()
+        for business, row in ((a, live), (a, expired), (b, others)):
+            await connection.execute(
+                REVIEW_FIELD, {"b": business, "e": row.id, "field": "pet_name"}
+            )
+        await connection.execute(ACCEPTED_FIELD, {"b": a, "e": live.id})
+        # The owner decides on the soon-expired extraction while it is live, then ages it.
+        await connection.execute(
+            RAW_DECISION,
+            {
+                "b": a,
+                "e": expired.id,
+                "field": "pet_name",
+                "decision": "rejected",
+                "value": None,
+                "staff": member,
+            },
+        )
+        assert await connection.scalar(AGE, {"b": a, "id": expired.id, "days": 8}) is True
+
+        await as_app(connection, a)
+        first = await review.decide_field(
+            connection,
+            a,
+            live.id,
+            "pet_name",
+            member,
+            decision=review.Decision.CORRECTED,
+            value="Bela",
+        )
+        undo = await review.decide_field(
+            connection,
+            a,
+            live.id,
+            "pet_name",
+            member,
+            decision=review.Decision.CONFIRMED,
+            value=None,
+        )
+        # ananya's PR 3 review: a silent error found in review is recorded on an accepted field.
+        silent = await review.decide_field(
+            connection,
+            a,
+            live.id,
+            "pet_species",
+            member,
+            decision=review.Decision.CORRECTED,
+            value="cat",
+        )
+        reviewed = await review.review_page(connection, a, status=review.ReviewStatus.REVIEWED)
+        waiting = await review.review_page(connection, a)
+        refused = {
+            "accepted": await review.decide_field(
+                connection,
+                a,
+                live.id,
+                "pet_species",
+                member,
+                decision=review.Decision.CONFIRMED,
+                value=None,
+            ),
+            "unknown field": await review.decide_field(
+                connection,
+                a,
+                live.id,
+                "microchip",
+                member,
+                decision=review.Decision.CONFIRMED,
+                value=None,
+            ),
+            "expired": await review.decide_field(
+                connection,
+                a,
+                expired.id,
+                "pet_name",
+                member,
+                decision=review.Decision.CONFIRMED,
+                value=None,
+            ),
+            "b's": await review.decide_field(
+                connection,
+                a,
+                others.id,
+                "pet_name",
+                member,
+                decision=review.Decision.CONFIRMED,
+                value=None,
+            ),
+            "unchanged": await review.decide_field(
+                connection,
+                a,
+                live.id,
+                "pet_name",
+                member,
+                decision=review.Decision.CORRECTED,
+                value="Bella",  # the stored value
+            ),
+        }
+        # The undo (ananya): withdrawn, the field is undecided again and the extraction back in
+        # the working list; a second withdrawal has nothing to take back.
+        withdrawn = await review.decide_field(
+            connection,
+            a,
+            live.id,
+            "pet_name",
+            member,
+            decision=review.Decision.WITHDRAWN,
+            value=None,
+        )
+        twice = await review.decide_field(
+            connection,
+            a,
+            live.id,
+            "pet_name",
+            member,
+            decision=review.Decision.WITHDRAWN,
+            value=None,
+        )
+        detail = await review.extraction_detail(connection, a, live.id)
+        waiting_again = await review.review_page(connection, a)
+        visible = set(await connection.scalars(VISIBLE_DECISIONS))
+
+        def raw(**changes: object) -> dict[str, object]:
+            return {
+                "b": a,
+                "e": live.id,
+                "field": "pet_name",
+                "decision": "confirmed",
+                "value": None,
+                "staff": member,
+                **changes,
+            }
+
+        refusals = {
+            "update": await refused_sqlstate(
+                connection, text("UPDATE extraction_reviews SET decision = 'rejected'"), {}
+            ),
+            "delete": await refused_sqlstate(
+                connection, text("DELETE FROM extraction_reviews"), {}
+            ),
+            "choose decided_at": await refused_sqlstate(
+                connection,
+                text(
+                    "INSERT INTO extraction_reviews (business_id, extraction_id, field, decision,"
+                    " decided_by, decided_at) VALUES (:b, :e, 'pet_name', 'confirmed', :staff,"
+                    " now() - interval '1 year')"
+                ),
+                {"b": a, "e": live.id, "staff": member},
+            ),
+            "a confirm on an accepted field": await refused_sqlstate(
+                connection, RAW_DECISION, raw(field="pet_species")
+            ),
+            "an expired extraction": await refused_sqlstate(
+                connection, RAW_DECISION, raw(e=expired.id)
+            ),
+            "a correction without a value": await refused_sqlstate(
+                connection, RAW_DECISION, raw(decision="corrected")
+            ),
+            "a value on a confirm": await refused_sqlstate(
+                connection, RAW_DECISION, raw(value="Bela")
+            ),
+            "a value over the bound": await refused_sqlstate(
+                connection, RAW_DECISION, raw(decision="corrected", value="x" * 201)
+            ),
+            "another decision": await refused_sqlstate(
+                connection, RAW_DECISION, raw(decision="maybe")
+            ),
+            "b's member": await refused_sqlstate(connection, RAW_DECISION, raw(staff=other_member)),
+            "for b": await refused_sqlstate(connection, RAW_DECISION, raw(b=b, e=others.id)),
+            "a value on a withdrawal": await refused_sqlstate(
+                connection, RAW_DECISION, raw(decision="withdrawn", value="Bela")
+            ),
+        }
+        # The policy lets a rejection through on an accepted field (the positive control).
+        async with connection.begin_nested() as allowed:
+            await connection.execute(RAW_DECISION, raw(field="pet_species", decision="rejected"))
+            await allowed.rollback()
+
+    assert not isinstance(first, review.DecisionRefusal)
+    assert not isinstance(undo, review.DecisionRefusal)
+    assert (first.decision, first.value, first.decided_by) == (
+        review.Decision.CORRECTED,
+        "Bela",
+        member,
+    )
+    assert undo.decided_at > first.decided_at  # clock_timestamp(): ordered in one transaction
+    assert not isinstance(silent, review.DecisionRefusal) and silent.value == "cat"
+    assert refused == {
+        "accepted": review.DecisionRefusal.NOT_IN_REVIEW,  # nobody needs to confirm it
+        "unknown field": review.DecisionRefusal.FIELD_NOT_FOUND,
+        "expired": review.DecisionRefusal.EXTRACTION_NOT_FOUND,
+        "b's": review.DecisionRefusal.EXTRACTION_NOT_FOUND,
+        "unchanged": review.DecisionRefusal.CORRECTION_UNCHANGED,
+    }
+    # Before the withdrawal: the latest row wins (the confirm), and the extraction is reviewed
+    # (its one field in review decided; the accepted field's correction counts for nothing here).
+    assert [row.id for row in reviewed.rows] == [live.id]
+    assert live.id not in [row.id for row in waiting.rows]
+    assert not isinstance(withdrawn, review.DecisionRefusal)
+    assert twice is review.DecisionRefusal.NOTHING_TO_WITHDRAW
+    assert detail is not None
+    fields = {row.field: row for row in detail.fields}
+    assert (fields["pet_name"].current, fields["pet_name"].decisions) == (None, 3)
+    species = fields["pet_species"].current
+    assert species is not None and (species.decision, species.value) == (
+        review.Decision.CORRECTED,
+        "cat",
+    )
+    assert live.id in [row.id for row in waiting_again.rows]  # undecided again
+    assert visible == {live.id}  # the expired extraction's decision is hidden with it
+    assert refusals == {
+        "update": "42501",  # no UPDATE grant: append-only
+        "delete": "42501",
+        "choose decided_at": "42501",  # no column grant: the database's clock
+        "a confirm on an accepted field": "42501",  # `decided_on_a_live_field`'s WITH CHECK
+        "an expired extraction": "42501",
+        "a correction without a value": "23514",
+        "a value on a confirm": "23514",
+        "a value over the bound": "23514",
+        "another decision": "23514",
+        "b's member": "23503",  # the composite key pairs the business
+        "for b": "42501",  # the business policy's WITH CHECK
+        "a value on a withdrawal": "23514",
+    }
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0011s_decisions_go_with_their_extraction_in_the_owners_purge() -> None:
+    from vectapilot_api.extraction.purge import purge_expired
+
+    a = f"mig-a-{secrets.token_hex(4)}"
+    count = text("SELECT count(*) FROM extraction_reviews WHERE business_id = :b")
+    async with owner_rolled_back() as connection:
+        await connection.execute(text("INSERT INTO businesses (business_id) VALUES (:b)"), {"b": a})
+        member = await connection.scalar(STAFF, {"b": a})
+        expired = (await connection.execute(NEW_EXTRACTION, {"b": a, "days": 7})).one()
+        live = (await connection.execute(NEW_EXTRACTION, {"b": a, "days": 30})).one()
+        for row in (expired, live):
+            await connection.execute(REVIEW_FIELD, {"b": a, "e": row.id, "field": "pet_name"})
+            await connection.execute(
+                RAW_DECISION,
+                {
+                    "b": a,
+                    "e": row.id,
+                    "field": "pet_name",
+                    "decision": "confirmed",
+                    "value": None,
+                    "staff": member,
+                },
+            )
+        assert await connection.scalar(AGE, {"b": a, "id": expired.id, "days": 8}) is True
+        before = await connection.scalar(count, {"b": a})
+        await connection.execute(SET_BUSINESS, {"b": a})
+        purged = await purge_expired(connection, a)
+        after = await connection.scalar(count, {"b": a})
+
+    assert (before, purged, after) == (2, 1, 1)  # the cascade: field, then its decisions
