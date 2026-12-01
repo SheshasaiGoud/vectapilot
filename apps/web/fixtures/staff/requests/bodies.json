@@ -1,0 +1,116 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard (M8 PR 5, noah's review): the request bodies the dashboard sends. The fixture guard (apps/web/scripts/test_staff_fixtures.py) validates each against the API's own request model (staff.models.ResolveRequest, staff.review.DecisionRequest), and detail.test.ts / review.test.ts check that the controller sends exactly these bodies from the named response fixture. Every value is fictional.",
+  "resolve": {
+    "route": "POST /v1/staff/handoffs/{handoff_id}/resolve",
+    "model": "ResolveRequest",
+    "cases": {
+      "needed": {
+        "detail": "decision-claimed",
+        "body": {
+          "seen_count": 1,
+          "label": "needed"
+        }
+      },
+      "not-needed": {
+        "detail": "decision-claimed",
+        "body": {
+          "seen_count": 1,
+          "label": "not_needed"
+        }
+      },
+      "unsure": {
+        "detail": "decision-claimed",
+        "body": {
+          "seen_count": 1,
+          "label": "unsure"
+        }
+      },
+      "needed-with-reply": {
+        "detail": "decision-claimed",
+        "body": {
+          "seen_count": 1,
+          "label": "needed",
+          "reply": "We have refunded the second charge."
+        }
+      },
+      "not-needed-with-reply": {
+        "detail": "decision-claimed",
+        "body": {
+          "seen_count": 1,
+          "label": "not_needed",
+          "reply": "Your booking is confirmed."
+        }
+      },
+      "seen-count-2": {
+        "detail": "decision-raised",
+        "body": {
+          "seen_count": 2,
+          "label": "unsure"
+        }
+      },
+      "button-reply": {
+        "detail": "button-claimed",
+        "body": {
+          "seen_count": 1,
+          "reply": "We will call you back today."
+        }
+      },
+      "button-no-reply": {
+        "detail": "button-claimed",
+        "body": {
+          "seen_count": 1
+        }
+      },
+      "urgent-system": {
+        "detail": "urgent-claimed",
+        "body": {
+          "seen_count": 1
+        }
+      }
+    }
+  },
+  "decide": {
+    "route": "POST /v1/staff/extractions/{extraction_id}/fields/{field}/decisions",
+    "model": "DecisionRequest",
+    "cases": {
+      "confirmed": {
+        "extraction": "needs-review",
+        "field": "patient_name",
+        "body": {
+          "decision": "confirmed"
+        }
+      },
+      "corrected": {
+        "extraction": "needs-review",
+        "field": "policy_number",
+        "body": {
+          "decision": "corrected",
+          "value": "AB123"
+        }
+      },
+      "corrected-telugu": {
+        "extraction": "needs-review",
+        "field": "patient_name",
+        "body": {
+          "decision": "corrected",
+          "value": "ఆశ‍రావు"
+        }
+      },
+      "rejected": {
+        "extraction": "needs-review",
+        "field": "insurer",
+        "body": {
+          "decision": "rejected"
+        }
+      },
+      "withdrawn": {
+        "extraction": "decided",
+        "field": "patient_name",
+        "body": {
+          "decision": "withdrawn"
+        }
+      }
+    }
+  }
+}

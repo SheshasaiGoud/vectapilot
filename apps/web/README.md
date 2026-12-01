@@ -2,8 +2,8 @@
 
 A static Next.js site introducing VectaPilot's virtual team. It is built from the real Claude Code
 subagent files in [`.claude/agents/`](../../.claude/agents), so the published team cannot drift
-from the actual one. The same app also builds the customer chat widget (M8, below) for the API to
-serve; the staff dashboard follows in M8 PR 5.
+from the actual one. The same app also builds the customer chat widget and the staff dashboard (M8, below)
+for the API to serve.
 
 ## Run it
 
@@ -53,7 +53,7 @@ they disagree (a teammate without a persona, an unknown milestone owner, a missi
 Deployment: [`.github/workflows/deploy-site.yml`](../../.github/workflows/deploy-site.yml).
 Decision record: [ADR 0002](../../docs/adr/0002-team-site-static-nextjs.md).
 
-## Product pages (M8): the customer widget
+## Product pages (M8): the customer widget and the staff dashboard
 
 One app, two static builds ([ADR 0019](../../docs/adr/0019-sessions-staff-access-and-ui-hosting.md),
 D2 (a) with (i)). The team site never contains a product page; the product build is served by
@@ -61,8 +61,8 @@ the API from its `ui_dir`, on the API's own origin.
 
 ```bash
 npm run build:ui     # product pages only (*.product.tsx) into out-ui/; never with a base path
-npm run check:out    # out/ has no product page and no API path; out-ui/ has the widget
-npm run test:unit    # the widget's state logic: node --test, fixtures only, no network
+npm run check:out    # out/ has no product page and no API path; out-ui/ has the widget and staff pages
+npm run test:unit    # the widget's and the dashboard's state logic: node --test, fixtures only
 npm run check:i18n   # en, hi, te: every key, the same placeholders, no safety key
 npm run test:e2e     # every state in Chromium (after build:ui); see "Browser tests" below
 npm run demo:host -- --business sunrise-clinic   # the widget framed by a business's page
@@ -83,11 +83,69 @@ Run the two builds one after the other, never in parallel: both use `.next/`.
 | API bodies the tests replay | `fixtures/widget/*.json` (synthetic) |
 | Browser tests and their closed stack | `playwright.config.ts`, `e2e/` (`support/serve.ts`, `stack.ts`) |
 | The demo host page | `demo/host.html`, `scripts/demo-host.ts` |
+| Staff dashboard and login pages (`/staff/`, `/staff/login`) | `src/app/staff/page.product.tsx`, `src/app/staff/login/page.product.tsx` |
+| The dashboard's requests and states; the login link's | `src/staff/core/controller.ts`, `login.ts`, `state.ts`, `view.ts` |
+| Plain words for the API's codes; announcements and title (priority and count only) | `src/staff/core/words.ts`, `announce.ts` |
+| API routes the dashboard may call (`/v1/staff/*` only) | `src/staff/api/routes.ts` |
+| The one `document.title` write | `src/staff/ui/browser.ts` |
+| Staff API bodies the tests replay | `fixtures/staff/*.json` (synthetic), guarded by `apps/api/tests/staff/test_web_fixtures.py` |
+| What the dashboard sends and the typed-text rules | `fixtures/staff/requests/bodies.json`, `texts.json` (synthetic), guarded by the same script |
 
 Rules the lint enforces on the product pages (`eslint.config.mjs`): no `dangerouslySetInnerHTML`,
-no `innerHTML`, no `console`, no Web Storage outside `browser.ts`, no `postMessage` or `message`
-listener, no `document.title`. Rules and the decisions behind them:
+no `innerHTML`, no `console`, no Web Storage outside the widget's `browser.ts` (none at all on the
+staff pages: their session is an HttpOnly cookie), no `document.cookie`, no `postMessage` or
+`message` listener, no `document.title` outside `src/staff/ui/browser.ts`. Rules and the decisions behind them:
 [`docs/plans/m8-pr-checks.md`](../../docs/plans/m8-pr-checks.md) (S8, S9, S14, S16, S18, D11).
+
+### The login link and what it leaves behind
+
+The owner's link carries its one-time token in the URL fragment, which no request sends, so it
+reaches no server log and no `Referer`. The login page clears the fragment with
+`history.replaceState` before it sends anything: the token leaves the address bar and this tab's
+session-history entry. The browser's global history (and its address-bar suggestions) still keeps
+the URL as it was opened, which no page can remove; that copy is bounded by the link itself, single
+use and 15 minutes by default (`staff_link_lifetime_seconds`). While a link may still be unused
+("try again", "no answer"), the page tells a member on a shared computer to finish or abandon the
+login (the pre-ship review).
+
+### What the dashboard announces, and its known limit
+
+Every queue page carries `urgent_open` and `unscreened_open`; a rise of either, or an urgent or
+unscreened item on page 1 whose (id, count) was not seen, reloads page 1 and is said once in a
+screen-reader-only `aria-live="assertive"` region ("new or updated ..."). What is seen is a counts
+line outside the sections, drawn from the counts last read, and the title "(N urgent, M
+unscreened) Staff dashboard". While page 1 cannot be read, the title reads "(queue not
+refreshed)", the line "As last read", and an alert outside the sections says that new urgent or
+unscreened hand-offs cannot be announced until it is (zara's PR 5 review, Z1 and Z3). The same
+holds before the queue is first read: while the dashboard starts, or cannot read who is signed in
+(`/v1/staff/me` fails), the title reads "(queue not loaded)", the alert says that urgent or
+unscreened hand-offs cannot be shown or announced, and the dashboard tries again every 10 s by
+itself until it succeeds or the answer is 401 (the pre-ship review).
+
+**Known limit** (Z5): the (id, count) check sees page 1 only. When page 1 is all urgent items, an
+unscreened item beyond it that is resolved while another arrives leaves both counts and page 1
+unchanged, so it is neither announced nor offered as a reload until it reaches page 1 or a count
+moves. Closing it needs a marker from the API (an M9 candidate).
+
+### The staff fixture guard
+
+`fixtures/staff/*.json` are validated against the API's own models (`staff.router.StaffMe`,
+`staff.models`, `staff.review`), the server's derived fields (`system`, `urgent_notice`,
+`takes_label`, `takes_reply`) and its typed-error codes per route, by
+`apps/api/tests/staff/test_web_fixtures.py` (pytest, in the required `api` job, next to PR 4's
+widget guard; red proofs included). It also
+checks what the dashboard sends: every body in `fixtures/staff/requests/bodies.json` against
+`ResolveRequest` / `DecisionRequest`, every row of `texts.json` against the API's own text rules,
+and the lists in `src/staff/api/types.ts` and the limits in `src/staff/core/validate.ts` against the
+API's enums and `max_length`s, and the queue's unscreened reasons and cursor pattern
+(`UNSCREENED_REASONS`, `QUEUE_CURSOR`) against `staff.handoffs`'; every queue page is in the API's
+order and carries both counts (`urgent_open`, `unscreened_open`); the unit tests drive the controller and `validate.ts` with the same
+files. It runs in the `api` job on every pull request (shesha, 2026-11-30). To run it alone:
+
+```bash
+cd apps/api
+uv run pytest tests/staff/test_web_fixtures.py
+```
 
 ### Browser tests (`web e2e`)
 
@@ -111,6 +169,13 @@ port. Any other request fails the test, so a run costs $0 and nothing leaves the
   catch-all keeps the run closed.
 - **`retries: 0`.** A flaky test is a failing test. Timers never wait: `page.clock` moves the
   countdowns, the 5 s poll and the client timeouts.
+- **The staff dashboard** (`e2e/staff-*.spec.ts`, fixtures from `fixtures/staff/`): the login
+  link (the fragment cleared before the login answers), the queue (priority as text and shape,
+  PR 3's readings, filters by keyboard, paging, an urgent rise and an unscreened rise and fall on
+  the 10 s poll), a hand-off's
+  detail, claim and resolve (409s and 422s), session expiry, extraction review and the XSS
+  payloads; each state ends with `expectStaffChecks` (nothing in Web Storage, reflow, axe, focus).
+  The stack refuses any API path outside the page's own prefix (`Stack.apiPrefix`).
 - **`e2e/harness.spec.ts`** makes each check fail on purpose (an unstubbed request, a CSP
   refusal, an axe violation, a hidden focus ring, animated guidance), so a green run means
   something.

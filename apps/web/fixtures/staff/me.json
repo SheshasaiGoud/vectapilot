@@ -1,0 +1,66 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "GET /v1/staff/me",
+  "api": "main (PR 1): vectapilot_api.staff.router.StaffMe",
+  "cases": {
+    "reviewer": {
+      "status": 200,
+      "model": "StaffMe",
+      "body": {
+        "business_id": "sunrise-clinic",
+        "staff_id": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "role": "reviewer",
+        "display_name": "Reviewer One (synthetic)"
+      }
+    },
+    "admin": {
+      "status": 200,
+      "model": "StaffMe",
+      "body": {
+        "business_id": "sunrise-clinic",
+        "staff_id": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "role": "admin",
+        "display_name": "Admin One (synthetic)"
+      }
+    },
+    "paws-and-co": {
+      "status": 200,
+      "model": "StaffMe",
+      "body": {
+        "business_id": "paws-and-co",
+        "staff_id": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "role": "reviewer",
+        "display_name": "Reviewer Two (synthetic)"
+      }
+    },
+    "xss": {
+      "status": 200,
+      "model": "StaffMe",
+      "body": {
+        "business_id": "sunrise-clinic",
+        "staff_id": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "role": "reviewer",
+        "display_name": "display name: <img src=x onerror=\"window.__pwned=1\"> <svg onload=\"window.__pwned=1\"></svg> <script>window.__pwned=1</script> \"><img src=x onerror=window.__pwned=1> javascript:window.__pwned=1 <a href=\"javascript:window.__pwned=1\">link</a>"
+      }
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "no staff session, or it expired or was revoked (the one 401, S3)"
+    },
+    "session-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "sessions cannot be checked now; try again later",
+        "error": "session_store_unavailable"
+      },
+      "note": "the session lookup could not run (S14)"
+    }
+  }
+}

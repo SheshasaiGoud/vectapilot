@@ -1,0 +1,142 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "POST /v1/staff/extractions/{extraction_id}/fields/{field}/decisions",
+  "api": "PR 3 (m8/staff-api): vectapilot_api.staff.review.DecisionResponse (201: the row as stored)",
+  "cases": {
+    "confirmed": {
+      "status": 201,
+      "model": "DecisionResponse",
+      "body": {
+        "id": "d3000000-0000-4000-8000-000000000001",
+        "extraction_id": "e2000000-0000-4000-8000-000000000001",
+        "field": "patient_name",
+        "decision": "confirmed",
+        "value": null,
+        "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "decided_at": "2026-11-24T12:00:10Z"
+      }
+    },
+    "corrected": {
+      "status": 201,
+      "model": "DecisionResponse",
+      "body": {
+        "id": "d3000000-0000-4000-8000-000000000001",
+        "extraction_id": "e2000000-0000-4000-8000-000000000001",
+        "field": "policy_number",
+        "decision": "corrected",
+        "value": "AB123",
+        "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "decided_at": "2026-11-24T12:00:10Z"
+      }
+    },
+    "rejected": {
+      "status": 201,
+      "model": "DecisionResponse",
+      "body": {
+        "id": "d3000000-0000-4000-8000-000000000001",
+        "extraction_id": "e2000000-0000-4000-8000-000000000001",
+        "field": "date_of_birth",
+        "decision": "rejected",
+        "value": null,
+        "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "decided_at": "2026-11-24T12:00:10Z"
+      }
+    },
+    "withdrawn": {
+      "status": 201,
+      "model": "DecisionResponse",
+      "body": {
+        "id": "d3000000-0000-4000-8000-000000000001",
+        "extraction_id": "e2000000-0000-4000-8000-000000000001",
+        "field": "patient_name",
+        "decision": "withdrawn",
+        "value": null,
+        "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "decided_at": "2026-11-24T12:00:10Z"
+      }
+    },
+    "unchanged": {
+      "status": 422,
+      "model": "TypedError",
+      "body": {
+        "detail": "the corrected value is the stored value: confirm the field instead",
+        "error": "correction_unchanged"
+      }
+    },
+    "not-in-review": {
+      "status": 409,
+      "model": "TypedError",
+      "body": {
+        "detail": "this field is not in review: nobody needs to confirm it (correct or reject it instead)",
+        "error": "field_not_in_review"
+      }
+    },
+    "nothing-to-withdraw": {
+      "status": 409,
+      "model": "TypedError",
+      "body": {
+        "detail": "this field has no current decision to withdraw",
+        "error": "nothing_to_withdraw"
+      }
+    },
+    "changed": {
+      "status": 409,
+      "model": "TypedError",
+      "body": {
+        "detail": "this extraction changed while the decision was being stored; reload it",
+        "error": "extraction_changed"
+      }
+    },
+    "field-not-found": {
+      "status": 404,
+      "model": "TypedError",
+      "body": {
+        "detail": "this extraction has no field of this name",
+        "error": "field_not_found"
+      }
+    },
+    "extraction-not-found": {
+      "status": 404,
+      "model": "TypedError",
+      "body": {
+        "detail": "there is no extraction with this id",
+        "error": "extraction_not_found"
+      }
+    },
+    "invalid": {
+      "status": 422,
+      "model": "ClosedValidation",
+      "body": {
+        "detail": "the request is invalid: see problems (location, type)",
+        "error": "invalid_request",
+        "problems": [
+          {
+            "loc": [
+              "body",
+              "value"
+            ],
+            "type": "value_error"
+          }
+        ]
+      }
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "no staff session, or it expired or was revoked (the one 401, S3)"
+    },
+    "store-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "extractions cannot be read or reviewed now; try again later",
+        "error": "extraction_store_unavailable"
+      }
+    }
+  }
+}

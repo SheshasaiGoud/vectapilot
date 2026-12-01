@@ -12,7 +12,7 @@
     "start": "next start",
     "lint": "eslint",
     "avatars": "node scripts/generate-avatars.mjs",
-    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./scripts/test-hooks.mjs --test --test-timeout=10000 \"src/widget/**/*.test.ts\"",
+    "test:unit": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON --import ./scripts/test-hooks.mjs --test --test-timeout=10000 \"src/widget/**/*.test.ts\" \"src/staff/**/*.test.ts\"",
     "check:i18n": "node --disable-warning=MODULE_TYPELESS_PACKAGE_JSON scripts/check-i18n.ts",
     "check:out": "node scripts/check-site-out.mjs --site out --product out-ui",
     "test:e2e": "playwright test",

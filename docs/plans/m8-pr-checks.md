@@ -1756,6 +1756,303 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
 - **Tests:** as PR 4 (unit, fixture guard, lint rules, e2e under D8 (a) with the same pass
   rule), plus session expiry, a 409 claim, and an urgent item visible under every filter
   combination in the UI state logic.
+- **Step 5a (built 2026-11-30, sofia, on fixtures, against PR 3's working tree on
+  `m8/staff-api` as read that day; its plan's PR 3 review round and the decisions of
+  2026-11-30 apply).** Only `apps/web` and this entry; no package, no change under `apps/api`,
+  `packages`, `evals`, `data/` or `.github/`. Pushed only after PR 3 merges (the plan is
+  reconciled with PR 3's copy then).
+  - **Files:** `src/app/staff/page.product.tsx` (`staff.html`, served at `/staff/`) and
+    `src/app/staff/login/page.product.tsx` (`staff/login.html`, `/staff/login`), the names PR
+    2b's `ui.pages` serves; `src/staff/` (`api/` routes, client, types, parsers; `core/`
+    controller, login, state, view, plain words, announcements, validation; `ui/` markup, roots,
+    `browser.ts`; `tests/`); `fixtures/staff/` (10 files, 88 cases); `scripts/test_staff_fixtures.py`
+    (the fixture guard); `e2e/staff-*.spec.ts` and `e2e/support/staff.ts`; changed:
+    `eslint.config.mjs`, `package.json` (`test:unit` also runs `src/staff/`),
+    `scripts/check-site-out.mjs` (positive control: both staff pages and a file naming
+    `/v1/staff/`), `src/app/product.css` (`@source "../staff"`), `e2e/support/serve.ts`
+    (the staff pages with PR 2b's dashboard headers), `e2e/support/stack.ts` (`apiPrefix`,
+    `staffFixture`), `README.md`.
+  - **Login** (D4 (a)): the fragment is read once and cleared with `history.replaceState`
+    before the login request goes out (checked in the browser while the request is held); JSON
+    `{token}`, the page's Origin, no Referer; 204 → `location.replace("/staff/")`, no history
+    entry; 401 "expired or already used"; 503 "your link was not used" with Try again (the token
+    in memory only); no answer → Try again allowed (a used link then answers 401). Nothing to
+    type (3.3.8).
+  - **Queue:** the server's order and filters, never filtered, sorted or dropped in the browser;
+    a page it cannot read is not shown in part (the last one stays, with an alert). Priority as
+    text and a shape (▲ urgent, ◆ high, ● normal; colour only repeats it). PR 3's
+    `urgent_notice` wherever set; an urgent item never carries the "System" tag, which shows only
+    on a non-urgent system item without a notice. Status (open and claimed, open, claimed,
+    resolved) and system (all, system only, hide system) as radio groups, with the note that
+    urgent and unscreened items are shown whatever the filters say. Keyset paging with the opaque
+    cursor; a 422 (`invalid_cursor` or the closed one) reloads from the first page and says so.
+  - **Urgent news** (zara's PR 3 review, S18): the first read sets the baseline; afterwards a
+    rise of `urgent_open`, or an urgent item not seen before on a first page (one resolved while
+    another arrived), reloads from the first page and fills the always-present
+    `aria-live="assertive"` region with "Urgent alert K: new urgent hand-off. N urgent open. ..."
+    (K numbers the announcements, step 5b); the title is
+    "(N urgent) Staff dashboard". Both are built from fixed words and counts only
+    (`core/announce.ts`, checked against a fixed alphabet).
+  - **Polling (P7):** the first page every 10 s with the current filters. With one page shown
+    it is replaced; with more, a change that is not urgent offers "Reload from the first page"
+    rather than moving pages under the reader (an urgent rise reloads anyway). A poll that
+    shows the open hand-off with another count, priority, status or claim offers "Reload this
+    hand-off".
+  - **Detail:** the masked message (or "not available", never filled in), the guidance as sent
+    (`lang="en"`), reason and origin in plain words, intent, count, times, the trace id with a
+    Copy button (the id stays selectable when the clipboard refuses), the session's actions
+    read-only (summary or "No summary available", result ids, failure in words). Claim; resolve
+    only by the member who claimed it, sending `seen_count` = the count shown, a label only where
+    `takes_label` (required there, named in text before sending), a reply only where
+    `takes_reply` (checked by the server's rules in code points). 409 `already_claimed`,
+    `handoff_changed` (reload, label cleared, the new count sent next), `not_claimed`, 422
+    `label_required`/`label_refused`/`reply_not_shown` and 404 are each said in text; a claim or
+    resolve with no answer is never guessed (the hand-off is read again).
+  - **Extraction review:** the list (needs review, reviewed, complete; counts only; keyset
+    paging) and one extraction: per field status, level, reasons, value, quote span, page,
+    number of decisions and the current decision (by you or another member). Confirm (fields in
+    review only), Correct (one line, at most 200 code points, no space around it, no control or
+    separator but ZWNJ/ZWJ, not the stored value: each problem names the field; the server's
+    422 `correction_unchanged` too), Reject, and Withdraw (PR 3's `withdrawn`) where a decision
+    exists; one decision at a time. A standing notice: the document is not stored.
+  - **Session expiry:** any 401 signs out into "Your session has ended. Log in again: open a new
+    one-time login link from the owner." The state keeps no item, text or name, polling stops
+    (no timer left), the title drops its count, and a late answer is dropped. Log out (204) and
+    a 401 on load ("You are not logged in") likewise.
+  - **Tests:** 199 unit tests in 9 files under `src/staff/tests/` (459 with the widget's 260),
+    including an urgent item under all 12 status × system combinations, a 409 claim, a 409
+    `handoff_changed` reload with the next `seen_count`, session expiry on load, on a poll, on a
+    claim and on a decision, and S18/S19 checks on every announcement and title. Mutation probe
+    (in place, restored byte-identical): 15 mutants of the rules above, 15 killed (one, the
+    poller left running after a sign-out, survived until a "no timer left" check was added).
+    Lint: 11 red samples on staff files (title outside `ui/browser.ts`, `window.document.title`,
+    `document["title"]`, Web Storage, `document.cookie`, `dangerouslySetInnerHTML`, `console`,
+    `postMessage`) each fail; 2 controls are clean.
+  - **The fixture guard** (`scripts/test_staff_fixtures.py`, pytest): every case validated
+    strictly against the API's models at a status its route declares, the four derived fields
+    equal to `staff.handoffs`' own functions, cursors of the route's form, typed-error codes per
+    route and status from PR 3's refusal enums or quoted in the raising module, `none` bodies
+    that must not validate, and 37 red-proof rows. The API source root is `VECTAPILOT_API_SRC`
+    (default: this repository's `apps/api/src`). Run against PR 3's working tree with main's
+    virtualenv, no bytecode written: 131 passed. Against `main` it cannot import
+    `vectapilot_api.staff.extractions` yet (expected until PR 3 merges).
+  - **Browser** (D8 (a), PR 4's pass rule: both projects, keyboard only, reduced motion, axe
+    with zero violations and no disabled rule, `retries: 0`, the API stubbed in the browser and
+    any other request failing): 29 staff tests × 2 projects = 58 (login 4, queue and detail 14,
+    review 4, XSS 1, motion 2, harness 4); the whole suite 414 passed, 0 flaky, 0 retried
+    (Node 24.21.0, `@playwright/test` 1.65.0, Chromium headless shell, macOS, 2026-11-30);
+    the staff specs 174 of 174 in three repeats.
+  - [proposal] **The admin upload is not built.** PR 3 exposes `POST /v1/staff/extractions?kind=`
+    (admin), but no staff route lists the business's document kinds, so the page would either
+    hard-code kinds (rule 9) or make an admin type a kind name. It stays out (cut 3) until a
+    route names the kinds (for example in `GET /v1/staff/me` or a small kinds route).
+  - [proposal] **The fixture guard runs in no CI job yet**: the `api` job runs `apps/api`'s
+    tests only and the `web` job has no Python. At merge (after PR 3), either move it to
+    `apps/api/tests/staff/test_web_fixtures.py` (as PR 4's) or add one step to the `api` job;
+    both are outside this step's paths.
+  - [proposal] Timings P7 does not name: a 15 s client bound for every staff call. The dashboard
+    is English only (D9 names the widget's chrome).
+  - [proposal] Filter radios: arrow keys check each radio on the way, and each choice reads the
+    queue again (WCAG 3.2.2 allows it: no change of context); a later answer replaces an earlier
+    one.
+  - [proposal] Busy buttons are `aria-disabled`, not `disabled`, so keyboard focus never drops
+    to the page while a claim, resolve or decision is in flight; a control that goes away hands
+    focus to its section (or to the signed-out notice).
+- **Step 5b (review round, 2026-11-30, sofia; read-only reviews by zara-safety, ananya-rag,
+  noah-evals and a mutation pass).** Still only `apps/web` and this entry; no package.
+  - **Urgent news (zara):** a "Load more" whose page answers a higher `urgent_open` drops that
+    page and reads the first page again, which announces the rise; each urgent announcement
+    carries its number ("Urgent alert K: ..."), so two in a row never read the same, and the
+    region (and its visible banner) is emptied when `urgent_open` falls. A poll answer older
+    than a load that started meanwhile (a claim's own refresh) is dropped (mutation review: it
+    showed the pre-claim row and a false "changed" banner).
+  - **Resolve what was read (zara):** Resolve is busy while the hand-off is read again; a reload
+    that shows a new count moves focus to the customer's message and, when a reply was drafted,
+    the next press asks the member to check it against the new message (the press after that, or
+    an edit, sends it). A closed 422 names the reply only when its location is `["body",
+    "reply"]`; otherwise "this page and the server disagree" (noah). `label_required` /
+    `label_refused` no longer blame a raise (a raise is 409 `handoff_changed` first: noah).
+  - **Login (zara):** the fragment is read once, by the first `start()`; a second `start()`
+    (React's dev remount) sends no second login and shows the first one's answer; the browser
+    tests check the address bar has no fragment in every end state and 5 s later.
+  - **Extraction review (ananya):** a stored value, quote or corrected value with a character the
+    server refuses in a correction (soft hyphen, zero-width, bidi control, …; never ZWNJ/ZWJ) is
+    shown written out ("Meh⟨U+00AD⟩ta") with a sentence saying so; values keep their spaces
+    (`pre-wrap`); "No level"; a field without a value says what Confirm and Reject mean there;
+    the list reads "Reviewed: every field in review decided" and the extraction "Stored status:
+    needs review · N of M fields in review decided"; Enter never submits during an IME
+    composition; Back waits for a decision in flight; a 201 it cannot read (or for another field)
+    says "saved, but the answer could not be read" and reloads; 403 `cross_site_refused` is named
+    as such. The not-stored notice now lists what is kept (values, quotes, page numbers, the
+    file's hash, the trace id, staff decisions) and that rows are hidden at expiry and deleted
+    when the owner purges them (ADR 0017).
+  - **Counts (noah):** "N hand-offs in this item" / "Hand-offs merged into this item (count)"
+    (S17's merge count, not the session's). The S19 test scans the review list and an extraction
+    too, and every browser state's text is checked for "%" and "rate".
+  - **The fixture guard (zara, noah, ananya):** `fixtures/staff/requests/bodies.json` (every
+    resolve and decision body the dashboard sends, each tied to the response fixture it is sent
+    from; the unit tests check the controller sends exactly these) and `texts.json` (27 correction
+    and 12 reply rows, accepted or refused) are validated against `ResolveRequest`,
+    `DecisionRequest` and `decision_refusal`; the lists in `src/staff/api/types.ts` and
+    `REPLY_MAX` / `VALUE_MAX` in `src/staff/core/validate.ts` must equal the API models' enums and
+    `max_length`s. 30 new red proofs. Run against PR 3's working tree: 219 passed (ruff and strict
+    mypy clean with the API's config).
+  - **[proposal, open for shesha] The label definitions (M11's labelling protocol, noah):**
+    "Needed: this hand-off needed a person", "Not needed: no person was needed", "Unsure: I
+    cannot tell", under the line "Label the hand-off as it reached staff: did it need a person?
+    Choose Unsure when you cannot tell; it is counted on its own, never as either." The earlier
+    "the assistant could have handled it" was a narrower, counterfactual definition.
+  - **[proposal, open for shesha] The fixture guard in CI** (zara, noah): move it to
+    `apps/api/tests/staff/test_web_fixtures.py` at merge, after PR 3 (next to PR 4's guard; the
+    `VECTAPILOT_API_SRC` setting then goes), or add one step to the `api` job.
+  - **[open for shesha] Unscreened hand-offs below urgent (zara):** an unscreened (`guard_error`,
+    `guards_not_configured`, `not_covered_language`) hand-off at high or normal priority reads
+    "treat as a possible emergency" but is neither counted nor announced, and may sort beyond the
+    first page. Recorded as a gap; the fix proposed is in PR 3 (`unscreened_open` and/or ordering
+    unscreened items with the urgent ones), not in the dashboard alone.
+  - **Decided 2026-11-30 (shesha):** the label wording above is kept and frozen before the first
+    real label; the fixture guard moves to `apps/api/tests/staff/test_web_fixtures.py` after PR 3
+    merges (the required `api` job runs it; `VECTAPILOT_API_SRC` goes; done 2026-11-30, the guard is
+    `apps/api/tests/staff/test_web_fixtures.py`); unscreened hand-offs below
+    urgent are fixed by a small API follow-up (`m8/staff-unscreened`: unscreened items sort with
+    the urgent ones and an `unscreened_open` count), which PR 5 consumes and announces like urgent;
+    PR 5 ships after it.
+  - **Verified (Node 24.21.0, macOS, 2026-11-30):** lint clean; 560 unit tests (300 staff);
+    `check:i18n`, `build`, `build:ui`, `check:out` pass; Playwright 420 passed, 0 flaky, the staff
+    specs 192 of 192 in three repeats. Mutation: 34 mutants (the 14 survivors of the review's
+    pass, R1, a combined M28+R1, and 18 of this round's own rules) in place, each restored
+    byte-identical (SHA-256): 31 killed; 3 equivalent and kept as commented defence in depth
+    (M25: the urgent ids cleared on sign-out; M28: the poll's filter check, subsumed by the load
+    sequence since R1; M43: `keepLabel`'s `takesLabel`, never sent where false). One e2e-only
+    mutant (no focus move on a new version) killed after `build:ui`.
+- **Step 5c (2026-11-30, sofia: the dashboard follows `m8/staff-unscreened`, read from diego's
+  worktree, final contract).** Still only `apps/web` and this entry; no package. PR 5 needs that
+  follow-up merged first (decided above): it reads only `v2` cursors and requires
+  `unscreened_open`, so against PR 3 alone every page is "could not be loaded".
+  - **Contract:** `QUEUE_CURSOR` is `staff.handoffs.CURSOR_PATTERN` (`v2.<rank 0-3>.…`; PR 3's
+    retired form never reaches a URL and makes a page unreadable); `QueuePage.unscreenedOpen`
+    (`int ≥ 0`, required); `UNSCREENED_REASONS` and `queueRank` mirror `staff.handoffs` (rank 0
+    urgent, 1 unscreened below urgent, 2 high, 3 normal), used only to tell which items are "ahead"
+    (the order stays the server's).
+  - **News:** a rise of either count, or an item of rank 0 or 1 on page 1 whose (id, count) was
+    not seen (a swap, a merge, a raise), reloads from page 1 and puts one numbered assertive alert
+    in the existing region: "Urgent alert K: new urgent hand-off" / "new unscreened hand-off: its
+    safety check could not run" / both, then "N urgent not resolved, M unscreened not resolved. The
+    queue was reloaded from the first page." A "Load more" answering a higher count drops its page
+    and reads page 1. A change of either count without news (one or both fall) empties the region
+    and its banner, since the text carries both counts. Resolved items are never news.
+  - **Counts (S19, "not resolved", never "open"):** title "(N urgent, M unscreened) Staff
+    dashboard" while either is above zero; the queue's summary "K hand-offs shown · N urgent not
+    resolved, M unscreened not resolved"; the filter note defines "unscreened" and says both kinds
+    are shown whatever the filters say until resolved. Fixed words and counts only (S18).
+  - **Fixtures and guard:** `queue.json` with `v2` cursors and `unscreened_open` on every page,
+    `urgent-only` and `resolved` holding the claimed unscreened item (the status bypass) and in the
+    API's order, new `unscreened-raised` and `both-raised` (91 cases). The guard checks each page's
+    order by `queue_rank`, `unscreened_open` ≥ its unresolved rank-1 items, `UNSCREENED_REASONS`
+    and `QUEUE_CURSOR` against `staff.handoffs`; 10 new red proofs and 1 accepted variant.
+  - **Tests:** unit 590 (330 staff): the 12 filter combinations also show the unscreened item,
+    rise, both at once, Load more, swap, merge, raise, high/normal counts no news, resolved no news,
+    both filters keep the baseline, each fall and both falls, rise-with-fall, the stale offer, the
+    titles, S18/S19 and "never open" over every alert, title and summary. Browser: the unscreened
+    rise and fall on the 10 s poll in both projects with axe and the full staff checks. Mutation:
+    22 mutants of the new rules (U01–U22) and 5 of the guard's new checks (G1–G5), in place, each
+    restored byte-identical (SHA-256): all killed after 3 tests were added (U20, U21, G5).
+  - **Verified (Node 24.21.0, macOS, 2026-11-30, fixture guard against diego's worktree):** lint
+    clean; `tsc` clean; 590 unit tests; `check:i18n`, `build`, `build:ui`, `check:out` pass;
+    fixture guard 233 passed; Playwright 422 passed, 0 flaky, the staff specs 198 of 198 in three
+    repeats.
+- **Step 5d (2026-11-30, sofia: zara-safety's read-only review of the unscreened and urgent news,
+  Z1–Z6).** Still only `apps/web` and this entry; no package.
+  - **A queue that cannot be read (Z1):** while page 1 fails (a poll, a reload, a filter), the
+    title reads "(queue not refreshed) Staff dashboard" ("(queue not loaded)" before the first
+    read) in place of counts that would be stale; an alert outside the sections, seen on Review
+    too, says "The queue could not be refreshed: new urgent or unscreened hand-offs cannot be
+    announced until it is." with the reason in fixed words. It is said once when polls start
+    failing and again only on a member's own reload; the first good read clears it, and the kept
+    counts announce a rise made during the outage. A further page that fails stays in the queue
+    section ("The next page could not be loaded").
+  - **The banner split (Z3):** the assertive region is screen-reader only and still emptied when a
+    count falls (open question 1, confirmed for the live region); what is seen is a counts line
+    outside the sections, drawn from the counts last read whenever either is above zero ("As last
+    read: …" during an outage), not live, so an unrelated fall or an S17 rank change never empties
+    it while an urgent item is open.
+  - **Counts on load (Z4):** a load that finds urgent or unscreened hand-offs says both counts in
+    the polite region ("Queue loaded: 5 hand-offs shown. 1 urgent not resolved, 1 unscreened not
+    resolved.").
+  - **Wording (Z6):** "new or updated urgent hand-off" / "new or updated unscreened hand-off: its
+    safety check could not run" (the key stays (id, count): a merge or a raise is news too).
+  - **Known limit (Z5):** the (id, count) check sees page 1 only; with page 1 all urgent, an
+    unscreened item beyond it resolved while another arrives is neither announced nor offered as a
+    reload until it reaches page 1 or a count moves. In the controller's docstring and the README;
+    closing it needs an API marker (an M9 candidate).
+  - **API side, not in this step (Z2, diego):** `QueueService.page` reads the page and the two
+    counts in three READ COMMITTED statements, so a count can see a row the page missed (a double
+    announcement) or miss a row raised between them (one poll late). Proposed:
+    `business_transaction(business_id, snapshot=True)` there and "one snapshot with the page" in
+    the docstring; the lead decides with the integration run. The fixture guard's "`unscreened_open`
+    ≥ the page's unresolved rank-1 items" holds for the fixtures; the live API keeps it only with
+    one snapshot.
+  - **Verified (Node 24.21.0, macOS, 2026-11-30, fixture guard against diego's worktree):** lint
+    clean; `tsc` clean; 601 unit tests; `check:i18n`, `build`, `build:ui`, `check:out` pass; fixture
+    guard 233 passed; Playwright 424 passed, 0 flaky, the staff specs 204 of 204 in three repeats.
+- **Step 5e (pre-ship review, 2026-11-30, sofia: eight findings, each confirmed by an adversarial
+  verifier).** Still only `apps/web` and this entry; no package. New tests in
+  `src/staff/tests/preship.test.ts` (27, one block per finding) and 3 browser tests in
+  `e2e/staff-queue.spec.ts`.
+  - **P1, a failed `GET /v1/staff/me` was quiet indefinitely:** no poll, no retry, a plain title.
+    Now the title is "(queue not loaded) Staff dashboard" from the first effect, while the
+    dashboard starts, cannot read who is signed in, or has not read a first page; the alert is
+    Z1's "could not be loaded" wording (urgent or unscreened hand-offs cannot be shown or
+    announced), the reason in fixed words and "The dashboard tries again every 10 seconds."; and
+    the read is retried by itself on the poll interval, one request at a time (the next waits an
+    interval after the last answer or the 15 s client bound), until it succeeds or answers 401
+    ("not signed in", no timer left). Said once; again only on the member's own Try again.
+    Bounded by rate and by one request in flight, not by a count: a count would bring back the
+    silent dashboard this finding is about, and the queue's own poll runs at the same rate for as
+    long as the page is open. The title now sticks: `ui/browser.ts` keeps it against the route's
+    own `<title>`, which hydration commits after the dashboard's first effect (seen in the browser
+    test; the plain write was put back).
+  - **P2, a poll that was the first good read skipped Z4:** it now says "Queue loaded: N hand-offs
+    shown. X urgent not resolved, Y unscreened not resolved." politely, as a first load does (the
+    baseline: nothing assertive).
+  - **P3, "not left in the history" overclaimed:** the login docstring and the README now say only
+    the address bar and the tab's session-history entry are cleared; the browser's global history
+    keeps the URL, bounded by single use and the link's lifetime (15 minutes by default). The
+    "try again" and "no answer" texts add: "On a shared computer, finish or abandon this login
+    before you leave: the browser's history keeps the link, which works until it is used or expires."
+  - **P4, the focus fallback could land on a heading that cannot take focus** (focus dropped to the
+    page, for example after every "Load more"): both section headings take `tabIndex={-1}`;
+    `focusById` counts a move only when `document.activeElement` is the element; each section names
+    its own fallback (`data-vp-focus-home`, read when focus arrives), so a control that goes away
+    hands focus to its own section; "Load more" (hand-offs and extractions) stays on the page,
+    `aria-disabled`, while its page loads.
+  - **P5, leaving or switching a hand-off during a claim or resolve dropped its outcome:**
+    `openHandoff` and `closeHandoff` are refused while a claim or resolve is in flight, and `busy` is
+    now held until its outcome and the read it leads to are on screen; "Back to the queue" and the
+    queue's rows are `aria-disabled` meanwhile. Both the claim and the resolve test hold that read
+    and press Back during it. Trade-off, accepted: a hung POST then a hung read keep the hand-off
+    open for up to two client timeouts (15 s each, about 30 s), so an urgent item that arrives
+    meanwhile can be seen in the queue but opened only after that. The queue's polls, title and
+    alerts keep running.
+  - **P6, `openExtraction` bypassed the decision guard:** refused while a decision is in flight
+    (which was then dropped, or a second decision allowed); `busyField` is held through the read
+    the decision leads to; the list's rows are `aria-disabled` meanwhile.
+  - **P7, a failed reload was overwritten by "reloaded" or "read it again below":** an outcome is
+    now its words plus "It has been reloaded." (or "Read it again below, then resolve it.") only
+    when the read succeeds, and its words plus why the read failed (or "no longer available")
+    when it does not. What the action did (a notice, a cleared draft) is kept either way.
+  - **P8, a refused cursor whose reload failed was reported as "reloaded from the first page":**
+    `#loadQueue` and `#loadReview` return whether they applied a page; the note is added only then
+    (a failed reload's error stays, and a reload replaced by a newer load adds nothing).
+  - **Mutation:** 15 mutants of these rules in place, each restored byte-identical (SHA-256): 15
+    killed by the unit tests. In the browser, after `build:ui`: the heading without `tabIndex`,
+    "Load more" unmounted while loading and the title not kept were each killed; a Back press
+    with the controller's guard removed survived there (the view's `aria-disabled` already drops
+    the press), so that guard is pinned by the unit test, and the browser test pins the view.
+  - **Verified (Node 24.21.0, macOS, 2026-11-30):** lint clean; `tsc` clean; 628 unit tests;
+    `check:i18n`, `build`, `build:ui`, `check:out` pass; fixture guard
+    (`apps/api/tests/staff/test_web_fixtures.py`) 232 passed; Playwright 430 passed, 0 flaky,
+    the staff specs 222 of 222 in three repeats.
 
 ## PR 6 — `m8/close-out` (shesha's steps; maya, sofia and diego help)
 1. **Local smoke** (`make up`, fake provider): for each sample business, a session, a message

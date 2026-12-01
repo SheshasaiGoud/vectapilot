@@ -45,6 +45,11 @@ export function fixture(file: string, name: string): FixtureCase {
   return readFixture(WEB_DIR, file, name);
 }
 
+/** A copy of one case of `fixtures/staff/<file>.json` (the dashboard's, M8 PR 5). */
+export function staffFixture(file: string, name: string): FixtureCase {
+  return readFixture(WEB_DIR, file, name, "staff");
+}
+
 // ── Replies ─────────────────────────────────────────────────────────────────────────────────────
 
 /** A reply held until the test releases it (the "working" state is on screen meanwhile); one
@@ -99,6 +104,8 @@ export class Stack {
   readonly pageErrors: string[] = [];
   readonly consoleErrors: string[] = [];
   business: BusinessContext | null = null;
+  /** The one API prefix a test may call (S10): the widget's, or the dashboard's (M8 PR 5). */
+  apiPrefix: string = WIDGET_API_PREFIX;
   readonly #replies = new Map<string, Reply[]>();
   readonly #hosts = new Map<string, string>();
   readonly #servedStatuses = new Set<number>();
@@ -207,8 +214,8 @@ export class Stack {
     };
     this.calls.push(call);
     const key = `${call.method} ${call.path}`;
-    // S10: the widget calls only `/v1/widget/*`, never with a query.
-    const queue = url.pathname.startsWith(WIDGET_API_PREFIX) ? this.#replies.get(key) : undefined;
+    // S10: a page calls only its own prefix (`/v1/widget/*` or, on the dashboard, `/v1/staff/*`).
+    const queue = url.pathname.startsWith(this.apiPrefix) ? this.#replies.get(key) : undefined;
     if (queue === undefined || queue.length === 0) {
       this.unanswered.push(`API call with no stub: ${key}`);
       return route.abort("blockedbyclient");
