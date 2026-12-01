@@ -94,9 +94,9 @@ jobs:
       # Read from the same report; M7's red-team gate above is unchanged.
       - name: Parity gate (widget red-team parity, PII at rest)
         run: uv run python scripts/parity_gate.py "$RUNNER_TEMP/pytest.xml"
-      # Same script as `make coverage` (ADR 0006): gateway/, guards/ (M7) and auth/ (M8), each
-      # combined >= 95.00 % and branches >= 95 %.
-      - name: Coverage gate (gateway, guards, auth)
+      # Same script as `make coverage` (ADR 0006): gateway/, guards/ (M7), auth/ (M8) and
+      # trace/ (M9), each combined >= 95.00 % and branches >= 95 %.
+      - name: Coverage gate (gateway, guards, auth, trace)
         run: uv run python scripts/coverage_gate.py
 
   # The MCP server (M5 PR 5, ADR 0016 decision 8): its own uv project and lock in

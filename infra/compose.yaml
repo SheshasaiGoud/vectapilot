@@ -45,6 +45,10 @@ x-api-environment: &api-environment
   # and every non-GET staff route compare the request's Origin with it (without it they answer
   # 403). http is accepted for localhost and 127.0.0.1 outside production only.
   VECTAPILOT_PUBLIC_ORIGIN: http://localhost:8000
+  # M9 PR 1 (ADR 0020, P2): each request's trace is handed to the store. Until M9 PR 2 brings the
+  # store, the trace is discarded as with "off" (the default everywhere else); production's value
+  # waits for M10.
+  VECTAPILOT_TRACE_STORE: "on"
 
 services:
   postgres:

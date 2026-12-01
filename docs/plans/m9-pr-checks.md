@@ -676,6 +676,32 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   the in-memory sink: ananya A5); the `rag_*` and `embeddings_*` Settings defaults pinned (A4);
   `TELEMETRY_OFF` test unchanged; no import of `opentelemetry` in `src/`.
 - **Window:** no fenced path; may merge.
+- **Review round 1 (2026-12-01; zara-safety, noah-evals, a 40-mutant pass by noah-evals; applied
+  by diego):**
+  - **Closed codes** (zara 1): `kind`, `reason`, `priority`, `intent`, `decided_by`, `action`,
+    `phase`, `tool` and `durations_ms`' keys are `Literal`s of their source enums' members
+    (copied; a test compares each with its sources both ways), so a code-shaped word such as
+    `overdose` is rejected; `outcome` alone keeps migration 0006's shape (leo 5). `phase` is
+    closed too (`AuditPhase`), stricter than the review asked.
+  - **Tree integrity** (noah 1): a span takes its buffer slot when it opens; a span or record
+    whose parent was lost is re-parented to the root and counted `orphaned`; the root carries
+    `spans_dropped` and `records_dropped` (counts, new O1 keys) when the trace lost anything,
+    spans still open at the hand-off included. Spans and records carry `seq` (noah 4a).
+  - **Counts and statuses:** `Untraced.APP_ERROR` for an exception before any response (noah 3);
+    the root maps an exception as a child span does (`timeout` for a `TimeoutError`, noah 4b);
+    the root's end is "handed to the server" (noah 4c: PR 4's header says so).
+  - **Smaller:** `append_record` is private (`_append_record`) with a test that no module outside
+    `trace/` reaches a buffer's records; PR 2 makes it its gated entry point (zara 3). A bind
+    after the hand-off changes nothing and is counted (zara 7). The middleware keeps an
+    exception's class name and status, never the object (zara 6). Tests: an inbound
+    `traceparent` and `X-Trace-Id` are never used (zara 4); `customer_ref` in the canary's
+    secrets (zara 5); the root ends at the last byte, not when the app returns, and a refused
+    type wins over `TimeoutError` (mutation survivors R06 and R14, now killed).
+  - **Proposal 1 applied:** `trace/` joins the coverage gate (95 % combined and branch-only).
+  - **Moved on:** the attribute keys O1 allows that PR 2's records need (noah 2: `prompt_version`,
+    `routing`, `router_timeout`, `steps`, model ids and aliases, catalog version) are added in
+    PR 2 with their mapping, reviewed by zara; `action_id` and `router_artifact` sources (zara 2)
+    go to PR 3.
 
 ## PR 2 — `m9/trace-store` (diego; noah reviews rows and cost columns, zara the canary and purge, leo the grants) · L · after PR 1, D3, D4
 - **Migration M9-a** (the next free number, P6), additive only:
@@ -727,6 +753,23 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   embeddings loggers (ananya A5); the purge's DELETE targets equal the fixed list; the
   downgrade in a rolled-back transaction; `llm_calls` columns equal `CallRecord`'s fields plus
   the retention columns.
+- **From PR 1's review round:**
+  - the allow-list grows by the keys `agent_turn`, `rag_answer` and `llm_call` need
+    (`prompt_version`, `routing`, `router_timeout`, `steps`, model ids and aliases, catalog
+    version; closed `Literal`s where the source is closed, the gateway's `OpaqueId` rule
+    otherwise), zara reviews, and the pinned key-set test changes with them (noah 2);
+  - `_append_record` becomes the sink's gated entry point (zara 3); records are ordered by
+    `(emitted_offset_ms, seq)` (noah 4a);
+  - noah checks that no record of a traced route has a null `trace_id` (for example a guard
+    record made before the widget's trace id exists), or every such turn is dropped (zara);
+  - **KB ingest cost [decided 2026-12-01, shesha: (b)]** (noah 5, zara's open question 1):
+    `/v1/kb/documents` and `/v1/kb/reindex` set no `X-Trace-Id` and their `embedding_call`
+    records carry `trace_id = None`, so as built they store nothing. (a) the report says "KB
+    ingest cost not measured"; **(b)** the sink stores such records whose `operation` is in a
+    closed set (`kb-ingest`, `kb-reindex`) as business-level `embedding_calls` rows with no span,
+    the business from the header seam (local, test and ci only) and the report labelling them
+    "header seam, unverified business"; (c) a server-made trace id on the KB routes (a route
+    edit, which O4 forbids).
 - **Measured, labelled plumbing:** the sink's added time per widget turn (on vs off, at
   concurrency 1 and above 1, fake provider, `make up`, n and machine stated); the tables' size
   (`pg_total_relation_size`) before and after a seeded fake run and after a purge plus `VACUUM`;
@@ -766,6 +809,10 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   parity gate and the red-team answer runner run once with tracing on, identical outcomes;
   canary gate green; `/v1/agent` responses unchanged. zara or leo confirm the G13 handling
   (ananya A3, leo 1).
+- **From PR 1's review (zara 2):** `action_id` is set only from `PendingAction.id` or the confirm
+  result, and `router_artifact` only from the loaded artifact's own sha256 (compared; anything
+  else dropped); the canary adds `token_sha256(TOKEN)`, `STAFF_ID` and the staff session id
+  under every key.
 - **Window:** touches only M8 modules and `create_app`'s wiring; may merge.
 
 ## PR 4 — `m9/ops-report` (noah; diego reviews the SQL, zara the isolation) · M · starts after PR 1 on fixtures, merges after PR 2 · D5–D8, D16
@@ -792,6 +839,10 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   - by scenario design tag when the input is a scenario run (kenji 6);
   - the header: synthetic, server-side, commit, catalog and prompt versions,
     `rag_retrieval_mode`, `context_k`, `min_score` (provisional), configuration.
+    The header also says latency ends when the final message is handed to the server (noah 4c),
+    and "trace completeness" counts traces whose root has no `spans_dropped` or
+    `records_dropped`; per-business cost totals over incomplete traces are lower bounds, and
+    crashed requests (`app_error`) are counted apart from refusals (PR 1's review round).
 - **H scaffolds** (D16): stubs, contract tests as strict xfails, and a guide under
   `docs/learning/m9-*.md`.
 - **Tests:** determinism (same input, same bytes); the p95 rules; lower bounds; a cross-business

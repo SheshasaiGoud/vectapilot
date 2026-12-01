@@ -100,6 +100,10 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     "handoff_store_timeout_seconds": 2.0,
     "handoff_poll_limit_session_per_minute": 100_000,
     "handoff_poll_limit_business_per_minute": 100_000,
+    # M9 PR 1 (P2, P3): the defaults. Tests that trace turn it on and read the traces from memory
+    # (`tests/trace/sinks.py`).
+    "trace_store": "off",
+    "trace_buffer_cap": 256,
 }
 """Every Settings field, explicitly (a test checks none is missing): none comes from the shell."""
 

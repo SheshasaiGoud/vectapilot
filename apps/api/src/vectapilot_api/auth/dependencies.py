@@ -62,6 +62,7 @@ from vectapilot_api.business import BUSINESS_HEADER
 from vectapilot_api.config import Settings
 from vectapilot_api.db import Database
 from vectapilot_api.kb.types import KbError
+from vectapilot_api.trace.context import bind_business, bind_customer_session
 
 logger = logging.getLogger("vectapilot_api.auth")
 
@@ -158,6 +159,9 @@ async def get_customer_session(request: Request) -> CustomerSession:
     else:
         if session is None:
             raise unauthorized(bearer=True)
+        # M9 PR 1 (O4): the request's trace names the session's business and `sessions.id`, never
+        # the token, its hash or `customer_ref`. Never raises.
+        bind_customer_session(session.business_id, session.session_id)
         return session
     raise failure  # outside the `except`: nothing (and no message) is chained to it
 
@@ -186,6 +190,9 @@ class StaffAccess:
         else:
             if session is None:
                 raise unauthorized(bearer=False)
+            # M9 PR 1 (O4, zara Z8): the request's trace names the business only, never the
+            # member or the staff session. Never raises.
+            bind_business(session.business_id)
             if not session.may(self.role):
                 raise _refused(status.HTTP_403_FORBIDDEN, "role_refused", ROLE_REFUSED)
             return session
