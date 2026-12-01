@@ -2,11 +2,13 @@ import { defineConfig, globalIgnores } from "eslint/config";
 import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
 
-/** The product pages' code (M8 PR 4): the widget now, the staff dashboard in PR 5. */
-const PRODUCT_FILES = ["src/widget/**/*.{ts,tsx}", "src/app/**/*.product.{ts,tsx}"];
+/** The product pages' code: the widget (M8 PR 4) and the staff dashboard (PR 5). */
+const PRODUCT_FILES = ["src/widget/**/*.{ts,tsx}", "src/staff/**/*.{ts,tsx}", "src/app/**/*.product.{ts,tsx}"];
 
 const STORAGE_RULE =
-  "S18: the browser keeps the session token in sessionStorage (src/widget/ui/browser.ts) and nothing else";
+  "S18: the browser keeps the widget's session token in sessionStorage (src/widget/ui/browser.ts) and nothing else; the staff pages keep nothing";
+const TITLE_RULE =
+  "S18: no message text in the title; only src/staff/ui/browser.ts sets it, to core/announce.ts's priority and count";
 const POST_RULE = "S18: the widget posts no message (not to its parent, its top window or anyone)";
 const LISTENER_RULE = "S18: the widget registers no message listener (a host page cannot drive it)";
 const HTML_RULE = "S9: untrusted text is rendered as text, never as HTML";
@@ -14,7 +16,8 @@ const HTML_RULE = "S9: untrusted text is rendered as text, never as HTML";
 /** Browser storage, reached through any object (`window`, `self`, `globalThis`, `parent`, ...). */
 const STORES = ["localStorage", "sessionStorage", "indexedDB", "caches"];
 
-/** S18's globals; `allow` lifts one (browser.ts opens sessionStorage, and nothing else). */
+/** S18's globals; `allow` lifts one (the widget's browser.ts opens sessionStorage, and nothing
+ * else; the staff pages lift none). */
 function restrictedGlobals(allow = []) {
   return [
     "error",
@@ -30,7 +33,7 @@ function restrictedGlobals(allow = []) {
  * `message` listener named by a template literal are all caught (zara's review: the first rules
  * matched `window.` only). Each was proven to fire on a red sample.
  */
-function restrictedSyntax(allow = []) {
+function restrictedSyntax(allow = [], { title = false } = {}) {
   const stores = STORES.filter((name) => !allow.includes(name)).join("|");
   return [
     "error",
@@ -48,12 +51,30 @@ function restrictedSyntax(allow = []) {
         "CallExpression[callee.property.name='addEventListener'][arguments.0.type!='Literal']",
       message: `${LISTENER_RULE}; name the event with a plain string`,
     },
+    ...(title
+      ? []
+      : [
+          // `document.title`, `window.document.title`, `globalThis.document["title"]` (S18).
+          { selector: "MemberExpression[property.name='title'][object.property.name='document']", message: TITLE_RULE },
+          { selector: "MemberExpression[property.value='title'][object.property.name='document']", message: TITLE_RULE },
+        ]),
     { selector: "MemberExpression[property.name=/^(innerHTML|outerHTML)$/]", message: HTML_RULE },
     { selector: "CallExpression[callee.property.name='insertAdjacentHTML']", message: HTML_RULE },
     {
       selector: "CallExpression[callee.object.name='document'][callee.property.name=/^writeln?$/]",
       message: HTML_RULE,
     },
+  ];
+}
+
+/** S18's restricted properties; `title` lifts `document.title` (src/staff/ui/browser.ts only).
+ * The staff session is an HttpOnly cookie: no product page reads or writes `document.cookie`. */
+function restrictedProperties({ title = false } = {}) {
+  return [
+    "error",
+    { object: "window", property: "onmessage", message: LISTENER_RULE },
+    ...(title ? [] : [{ object: "document", property: "title", message: TITLE_RULE }]),
+    { object: "document", property: "cookie", message: "the product pages read and write no cookie (the staff cookie is HttpOnly)" },
   ];
 }
 
@@ -76,13 +97,17 @@ const eslintConfig = defineConfig([
       "no-new-func": "error",
       "@typescript-eslint/consistent-type-imports": "error",
       "no-restricted-globals": restrictedGlobals(),
-      "no-restricted-properties": [
-        "error",
-        { object: "window", property: "onmessage", message: LISTENER_RULE },
-        { object: "document", property: "title", message: "S18: no message text in the title" },
-        { object: "document", property: "cookie", message: "the widget uses no cookie" },
-      ],
+      "no-restricted-properties": restrictedProperties(),
       "no-restricted-syntax": restrictedSyntax(),
+    },
+  },
+  {
+    // The staff pages' one browser module sets the tab's title (S18: priority and count only,
+    // built by `core/announce.ts`); every other S9 and S18 rule stays on, storage included.
+    files: ["src/staff/ui/browser.ts"],
+    rules: {
+      "no-restricted-properties": restrictedProperties({ title: true }),
+      "no-restricted-syntax": restrictedSyntax([], { title: true }),
     },
   },
   {

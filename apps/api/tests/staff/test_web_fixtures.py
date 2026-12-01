@@ -1,0 +1,1032 @@
+"""The staff dashboard's fixtures against the API's own models (M8 PR 5's fixture guard; S9, S18).
+
+`apps/web/fixtures/staff/*.json` are the bodies the dashboard's unit and browser tests are built
+on. Each case names the class its body validates against (`model`); this guard validates every
+case in JSON mode, as the API sends it, so a dashboard test can never rest on a shape the API
+cannot produce, and a change to a staff model that the dashboard has not followed fails here.
+It mirrors PR 4's widget guard (`apps/api/tests/widget/test_web_fixtures.py`).
+
+**Where it runs.** In the required `api` job, next to PR 4's widget guard (shesha, 2026-11-30:
+moved here from `apps/web/scripts/` once PR 3 and its follow-up merged), with the API's own
+virtualenv; the fixtures are read from `apps/web/` by a fixed path from this file.
+
+- **Response models** (`staff.router.StaffMe`, `staff.models`, `staff.review`): a strict
+  `model_validate_json` on the body (the dashboard's parser needs JSON `true`, never `"yes"`), at
+  a status the route declares for it.
+- **The rules the server derives** (`staff.handoffs`): every queue item's `system`,
+  `urgent_notice`, `takes_label` and `takes_reply` equal what `is_system`, `urgent_notice`,
+  `takes_label` and `takes_reply` compute from its priority, reason and origin, so a fixture can
+  never show an urgent or unscreened item as plain "system", a label control the API would
+  refuse, or a reply box on a row the widget never polls. A page's items are in the API's order
+  (`queue_rank`: urgent, unscreened below urgent, high, normal; then `created_at`, then `id`); its
+  `urgent_open` is at least its own unresolved urgent items and its `unscreened_open` at least its
+  own unresolved unscreened items below urgent; a cursor has the form the route gives.
+- **Decisions** (`staff.review`): a value exactly with `corrected`; a field's current decision is
+  never `withdrawn` (a withdrawn field shows none).
+- **Error bodies**, mirrored here because the API builds them as plain JSON: `TypedError` is
+  exactly `{detail, error}` with a code on `ROUTE_CODES`' list for that route and status, each
+  code named in the module that raises it; `ClosedValidation` is `auth.http`'s closed 422.
+- **`none`**: a 204 with no body, or a body the dashboard must survive and the API never sends:
+  it must *not* validate against the route's success model.
+- **Routes**: each file's `route` is a registered staff route, and each case's status is one it
+  declares.
+- **What the dashboard sends** (noah's PR 5 review), `fixtures/staff/requests/`: every resolve and
+  decision body in `bodies.json` validates strictly against `ResolveRequest` / `DecisionRequest`
+  and fits the response fixture it is sent from (a label exactly where `takes_label`, a reply only
+  where `takes_reply`, `seen_count` its `count`); every label and decision value has a body; and
+  every row of `texts.json` is accepted or refused by the API's own rules (`DecisionRequest` and
+  `decision_refusal`; `ResolveRequest`) exactly as it says. The unit tests drive the controller and
+  `core/validate.ts` with the same files, so dashboard → fixture → API is one chain.
+- **The dashboard's vocabularies** (zara's and noah's PR 5 reviews): each `export const X = [...]
+  as const` list in `src/staff/api/types.ts` equals the values of the enum the API's model field
+  uses, and `REPLY_MAX` / `VALUE_MAX` in `src/staff/core/validate.ts` equal the request models'
+  `max_length`. A new priority, status or action state would otherwise blank a page behind
+  "could not be loaded", and a renamed label would make every resolve a 422. `UNSCREENED_REASONS`
+  there equals `staff.handoffs.UNSCREENED_REASONS` (the dashboard's page-1 unseen rule takes the
+  items of rank 0 or 1 by it), and `QUEUE_CURSOR` in `src/staff/api/routes.ts` is
+  `staff.handoffs.CURSOR_PATTERN` itself (a page with a next cursor of another form is unreadable).
+
+The red proofs (`test_the_guard_refuses_*`) run the same check on broken copies of real cases.
+"""
+
+import copy
+import enum
+import inspect
+import json
+import re
+import types
+import typing
+from collections.abc import Callable, Iterator, Mapping
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any, Final
+
+import pytest
+from annotated_types import MaxLen
+from fastapi.routing import APIRoute
+from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
+
+from vectapilot_api.auth import dependencies as auth_dependencies
+from vectapilot_api.intents.policy import Priority
+from vectapilot_api.kb.errors import INVALID_REQUEST
+from vectapilot_api.staff import extractions as staff_extractions
+from vectapilot_api.staff import handoffs as staff_handoffs
+from vectapilot_api.staff import queue as staff_queue
+from vectapilot_api.staff import review as staff_review
+from vectapilot_api.staff import router as staff_router
+from vectapilot_api.staff.extractions import Decision, DecisionRefusal
+from vectapilot_api.staff.handoffs import Refusal, StaffLabel
+from vectapilot_api.staff.models import (
+    ActionItem,
+    HandoffDetailResponse,
+    QueueItem,
+    QueuePageResponse,
+    ResolveRequest,
+)
+from vectapilot_api.staff.review import (
+    DecisionRequest,
+    DecisionResponse,
+    ExtractionDetailResponse,
+    ReviewField,
+    ReviewItem,
+    ReviewPageResponse,
+)
+from vectapilot_api.staff.router import StaffMe
+
+WEB_DIR: Final = Path(__file__).resolve().parents[3] / "web"
+FIXTURES: Final = WEB_DIR / "fixtures" / "staff"
+REQUESTS: Final = FIXTURES / "requests"
+TYPES_TS: Final = WEB_DIR / "src" / "staff" / "api" / "types.ts"
+VALIDATE_TS: Final = WEB_DIR / "src" / "staff" / "core" / "validate.ts"
+ROUTES_TS: Final = WEB_DIR / "src" / "staff" / "api" / "routes.ts"
+
+# The fixtures this guard was written against (2026-11-30): a glob that finds fewer is a moved
+# folder or a deleted file, never a silent pass.
+MIN_FILES: Final = 10
+MIN_CASES: Final = 91
+
+
+class _Closed(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+
+class TypedError(_Closed):
+    """`kb.errors.kb_error_handler`'s body: a fixed text and a code, nothing else."""
+
+    detail: StrictStr = Field(min_length=1)
+    error: StrictStr = Field(pattern=r"^[a-z][a-z_]*$")
+
+
+class Problem(_Closed):
+    loc: list[StrictStr]
+    type: StrictStr
+
+
+class ClosedValidation(_Closed):
+    """`auth.http`'s closed 422: locations and error types, never the input."""
+
+    detail: StrictStr
+    error: StrictStr
+    problems: list[Problem] = Field(min_length=1)
+
+
+# ── Error codes per route and status ──────────────────────────────────────────────────────────
+
+NAMED: Final[list[tuple[ModuleType, str]]] = []
+"""Each listed code and the module that raises it by name (`test_every_listed_code_is_raised`)."""
+
+
+def _raised_in(module: ModuleType, *codes: str) -> frozenset[str]:
+    NAMED.extend((module, code) for code in codes)
+    return frozenset(codes)
+
+
+def _codes(*members: Refusal | DecisionRefusal) -> frozenset[str]:
+    """Codes imported from the refusal enums (never retyped)."""
+    return frozenset(member.value for member in members)
+
+
+_HEADER: Final = _raised_in(auth_dependencies, "business_header_refused")
+_UNAUTHORIZED: Final = _raised_in(auth_dependencies, "unauthorized")
+_SESSION_STORE: Final = _raised_in(auth_dependencies, "session_store_unavailable")
+_ROLE: Final = _raised_in(auth_dependencies, "role_refused")
+_CROSS_SITE: Final = _raised_in(auth_dependencies, "cross_site_refused")
+_JSON_ONLY: Final = _raised_in(auth_dependencies, "json_only")
+_QUEUE_STORE: Final = _raised_in(staff_queue, "handoff_store_unavailable")
+_REVIEW_STORE: Final = _raised_in(staff_review, "extraction_store_unavailable")
+_QUEUE_CURSOR: Final = _raised_in(staff_queue, "invalid_cursor")
+_REVIEW_CURSOR: Final = _raised_in(staff_review, "invalid_cursor")
+
+_READ: Final[dict[int, frozenset[str]]] = {
+    400: _HEADER,
+    401: _UNAUTHORIZED,
+    403: _ROLE,
+    503: _SESSION_STORE,
+}
+"""Every route behind `require_staff`: the header refusal, the one 401, the role, S14's 503."""
+_WRITE: Final[dict[int, frozenset[str]]] = {**_READ, 403: _ROLE | _CROSS_SITE, 415: _JSON_ONLY}
+"""Plus S5's CSRF dependency on every non-GET route."""
+
+
+def _merge(*maps: Mapping[int, frozenset[str]]) -> dict[int, frozenset[str]]:
+    merged: dict[int, frozenset[str]] = {}
+    for one in maps:
+        for status_code, codes in one.items():
+            merged[status_code] = merged.get(status_code, frozenset()) | codes
+    return merged
+
+
+_HANDOFF: Final = "/v1/staff/handoffs/{}"
+_EXTRACTION: Final = "/v1/staff/extractions/{}"
+ROUTE_CODES: Final[dict[tuple[str, str], dict[int, frozenset[str]]]] = {
+    ("POST", "/v1/staff/login"): {
+        400: _HEADER,
+        401: _UNAUTHORIZED,
+        403: _CROSS_SITE,
+        415: _JSON_ONLY,
+        503: _SESSION_STORE,
+    },
+    ("POST", "/v1/staff/logout"): _WRITE,
+    ("GET", "/v1/staff/me"): _READ,
+    ("GET", "/v1/staff/handoffs"): _merge(_READ, {422: _QUEUE_CURSOR, 503: _QUEUE_STORE}),
+    ("GET", _HANDOFF): _merge(_READ, {404: _codes(Refusal.NOT_FOUND), 503: _QUEUE_STORE}),
+    ("POST", f"{_HANDOFF}/claim"): _merge(
+        _WRITE,
+        {
+            404: _codes(Refusal.NOT_FOUND),
+            409: _codes(Refusal.ALREADY_CLAIMED),
+            503: _QUEUE_STORE,
+        },
+    ),
+    ("POST", f"{_HANDOFF}/resolve"): _merge(
+        _WRITE,
+        {
+            404: _codes(Refusal.NOT_FOUND),
+            409: _codes(Refusal.NOT_CLAIMED, Refusal.CHANGED),
+            422: _codes(Refusal.LABEL_REQUIRED, Refusal.LABEL_REFUSED, Refusal.REPLY_NOT_SHOWN),
+            503: _QUEUE_STORE,
+        },
+    ),
+    ("GET", "/v1/staff/extractions"): _merge(_READ, {422: _REVIEW_CURSOR, 503: _REVIEW_STORE}),
+    ("GET", _EXTRACTION): _merge(
+        _READ, {404: _codes(DecisionRefusal.EXTRACTION_NOT_FOUND), 503: _REVIEW_STORE}
+    ),
+    ("POST", f"{_EXTRACTION}/fields/{{}}/decisions"): _merge(
+        _WRITE,
+        {
+            404: _codes(DecisionRefusal.EXTRACTION_NOT_FOUND, DecisionRefusal.FIELD_NOT_FOUND),
+            409: _codes(
+                DecisionRefusal.NOT_IN_REVIEW,
+                DecisionRefusal.NOTHING_TO_WITHDRAW,
+                DecisionRefusal.CHANGED,
+            ),
+            422: _codes(DecisionRefusal.CORRECTION_UNCHANGED),
+            503: _REVIEW_STORE,
+        },
+    ),
+}
+"""The typed-error codes each staff route the dashboard calls can send at each status. A
+fixture's code must be on its own route's list: the dashboard branches on exact codes (a 409
+`handoff_changed` reloads, a 409 `not_claimed` does not), so a borrowed code must fail here."""
+
+
+# ── The checks ───────────────────────────────────────────────────────────────────────────────
+
+
+def _body(case: Mapping[str, Any]) -> str:
+    return json.dumps(case["body"])
+
+
+def _check_typed(case: Mapping[str, Any], method: str, path: str) -> None:
+    body = TypedError.model_validate_json(_body(case), strict=True)
+    allowed = ROUTE_CODES.get((method, path), {}).get(case["status"], frozenset())
+    assert body.error in allowed, (
+        f"{method} {path} never answers {case['status']} {body.error!r}: {sorted(allowed)}"
+    )
+
+
+def _check_closed_422(case: Mapping[str, Any], method: str, path: str) -> None:
+    body = ClosedValidation.model_validate_json(_body(case), strict=True)
+    assert (body.detail, body.error) == (INVALID_REQUEST, "invalid_request")
+
+
+def _derived(item: QueueItem) -> None:
+    """The four fields the server derives (module docstring), from `staff.handoffs` itself."""
+    assert item.system == staff_handoffs.is_system(item.reason), f"{item.reason}: system"
+    assert item.urgent_notice == staff_handoffs.urgent_notice(item.priority, item.reason), (
+        f"a {item.priority} {item.reason} item's urgent_notice"
+    )
+    assert item.takes_label == staff_handoffs.takes_label(item.origin, item.reason), "takes_label"
+    assert item.takes_reply == staff_handoffs.takes_reply(item.priority, item.reason), "takes_reply"
+
+
+def _check_page(case: Mapping[str, Any], method: str, path: str) -> None:
+    page = QueuePageResponse.model_validate_json(_body(case), strict=True)
+    for item in page.items:
+        _derived(item)
+    urgent = sum(
+        1
+        for item in page.items
+        if item.priority is Priority.URGENT and item.status.value != "resolved"
+    )
+    assert page.urgent_open >= urgent, "urgent_open counts at least this page's urgent items"
+    unscreened = sum(
+        1
+        for item in page.items
+        if staff_handoffs.queue_rank(item.priority, item.reason) == staff_handoffs.UNSCREENED_RANK
+        and item.status.value != "resolved"
+    )
+    assert page.unscreened_open >= unscreened, (
+        "unscreened_open counts at least this page's unscreened items below urgent"
+    )
+    order = [
+        (staff_handoffs.queue_rank(item.priority, item.reason), item.created_at, item.id)
+        for item in page.items
+    ]
+    assert order == sorted(order), "the page is in queue_rank, created_at, id order"
+    if page.next_cursor is not None:
+        assert re.fullmatch(staff_handoffs.CURSOR_PATTERN, page.next_cursor), "queue cursor form"
+        staff_handoffs.QueueCursor.parse(page.next_cursor)
+
+
+def _check_item(case: Mapping[str, Any], method: str, path: str) -> None:
+    _derived(QueueItem.model_validate_json(_body(case), strict=True))
+
+
+def _check_detail(case: Mapping[str, Any], method: str, path: str) -> None:
+    detail = HandoffDetailResponse.model_validate_json(_body(case), strict=True)
+    _derived(detail)
+    assert (detail.reply is None) == (detail.replied_at is None), "replied_at exactly with reply"
+    if detail.status.value != "resolved":
+        assert detail.staff_label is None and detail.resolved_by is None, "only resolved rows"
+
+
+def _check_review_page(case: Mapping[str, Any], method: str, path: str) -> None:
+    page = ReviewPageResponse.model_validate_json(_body(case), strict=True)
+    for item in page.items:
+        assert item.decided <= item.in_review <= item.fields, "counts nest"
+        assert (item.status.value == "complete") == (item.in_review == 0), "complete: no review"
+    if page.next_cursor is not None:
+        assert re.fullmatch(staff_extractions.CURSOR_PATTERN, page.next_cursor), "review cursor"
+        staff_extractions.ReviewCursor.parse(page.next_cursor)
+
+
+def _check_extraction(case: Mapping[str, Any], method: str, path: str) -> None:
+    detail = ExtractionDetailResponse.model_validate_json(_body(case), strict=True)
+    for field in detail.fields:
+        current = field.decision
+        if current is None:
+            continue
+        assert current.decision is not Decision.WITHDRAWN, "a withdrawn field shows no decision"
+        assert (current.value is not None) == (current.decision is Decision.CORRECTED), (
+            "a value exactly with `corrected`"
+        )
+        assert field.decisions >= 1, "a current decision is one of the field's decisions"
+
+
+def _check_decision(case: Mapping[str, Any], method: str, path: str) -> None:
+    stored = DecisionResponse.model_validate_json(_body(case), strict=True)
+    assert (stored.value is not None) == (stored.decision is Decision.CORRECTED), (
+        "a value exactly with `corrected`"
+    )
+
+
+def _model(cls: type[BaseModel]) -> Callable[[Mapping[str, Any], str, str], None]:
+    def check(case: Mapping[str, Any], method: str, path: str) -> None:
+        cls.model_validate_json(_body(case), strict=True)
+
+    return check
+
+
+ERROR_STATUSES: Final = frozenset({400, 401, 403, 404, 409, 415, 422, 503})
+CHECKS: Final[dict[str, tuple[Callable[[Mapping[str, Any], str, str], None], frozenset[int]]]] = {
+    "StaffMe": (_model(StaffMe), frozenset({200})),
+    "QueuePageResponse": (_check_page, frozenset({200})),
+    "HandoffDetailResponse": (_check_detail, frozenset({200})),
+    "QueueItem": (_check_item, frozenset({200})),
+    "ReviewPageResponse": (_check_review_page, frozenset({200})),
+    "ExtractionDetailResponse": (_check_extraction, frozenset({200})),
+    "DecisionResponse": (_check_decision, frozenset({201})),
+    "TypedError": (_check_typed, ERROR_STATUSES),
+    "ClosedValidation": (_check_closed_422, frozenset({422})),
+}
+
+
+def _placeholders(path: str) -> str:
+    return re.sub(r"\{[^}]+\}", "{}", path)
+
+
+def staff_routes() -> dict[tuple[str, str], APIRoute]:
+    """Every staff route the API registers, keyed by method and path (placeholders unnamed)."""
+    found: dict[tuple[str, str], APIRoute] = {}
+    for module in (staff_router, staff_queue, staff_review):
+        for route in module.router.routes:
+            assert isinstance(route, APIRoute)
+            for method in route.methods or ():
+                found[(method, _placeholders(route.path))] = route
+    return found
+
+
+def declared_statuses(route: APIRoute) -> frozenset[int]:
+    return frozenset({route.status_code or 200, *(int(code) for code in route.responses)})
+
+
+def check_case(route_line: str, case: Mapping[str, Any]) -> None:
+    """One case: its route and status, then its body (module docstring). Raises on a mismatch."""
+    method, path = route_line.split(" ", 1)
+    path = _placeholders(path)
+    route = staff_routes().get((method, path))
+    assert route is not None, f"{route_line} is not a staff route"
+    assert (method, path) in ROUTE_CODES, f"{route_line} is not one the dashboard calls"
+    name = case["model"]
+    if name == "none":
+        body = case["body"]
+        if body is None:
+            assert case["status"] == 204 and route.status_code == 204, "only a 204 has no body"
+            return
+        success = route.response_model
+        assert isinstance(success, type) and issubclass(success, BaseModel)
+        try:
+            success.model_validate_json(json.dumps(body))
+        except ValidationError:
+            return
+        raise AssertionError(f"a `none` case is a valid {success.__name__}")
+    assert name in CHECKS, f"unknown model {name!r}"
+    check, statuses = CHECKS[name]
+    assert case["status"] in statuses, f"{name} is never a {case['status']}"
+    assert case["status"] in declared_statuses(route), (
+        f"{route_line} never answers {case['status']}"
+    )
+    if name not in ("TypedError", "ClosedValidation"):
+        assert route.response_model is not None and route.response_model.__name__ == name, (
+            f"{route_line} answers {getattr(route.response_model, '__name__', None)}, not {name}"
+        )
+    check(case, method, path)
+
+
+def fixture_files() -> list[Path]:
+    return sorted(FIXTURES.glob("*.json"))
+
+
+def all_cases() -> Iterator[tuple[str, str, dict[str, Any]]]:
+    for path in fixture_files():
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        for name, case in loaded["cases"].items():
+            yield f"{path.stem}:{name}", loaded["route"], case
+
+
+CASES: Final = list(all_cases())
+
+
+def test_the_fixtures_are_there_and_synthetic() -> None:
+    files = fixture_files()
+    assert len(files) >= MIN_FILES, f"{FIXTURES} holds {len(files)} fixture files"
+    assert len(CASES) >= MIN_CASES, f"{len(CASES)} cases"
+    for path in files:
+        loaded = json.loads(path.read_text(encoding="utf-8"))
+        assert loaded["synthetic"] is True, path.name
+
+
+def test_every_route_the_dashboard_calls_has_a_fixture() -> None:
+    covered = {
+        (line.split(" ", 1)[0], _placeholders(line.split(" ", 1)[1])) for _, line, _ in CASES
+    }
+    assert covered == set(ROUTE_CODES), sorted(set(ROUTE_CODES) ^ covered)
+
+
+@pytest.mark.parametrize(("route_line", "case"), [c[1:] for c in CASES], ids=[c[0] for c in CASES])
+def test_every_fixture_matches_the_api(route_line: str, case: dict[str, Any]) -> None:
+    check_case(route_line, case)
+
+
+def _case(case_id: str) -> tuple[str, dict[str, Any]]:
+    for found_id, route_line, case in CASES:
+        if found_id == case_id:
+            return route_line, copy.deepcopy(case)
+    raise LookupError(case_id)
+
+
+def _set(key: str, value: object) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body.__setitem__(key, value)
+
+
+def _drop(key: str) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body.pop(key)
+
+
+def _first_item(key: str, value: object) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body["items"][0].__setitem__(key, value)
+
+
+def _field(index: int, key: str, value: object) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body["fields"][index].__setitem__(key, value)
+
+
+BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
+    (
+        "urgent guard_error shown as plain system",
+        "queue:first-page",
+        _first_item("urgent_notice", None),
+    ),
+    ("urgent item without system", "queue:first-page", _first_item("system", False)),
+    ("a label control on a system row", "queue:first-page", _first_item("takes_label", True)),
+    ("a reply box on an urgent row", "queue:first-page", _first_item("takes_reply", True)),
+    ("system as text", "queue:first-page", _first_item("system", "yes")),
+    ("an unknown priority", "queue:first-page", _first_item("priority", "critical")),
+    ("urgent_open below the page's urgent items", "queue:first-page", _set("urgent_open", 0)),
+    ("a page without urgent_open", "queue:first-page", _drop("urgent_open")),
+    ("a cursor of another form", "queue:first-page", _set("next_cursor", "page-2")),
+    (
+        "a retired PR 3 cursor",
+        "queue:first-page",
+        _set("next_cursor", "3.1795520520000000.a1000000000040008000000000000005"),
+    ),
+    ("a page without unscreened_open", "queue:first-page", _drop("unscreened_open")),
+    (
+        "unscreened_open below the page's unscreened items",
+        "queue:unscreened-raised",
+        _set("unscreened_open", 1),
+    ),
+    ("a negative unscreened_open", "queue:empty", _set("unscreened_open", -1)),
+    (
+        "an unscreened item sorted after a normal one",
+        "queue:unscreened-raised",
+        lambda body: body["items"].append(body["items"].pop(2)),
+    ),
+    (
+        "an older urgent item after a newer one",
+        "queue:urgent-only",
+        lambda body: body["items"].insert(0, body["items"].pop(1)),
+    ),
+    ("message text in a queue item", "queue:first-page", _first_item("message_masked", "hi")),
+    ("detail without trace_id", "handoff-detail:urgent-open", _drop("trace_id")),
+    (
+        "detail: a reply without replied_at",
+        "handoff-detail:decision-resolved",
+        _set("replied_at", None),
+    ),
+    (
+        "detail: an action's raw arguments",
+        "handoff-detail:decision-open",
+        lambda body: body["actions"][0].__setitem__("arguments", {"slot_id": "SL-1"}),
+    ),
+    (
+        "detail: an action's token hash",
+        "handoff-detail:decision-open",
+        lambda body: body["actions"][0].__setitem__("confirm_token_sha256", "0" * 64),
+    ),
+    ("detail: an unknown label", "handoff-detail:decision-resolved", _set("staff_label", "maybe")),
+    ("claim: an unknown status", "claim:claimed", _set("status", "taken")),
+    ("me: an unknown role", "me:reviewer", _set("role", "owner")),
+    ("me with a token", "me:reviewer", _set("token", "sunrise-clinic.x")),
+    ("review page: decided above in review", "extractions:needs-review", _first_item("decided", 9)),
+    (
+        "review cursor of the queue's form",
+        "extractions:needs-review",
+        _set("next_cursor", "v2.3.1795520520000000.a1000000000040008000000000000005"),
+    ),
+    ("field: an unknown level", "extraction-detail:needs-review", _field(0, "level", "certain")),
+    (
+        "field: withdrawn as current",
+        "extraction-detail:decided",
+        _field(
+            0,
+            "decision",
+            {
+                "decision": "withdrawn",
+                "value": None,
+                "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+                "decided_at": "2026-11-24T12:00:10Z",
+            },
+        ),
+    ),
+    (
+        "field: confirmed with a value",
+        "extraction-detail:decided",
+        lambda body: body["fields"][0]["decision"].__setitem__("value", "x"),
+    ),
+    ("field: page as text", "extraction-detail:needs-review", _field(0, "page", "1")),
+    ("decision: corrected without a value", "decisions:corrected", _set("value", None)),
+    ("decision: an unknown decision", "decisions:confirmed", _set("decision", "accepted")),
+    ("typed error with an extra key", "resolve:changed", _set("retry_after_seconds", 1)),
+    ("resolve 409 with claim's code", "resolve:changed", _set("error", "already_claimed")),
+    ("claim 409 with resolve's code", "claim:already-claimed", _set("error", "handoff_changed")),
+    ("decision 422 with the queue's code", "decisions:unchanged", _set("error", "reply_not_shown")),
+    ("a word, not a code", "queue:invalid-cursor", _set("error", "Invalid Cursor")),
+    ("closed 422 echoing the input", "resolve:invalid", _set("input", "my reply")),
+]
+
+
+def _resolved_unscreened(body: dict[str, Any]) -> None:
+    """A resolved high `guard_error` beside the open one: the count takes only unresolved items."""
+    item = copy.deepcopy(body["items"][1])
+    item.update(
+        id="a1000000-0000-4000-8000-000000000009",
+        reason="guard_error",
+        urgent_notice=staff_handoffs.GUARD_ERROR_NOTICE,
+        ui_language="en",
+        status="resolved",
+        created_at="2026-11-24T11:46:00Z",
+        resolved_at="2026-11-24T11:55:00Z",
+        expires_at="2026-12-24T11:46:00Z",
+    )
+    body["items"].insert(2, item)
+
+
+ACCEPTED: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
+    ("a resolved unscreened item beside the count", "queue:resolved", _resolved_unscreened),
+]
+"""Variants of real cases the guard must still accept (its checks are not stricter than the API)."""
+
+
+@pytest.mark.parametrize(
+    ("case_id", "changes"),
+    [(case_id, changes) for _, case_id, changes in ACCEPTED],
+    ids=[label for label, _, _ in ACCEPTED],
+)
+def test_the_guard_accepts_a_valid_variant(
+    case_id: str, changes: Callable[[dict[str, Any]], None]
+) -> None:
+    route_line, case = _case(case_id)
+    changes(case["body"])
+    check_case(route_line, case)
+
+
+def _status(value: int) -> Callable[[dict[str, Any]], None]:
+    return lambda case: case.__setitem__("status", value)
+
+
+def _valid_none(case: dict[str, Any]) -> None:
+    case["model"] = "none"
+
+
+def _other_model(case: dict[str, Any]) -> None:
+    case["model"] = "QueueItem"
+
+
+CASE_BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
+    ("a decision at 200", "decisions:confirmed", _status(200)),
+    ("a valid body labelled none", "queue:first-page", _valid_none),
+    ("a status the route never declares", "claim:already-claimed", _status(410)),
+    ("a model the route never answers", "handoff-detail:urgent-open", _other_model),
+    ("a 401 at the login route as 404", "login:unauthorized", _status(404)),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "breaks"),
+    [(case_id, breaks) for _, case_id, breaks in BROKEN],
+    ids=[label for label, _, _ in BROKEN],
+)
+def test_the_guard_refuses_a_broken_body(
+    case_id: str, breaks: Callable[[dict[str, Any]], None]
+) -> None:
+    route_line, case = _case(case_id)
+    check_case(route_line, copy.deepcopy(case))  # the real case passes
+    breaks(case["body"])
+    with pytest.raises((AssertionError, ValidationError, ValueError)):
+        check_case(route_line, case)
+
+
+@pytest.mark.parametrize(
+    ("case_id", "breaks"),
+    [(case_id, breaks) for _, case_id, breaks in CASE_BROKEN],
+    ids=[label for label, _, _ in CASE_BROKEN],
+)
+def test_the_guard_refuses_a_broken_case(
+    case_id: str, breaks: Callable[[dict[str, Any]], None]
+) -> None:
+    route_line, case = _case(case_id)
+    check_case(route_line, copy.deepcopy(case))
+    breaks(case)
+    with pytest.raises((AssertionError, ValidationError)):
+        check_case(route_line, case)
+
+
+def test_every_listed_code_is_raised_by_its_module() -> None:
+    """`ROUTE_CODES` cannot drift from the source: each code is quoted where it is raised."""
+    assert NAMED
+    for module, code in NAMED:
+        assert f'"{code}"' in inspect.getsource(module), f"{module.__name__} never names {code!r}"
+
+
+def test_every_listed_route_answers_that_status() -> None:
+    routes = staff_routes()
+    for (method, path), statuses in ROUTE_CODES.items():
+        route = routes.get((method, path))
+        assert route is not None, f"{method} {path} is not a staff route"
+        for status_code in statuses:
+            assert status_code in declared_statuses(route), (
+                f"{method} {path} never answers {status_code}"
+            )
+
+
+def test_the_guard_refuses_an_unknown_route() -> None:
+    _, case = _case("claim:claimed")
+    with pytest.raises(AssertionError):
+        check_case("POST /v1/staff/handoffs/{}/take", case)
+
+
+# ── What the dashboard sends (noah's PR 5 review) ────────────────────────────────────────────
+
+BODIES: Final = json.loads((REQUESTS / "bodies.json").read_text(encoding="utf-8"))
+TEXTS: Final = json.loads((REQUESTS / "texts.json").read_text(encoding="utf-8"))
+REQUEST_MODELS: Final[dict[str, type[BaseModel]]] = {
+    "ResolveRequest": ResolveRequest,
+    "DecisionRequest": DecisionRequest,
+}
+
+
+def _response_case(file: str, name: str) -> dict[str, Any]:
+    route_line, case = _case(f"{file}:{name}")
+    check_case(route_line, case)
+    body = case["body"]
+    assert isinstance(body, dict)
+    return body
+
+
+def check_resolve_body(detail_case: str, body: Mapping[str, Any]) -> None:
+    """A resolve body validates and fits the hand-off it is sent from (module docstring)."""
+    ResolveRequest.model_validate_json(json.dumps(body), strict=True)
+    detail = _response_case("handoff-detail", detail_case)
+    assert body["seen_count"] == detail["count"], "seen_count is the count shown"
+    assert ("label" in body) == detail["takes_label"], "a label exactly where takes_label"
+    assert "reply" not in body or detail["takes_reply"], "a reply only where takes_reply"
+    assert detail["status"] == "claimed", "only a claimed hand-off is resolved"
+
+
+def check_decision_body(extraction_case: str, field: str, body: Mapping[str, Any]) -> None:
+    """A decision body validates and fits the field it is sent for (module docstring)."""
+    request = DecisionRequest.model_validate_json(json.dumps(body), strict=True)
+    detail = _response_case("extraction-detail", extraction_case)
+    fields = {entry["field"]: entry for entry in detail["fields"]}
+    assert field in fields, f"the extraction has no field {field!r}"
+    state = SimpleNamespace(
+        status=fields[field]["status"],
+        stored_value=fields[field]["value"],
+        latest=(fields[field]["decision"] or {}).get("decision"),
+    )
+    assert staff_extractions.decision_refusal(state, request.decision, request.value) is (
+        DecisionRefusal.CHANGED
+    ), "a body the server would refuse for this field (CHANGED is decision_refusal's no-refusal)"
+
+
+@pytest.mark.parametrize(
+    ("case_id", "case"),
+    list(BODIES["resolve"]["cases"].items()),
+    ids=list(BODIES["resolve"]["cases"]),
+)
+def test_every_resolve_body_matches_the_api(case_id: str, case: dict[str, Any]) -> None:
+    assert BODIES["resolve"]["model"] == "ResolveRequest"
+    check_resolve_body(case["detail"], case["body"])
+
+
+@pytest.mark.parametrize(
+    ("case_id", "case"),
+    list(BODIES["decide"]["cases"].items()),
+    ids=list(BODIES["decide"]["cases"]),
+)
+def test_every_decision_body_matches_the_api(case_id: str, case: dict[str, Any]) -> None:
+    assert BODIES["decide"]["model"] == "DecisionRequest"
+    check_decision_body(case["extraction"], case["field"], case["body"])
+
+
+def test_the_request_fixtures_cover_every_value() -> None:
+    labels = {case["body"].get("label") for case in BODIES["resolve"]["cases"].values()}
+    assert {label.value for label in StaffLabel} <= labels, "a body per label value"
+    assert {case["body"]["seen_count"] for case in BODIES["resolve"]["cases"].values()} >= {1, 2}
+    decisions = {case["body"]["decision"] for case in BODIES["decide"]["cases"].values()}
+    assert decisions == {decision.value for decision in Decision}, "a body per decision"
+    assert BODIES["synthetic"] is True and TEXTS["synthetic"] is True
+    assert (
+        BODIES["resolve"]["route"].split(" ", 1)[0],
+        _placeholders(BODIES["resolve"]["route"].split(" ", 1)[1]),
+    ) in ROUTE_CODES
+    assert (
+        BODIES["decide"]["route"].split(" ", 1)[0],
+        _placeholders(BODIES["decide"]["route"].split(" ", 1)[1]),
+    ) in ROUTE_CODES
+
+
+def server_accepts_correction(value: str, stored: str | None) -> bool:
+    """`DecisionRequest`'s rules, then `decision_refusal`'s `correction_unchanged`."""
+    try:
+        request = DecisionRequest.model_validate({"decision": "corrected", "value": value})
+    except ValidationError:
+        return False
+    state = SimpleNamespace(status="review", stored_value=stored, latest=None)
+    refusal = staff_extractions.decision_refusal(state, request.decision, request.value)
+    return refusal is not DecisionRefusal.CORRECTION_UNCHANGED
+
+
+def server_accepts_reply(reply: str) -> bool:
+    try:
+        ResolveRequest.model_validate({"seen_count": 1, "reply": reply})
+    except ValidationError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    "row", TEXTS["corrections"], ids=[row["why"] for row in TEXTS["corrections"]]
+)
+def test_every_correction_row_is_the_api_answer(row: dict[str, Any]) -> None:
+    assert server_accepts_correction(row["value"], row["stored"]) is row["accepted"]
+
+
+@pytest.mark.parametrize("row", TEXTS["replies"], ids=[row["why"] for row in TEXTS["replies"]])
+def test_every_reply_row_is_the_api_answer(row: dict[str, Any]) -> None:
+    assert server_accepts_reply(row["reply"]) is row["accepted"]
+
+
+def test_the_text_rows_cover_both_answers() -> None:
+    for rows in (TEXTS["corrections"], TEXTS["replies"]):
+        assert {row["accepted"] for row in rows} == {True, False}
+
+
+BODY_BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
+    ("a label value the API does not know", "needed", _set("label", "not-needed")),
+    (
+        "seen_count renamed",
+        "needed",
+        lambda body: body.__setitem__("seen_version", body.pop("seen_count")),
+    ),
+    (
+        "label sent as staff_label",
+        "needed",
+        lambda body: body.__setitem__("staff_label", body.pop("label")),
+    ),
+    ("seen_count 0", "needed", _set("seen_count", 0)),
+    ("seen_count as text", "needed", _set("seen_count", "1")),
+    ("seen_count not the count shown", "needed", _set("seen_count", 2)),
+    ("a label on a row without takes_label", "button-reply", _set("label", "needed")),
+    ("no label on a row with takes_label", "needed", _drop("label")),
+    ("a reply on a row without takes_reply", "urgent-system", _set("reply", "We will call.")),
+    ("an empty reply", "needed-with-reply", _set("reply", "")),
+    ("a reply over REPLY_MAX", "needed-with-reply", _set("reply", "x" * 2_001)),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "breaks"),
+    [(case_id, breaks) for _, case_id, breaks in BODY_BROKEN],
+    ids=[label for label, _, _ in BODY_BROKEN],
+)
+def test_the_guard_refuses_a_broken_resolve_body(
+    case_id: str, breaks: Callable[[dict[str, Any]], None]
+) -> None:
+    case = copy.deepcopy(BODIES["resolve"]["cases"][case_id])
+    check_resolve_body(case["detail"], case["body"])
+    breaks(case["body"])
+    with pytest.raises((AssertionError, ValidationError, KeyError)):
+        check_resolve_body(case["detail"], case["body"])
+
+
+DECISION_BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
+    ("a decision value the API does not know", "confirmed", _set("decision", "accepted")),
+    ("a value with confirmed", "confirmed", _set("value", "Asha Rao")),
+    ("corrected without a value", "corrected", _drop("value")),
+    ("a correction equal to the stored value", "corrected", _set("value", "AB1")),
+    ("a correction with a line break", "corrected", _set("value", "AB\n123")),
+    ("confirmed on a field not in review", "rejected", _set("decision", "confirmed")),
+]
+
+
+@pytest.mark.parametrize(
+    ("case_id", "breaks"),
+    [(case_id, breaks) for _, case_id, breaks in DECISION_BROKEN],
+    ids=[label for label, _, _ in DECISION_BROKEN],
+)
+def test_the_guard_refuses_a_broken_decision_body(
+    case_id: str, breaks: Callable[[dict[str, Any]], None]
+) -> None:
+    case = copy.deepcopy(BODIES["decide"]["cases"][case_id])
+    check_decision_body(case["extraction"], case["field"], case["body"])
+    breaks(case["body"])
+    field = "date_of_birth" if case_id == "rejected" else case["field"]
+    with pytest.raises((AssertionError, ValidationError)):
+        check_decision_body(case["extraction"], field, case["body"])
+
+
+def test_the_guard_refuses_a_text_row_with_the_wrong_answer() -> None:
+    assert server_accepts_correction("AB\u00ad123", "AB1") is False
+    assert server_accepts_correction("AB123", "AB1") is True
+    assert server_accepts_reply("x" * 2_001) is False
+
+
+# ── The dashboard's vocabularies (zara's and noah's PR 5 reviews) ────────────────────────────
+
+
+def _unwrap(annotation: Any) -> Any:
+    """`X | None` → `X`."""
+    if isinstance(annotation, types.UnionType) or typing.get_origin(annotation) is typing.Union:
+        found = [arg for arg in typing.get_args(annotation) if arg is not type(None)]
+        assert len(found) == 1, annotation
+        return found[0]
+    return annotation
+
+
+def enum_values(model: type[BaseModel], field: str) -> list[str]:
+    """The values of the enum `model.field` is typed with (the API's own, never retyped)."""
+    annotation = _unwrap(model.model_fields[field].annotation)
+    assert isinstance(annotation, type) and issubclass(annotation, enum.Enum), annotation
+    return [str(member.value) for member in annotation]
+
+
+def max_length(model: type[BaseModel], field: str) -> int:
+    found = [
+        item.max_length for item in model.model_fields[field].metadata if isinstance(item, MaxLen)
+    ]
+    assert len(found) == 1, f"{model.__name__}.{field} has no single max_length"
+    return found[0]
+
+
+VOCABULARIES: Final[dict[str, tuple[type[BaseModel], str]]] = {
+    "PRIORITIES": (QueueItem, "priority"),
+    "HANDOFF_STATUSES": (QueueItem, "status"),
+    "ORIGINS": (QueueItem, "origin"),
+    "LABELS": (ResolveRequest, "label"),
+    "ROLES": (StaffMe, "role"),
+    "ACTION_STATES": (ActionItem, "state"),
+    "DOCUMENT_STATUSES": (ReviewItem, "status"),
+    "DECISIONS": (DecisionRequest, "decision"),
+    "FIELD_STATUSES": (ReviewField, "status"),
+    "LEVELS": (ReviewField, "level"),
+}
+"""Each list in `types.ts` and the API model field whose enum it must equal."""
+LIMITS: Final[dict[str, tuple[type[BaseModel], str]]] = {
+    "REPLY_MAX": (ResolveRequest, "reply"),
+    "VALUE_MAX": (DecisionRequest, "value"),
+}
+"""Each limit in `validate.ts` and the request field whose `max_length` it must equal."""
+
+
+def ts_list(source: str, name: str) -> list[str]:
+    found = re.search(rf"export const {name} = \[([^\]]*)\] as const;", source)
+    assert found is not None, f"types.ts has no `export const {name} = [...] as const`"
+    return re.findall(r'"([^"]*)"', found.group(1))
+
+
+def ts_int(source: str, name: str) -> int:
+    found = re.search(rf"export const {name} = ([0-9_]+);", source)
+    assert found is not None, f"validate.ts has no `export const {name} = <number>;`"
+    return int(found.group(1).replace("_", ""))
+
+
+def check_vocabularies(types_source: str, validate_source: str) -> None:
+    for name, (model, field) in VOCABULARIES.items():
+        assert sorted(ts_list(types_source, name)) == sorted(enum_values(model, field)), (
+            f"types.ts {name} != {model.__name__}.{field}"
+        )
+    for name, (model, field) in LIMITS.items():
+        assert ts_int(validate_source, name) == max_length(model, field), (
+            f"validate.ts {name} != {model.__name__}.{field}'s max_length"
+        )
+
+
+def test_the_dashboard_vocabularies_are_the_api_enums() -> None:
+    check_vocabularies(
+        TYPES_TS.read_text(encoding="utf-8"), VALIDATE_TS.read_text(encoding="utf-8")
+    )
+    assert max_length(ResolveRequest, "reply") == staff_handoffs.REPLY_MAX
+    assert max_length(DecisionRequest, "value") == staff_extractions.VALUE_MAX
+
+
+VOCABULARY_BROKEN: Final[list[tuple[str, str, str, str]]] = [
+    ("a renamed label", "types", '"not_needed"', '"not-needed"'),
+    ("an extra label", "types", '"unsure"]', '"unsure", "partly"]'),
+    ("a missing priority", "types", '"urgent", ', ""),
+    ("an extra handoff status", "types", '"resolved"]', '"resolved", "closed"]'),
+    ("a renamed origin", "types", '"button"', '"press"'),
+    ("an extra role", "types", '"admin"]', '"admin", "owner"]'),
+    ("a missing action state", "types", '"failed"]', "]"),
+    ("a renamed document status", "types", '"complete"]', '"done"]'),
+    ("a missing decision", "types", '"withdrawn"]', "]"),
+    ("an extra field status", "types", '"absent"]', '"absent", "skipped"]'),
+    ("a renamed level", "types", '"medium"', '"mid"'),
+    ("REPLY_MAX lowered", "validate", "REPLY_MAX = 2_000", "REPLY_MAX = 1_000"),
+    ("VALUE_MAX raised", "validate", "VALUE_MAX = 200", "VALUE_MAX = 255"),
+]
+
+
+@pytest.mark.parametrize(
+    ("which", "old", "new"),
+    [row[1:] for row in VOCABULARY_BROKEN],
+    ids=[row[0] for row in VOCABULARY_BROKEN],
+)
+def test_the_guard_refuses_a_drifted_vocabulary(which: str, old: str, new: str) -> None:
+    types_source = TYPES_TS.read_text(encoding="utf-8")
+    validate_source = VALIDATE_TS.read_text(encoding="utf-8")
+    check_vocabularies(types_source, validate_source)
+    if which == "types":
+        assert types_source.count(old) == 1, old
+        types_source = types_source.replace(old, new)
+    else:
+        assert validate_source.count(old) == 1, old
+        validate_source = validate_source.replace(old, new)
+    with pytest.raises(AssertionError):
+        check_vocabularies(types_source, validate_source)
+
+
+# ── The queue's rank-1 reasons and cursor (the m8/staff-unscreened follow-up) ────────────────
+
+
+def ts_regex(source: str, name: str) -> str:
+    found = re.search(rf"^const {name} = /(.*)/;$", source, re.MULTILINE)
+    assert found is not None, f"routes.ts has no `const {name} = /.../;`"
+    return found.group(1)
+
+
+def check_queue_rules(types_source: str, routes_source: str) -> None:
+    """The reasons the dashboard reads as rank 1 below urgent, and the cursor it accepts from a
+    page, are the API's own (module docstring)."""
+    assert sorted(ts_list(types_source, "UNSCREENED_REASONS")) == sorted(
+        reason.value for reason in staff_handoffs.UNSCREENED_REASONS
+    ), "types.ts UNSCREENED_REASONS != staff.handoffs.UNSCREENED_REASONS"
+    assert ts_regex(routes_source, "QUEUE_CURSOR") == staff_handoffs.CURSOR_PATTERN, (
+        "routes.ts QUEUE_CURSOR != staff.handoffs.CURSOR_PATTERN"
+    )
+
+
+def test_the_queue_rules_are_the_api_s() -> None:
+    check_queue_rules(TYPES_TS.read_text(encoding="utf-8"), ROUTES_TS.read_text(encoding="utf-8"))
+
+
+QUEUE_RULES_BROKEN: Final[list[tuple[str, str, str, str]]] = [
+    ("a missing unscreened reason", "types", '"not_covered_language"]', "]"),
+    ("an extra unscreened reason", "types", '"guard_error", ', '"guard_error", "budget", '),
+    (
+        "the retired cursor form",
+        "routes",
+        r"/^v2\.[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/",
+        r"/^[1-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/",
+    ),
+    (
+        "a cursor pattern not anchored at its end",
+        "routes",
+        r"[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/",
+        r"[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}/",
+    ),
+]
+
+
+@pytest.mark.parametrize(
+    ("which", "old", "new"),
+    [row[1:] for row in QUEUE_RULES_BROKEN],
+    ids=[row[0] for row in QUEUE_RULES_BROKEN],
+)
+def test_the_guard_refuses_drifted_queue_rules(which: str, old: str, new: str) -> None:
+    types_source = TYPES_TS.read_text(encoding="utf-8")
+    routes_source = ROUTES_TS.read_text(encoding="utf-8")
+    check_queue_rules(types_source, routes_source)
+    if which == "types":
+        start = types_source.index("export const UNSCREENED_REASONS")
+        line_end = types_source.index("\n", start)
+        line = types_source[start:line_end]
+        assert line.count(old) == 1, old
+        types_source = types_source[:start] + line.replace(old, new) + types_source[line_end:]
+    else:
+        assert routes_source.count(old) == 1, old
+        routes_source = routes_source.replace(old, new)
+    with pytest.raises(AssertionError):
+        check_queue_rules(types_source, routes_source)

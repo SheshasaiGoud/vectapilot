@@ -1,0 +1,22 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "POST /v1/staff/logout",
+  "api": "main (PR 1): vectapilot_api.staff.router.logout (204, no body)",
+  "cases": {
+    "ok": {
+      "status": 204,
+      "model": "none",
+      "body": null
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "no staff session, or it expired or was revoked (the one 401, S3)"
+    }
+  }
+}

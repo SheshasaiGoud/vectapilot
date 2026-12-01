@@ -1,0 +1,143 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "POST /v1/staff/handoffs/{handoff_id}/resolve",
+  "api": "PR 3 (m8/staff-api): vectapilot_api.staff.models.QueueItem",
+  "cases": {
+    "resolved": {
+      "status": 200,
+      "model": "QueueItem",
+      "body": {
+        "id": "a1000000-0000-4000-8000-000000000003",
+        "status": "resolved",
+        "priority": "normal",
+        "reason": "routed",
+        "origin": "turn",
+        "system": false,
+        "urgent_notice": null,
+        "takes_label": true,
+        "takes_reply": true,
+        "intent": "complaint",
+        "count": 1,
+        "channel": "web",
+        "ui_language": "en",
+        "created_at": "2026-11-24T11:40:00Z",
+        "raised_at": null,
+        "pressed_at": null,
+        "claimed_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "claimed_at": "2026-11-24T12:00:00Z",
+        "resolved_at": "2026-11-24T12:02:00Z",
+        "expires_at": "2026-12-24T11:40:00Z"
+      }
+    },
+    "resolved-urgent": {
+      "status": 200,
+      "model": "QueueItem",
+      "body": {
+        "id": "a1000000-0000-4000-8000-000000000001",
+        "status": "resolved",
+        "priority": "urgent",
+        "reason": "guard_error",
+        "origin": "turn",
+        "system": true,
+        "urgent_notice": "Safety check could not run: treat as a possible emergency",
+        "takes_label": false,
+        "takes_reply": false,
+        "intent": null,
+        "count": 1,
+        "channel": "web",
+        "ui_language": "en",
+        "created_at": "2026-11-24T11:50:00Z",
+        "raised_at": null,
+        "pressed_at": null,
+        "claimed_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+        "claimed_at": "2026-11-24T12:00:00Z",
+        "resolved_at": "2026-11-24T12:01:00Z",
+        "expires_at": "2026-12-24T11:50:00Z"
+      }
+    },
+    "changed": {
+      "status": 409,
+      "model": "TypedError",
+      "body": {
+        "detail": "this hand-off changed since it was read; reload it and try again",
+        "error": "handoff_changed"
+      },
+      "note": "S17 raised or repeated the row since the member read it (seen_count differs)"
+    },
+    "not-claimed": {
+      "status": 409,
+      "model": "TypedError",
+      "body": {
+        "detail": "only the staff member who claimed this hand-off can resolve it",
+        "error": "not_claimed"
+      }
+    },
+    "label-required": {
+      "status": 422,
+      "model": "TypedError",
+      "body": {
+        "detail": "this hand-off was a decision: resolving it needs a label",
+        "error": "label_required"
+      }
+    },
+    "label-refused": {
+      "status": 422,
+      "model": "TypedError",
+      "body": {
+        "detail": "this hand-off was not a decision a turn made: it takes no label",
+        "error": "label_refused"
+      }
+    },
+    "reply-not-shown": {
+      "status": 422,
+      "model": "TypedError",
+      "body": {
+        "detail": "the customer's widget does not wait for a reply to this hand-off",
+        "error": "reply_not_shown"
+      }
+    },
+    "invalid": {
+      "status": 422,
+      "model": "ClosedValidation",
+      "body": {
+        "detail": "the request is invalid: see problems (location, type)",
+        "error": "invalid_request",
+        "problems": [
+          {
+            "loc": [
+              "body",
+              "reply"
+            ],
+            "type": "value_error"
+          }
+        ]
+      }
+    },
+    "not-found": {
+      "status": 404,
+      "model": "TypedError",
+      "body": {
+        "detail": "there is no hand-off with this id",
+        "error": "handoff_not_found"
+      }
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "no staff session, or it expired or was revoked (the one 401, S3)"
+    },
+    "store-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "hand-offs cannot be read or changed now; try again later",
+        "error": "handoff_store_unavailable"
+      }
+    }
+  }
+}

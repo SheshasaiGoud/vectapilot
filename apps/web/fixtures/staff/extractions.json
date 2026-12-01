@@ -1,0 +1,142 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "GET /v1/staff/extractions",
+  "api": "PR 3 (m8/staff-api): vectapilot_api.staff.review.ReviewPageResponse ({items, next_cursor}); counts only, no text",
+  "cases": {
+    "needs-review": {
+      "status": 200,
+      "model": "ReviewPageResponse",
+      "body": {
+        "items": [
+          {
+            "id": "e2000000-0000-4000-8000-000000000001",
+            "kind": "referral_letter",
+            "template_version": 1,
+            "status": "needs_review",
+            "failure": null,
+            "pages": 2,
+            "created_at": "2026-11-24T10:00:00Z",
+            "expires_at": "2026-12-24T10:00:00Z",
+            "fields": 6,
+            "in_review": 3,
+            "decided": 0
+          },
+          {
+            "id": "e2000000-0000-4000-8000-000000000002",
+            "kind": "referral_letter",
+            "template_version": 1,
+            "status": "needs_review",
+            "failure": null,
+            "pages": 1,
+            "created_at": "2026-11-24T10:30:00Z",
+            "expires_at": "2026-12-24T10:30:00Z",
+            "fields": 6,
+            "in_review": 1,
+            "decided": 0
+          }
+        ],
+        "next_cursor": "1795516200000000.e2000000000040008000000000000002"
+      }
+    },
+    "second-page": {
+      "status": 200,
+      "model": "ReviewPageResponse",
+      "body": {
+        "items": [
+          {
+            "id": "e2000000-0000-4000-8000-000000000003",
+            "kind": "referral_letter",
+            "template_version": 1,
+            "status": "needs_review",
+            "failure": null,
+            "pages": 2,
+            "created_at": "2026-11-24T11:00:00Z",
+            "expires_at": "2026-12-24T11:00:00Z",
+            "fields": 6,
+            "in_review": 2,
+            "decided": 1
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "reviewed": {
+      "status": 200,
+      "model": "ReviewPageResponse",
+      "body": {
+        "items": [
+          {
+            "id": "e2000000-0000-4000-8000-000000000001",
+            "kind": "referral_letter",
+            "template_version": 1,
+            "status": "needs_review",
+            "failure": null,
+            "pages": 2,
+            "created_at": "2026-11-24T10:00:00Z",
+            "expires_at": "2026-12-24T10:00:00Z",
+            "fields": 6,
+            "in_review": 3,
+            "decided": 3
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "complete": {
+      "status": 200,
+      "model": "ReviewPageResponse",
+      "body": {
+        "items": [
+          {
+            "id": "e2000000-0000-4000-8000-000000000002",
+            "kind": "referral_letter",
+            "template_version": 1,
+            "status": "complete",
+            "failure": null,
+            "pages": 2,
+            "created_at": "2026-11-24T10:00:00Z",
+            "expires_at": "2026-12-24T10:00:00Z",
+            "fields": 6,
+            "in_review": 0,
+            "decided": 0
+          }
+        ],
+        "next_cursor": null
+      }
+    },
+    "empty": {
+      "status": 200,
+      "model": "ReviewPageResponse",
+      "body": {
+        "items": [],
+        "next_cursor": null
+      }
+    },
+    "invalid-cursor": {
+      "status": 422,
+      "model": "TypedError",
+      "body": {
+        "detail": "the cursor is not one this list gave",
+        "error": "invalid_cursor"
+      }
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "no staff session, or it expired or was revoked (the one 401, S3)"
+    },
+    "store-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "extractions cannot be read or reviewed now; try again later",
+        "error": "extraction_store_unavailable"
+      }
+    }
+  }
+}

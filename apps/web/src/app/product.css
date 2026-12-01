@@ -1,8 +1,10 @@
-/* The product pages' styles (M8 PR 4): only the product build imports this file
+/* The product pages' styles (M8 PR 4, PR 5): only the product build imports this file
    (`layout.product.tsx`). `source(none)` stops Tailwind scanning the whole project, so the
-   widget's CSS holds the widget's utilities only, never the team site's. */
+   product CSS holds the widget's and the staff dashboard's utilities only, never the team
+   site's. */
 @import "tailwindcss" source(none);
 @source "../widget";
+@source "../staff";
 
 @layer base {
   html {

@@ -10,8 +10,10 @@
  *   payload of it may hold one. Prose that needs to mention a route can say it without the path.
  *
  * `--product` (the API's `ui_dir`, `npm run build:ui`) is the positive control, so the check above
- * can never pass because it looks at nothing: the widget page exists, the scan finds the widget's
- * API prefix in it, and the team site's home page is not there.
+ * can never pass because it looks at nothing: the widget page (`widget.html`) and the staff pages
+ * (`staff.html`, `staff/login.html`, M8 PR 5: the names the API serves at `/staff/` and
+ * `/staff/login`) exist, the scan finds the widget's and the staff API prefixes in them, and the
+ * team site's home page is not there.
  */
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -44,6 +46,8 @@ function filesOf(dir) {
 }
 
 const API_PATH = "/v1/";
+const PRODUCT_PAGES = ["widget.html", "staff.html", join("staff", "login.html")];
+const API_PREFIXES = ["/v1/widget/", "/v1/staff/"];
 const PRODUCT_NAME = /^(widget|staff)/;
 const problems = [];
 
@@ -66,15 +70,20 @@ let productNote = "";
 if (values.product) {
   const productFiles = filesOf(values.product);
   const names = productFiles.map((file) => relative(values.product, file));
-  if (!names.includes("widget.html")) problems.push(`${values.product}/widget.html: missing`);
+  for (const page of PRODUCT_PAGES) {
+    if (!names.includes(page)) problems.push(`${values.product}/${page}: missing`);
+  }
   if (names.includes("index.html")) {
     problems.push(`${values.product}/index.html: the team site's home page is in the product build`);
   }
-  const callers = productFiles.filter((file) => readFileSync(file, "latin1").includes("/v1/widget/"));
-  if (callers.length === 0) {
-    problems.push(`${values.product}: no file names "/v1/widget/": the scan would find nothing`);
-  }
-  productNote = `; ${values.product}/ has widget.html and ${callers.length} file(s) naming /v1/widget/`;
+  const counts = API_PREFIXES.map((prefix) => {
+    const callers = productFiles.filter((file) => readFileSync(file, "latin1").includes(prefix));
+    if (callers.length === 0) {
+      problems.push(`${values.product}: no file names "${prefix}": the scan would find nothing`);
+    }
+    return `${callers.length} file(s) naming ${prefix}`;
+  });
+  productNote = `; ${values.product}/ has ${PRODUCT_PAGES.join(", ")} and ${counts.join(", ")}`;
 }
 
 if (problems.length > 0) {

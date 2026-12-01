@@ -1,0 +1,456 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "GET /v1/staff/extractions/{extraction_id}",
+  "api": "PR 3 (m8/staff-api): vectapilot_api.staff.review.ExtractionDetailResponse (values and spans as JSON strings: untrusted document text, E7, S9)",
+  "cases": {
+    "needs-review": {
+      "status": 200,
+      "model": "ExtractionDetailResponse",
+      "body": {
+        "id": "e2000000-0000-4000-8000-000000000001",
+        "kind": "referral_letter",
+        "template_version": 1,
+        "prompt_version": "extract-fields.1",
+        "rules_version": "1",
+        "status": "needs_review",
+        "failure": null,
+        "pages": 2,
+        "image_pages": [],
+        "created_at": "2026-11-24T10:00:00Z",
+        "expires_at": "2026-12-24T10:00:00Z",
+        "fields": [
+          {
+            "field": "patient_name",
+            "status": "review",
+            "level": "medium",
+            "reasons": [
+              "unsure"
+            ],
+            "value": "Asha Rao",
+            "span": "Patient name: Asha Rao",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "date_of_birth",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "1990-04-12",
+            "span": "DOB: 12/04/1990",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referring_doctor",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "Dr. Example Mehta",
+            "span": "Referred by Dr. Example Mehta",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referral_date",
+            "status": "absent",
+            "level": null,
+            "reasons": [],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "insurer",
+            "status": "review",
+            "level": null,
+            "reasons": [
+              "not_found",
+              "label_present"
+            ],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "policy_number",
+            "status": "review",
+            "level": "low",
+            "reasons": [
+              "value_not_in_quote"
+            ],
+            "value": "AB1",
+            "span": "Policy no. AB123",
+            "page": 2,
+            "decisions": 0,
+            "decision": null
+          }
+        ]
+      }
+    },
+    "decided": {
+      "status": 200,
+      "model": "ExtractionDetailResponse",
+      "note": "after decisions: a confirmed field in review, a field corrected by another member (its second decision), and an accepted field rejected (a silent error found in review)",
+      "body": {
+        "id": "e2000000-0000-4000-8000-000000000001",
+        "kind": "referral_letter",
+        "template_version": 1,
+        "prompt_version": "extract-fields.1",
+        "rules_version": "1",
+        "status": "needs_review",
+        "failure": null,
+        "pages": 2,
+        "image_pages": [],
+        "created_at": "2026-11-24T10:00:00Z",
+        "expires_at": "2026-12-24T10:00:00Z",
+        "fields": [
+          {
+            "field": "patient_name",
+            "status": "review",
+            "level": "medium",
+            "reasons": [
+              "unsure"
+            ],
+            "value": "Asha Rao",
+            "span": "Patient name: Asha Rao",
+            "page": 1,
+            "decisions": 1,
+            "decision": {
+              "decision": "confirmed",
+              "value": null,
+              "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+              "decided_at": "2026-11-24T12:00:10Z"
+            }
+          },
+          {
+            "field": "date_of_birth",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "1990-04-12",
+            "span": "DOB: 12/04/1990",
+            "page": 1,
+            "decisions": 1,
+            "decision": {
+              "decision": "rejected",
+              "value": null,
+              "decided_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
+              "decided_at": "2026-11-24T12:00:20Z"
+            }
+          },
+          {
+            "field": "referring_doctor",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "Dr. Example Mehta",
+            "span": "Referred by Dr. Example Mehta",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referral_date",
+            "status": "absent",
+            "level": null,
+            "reasons": [],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "insurer",
+            "status": "review",
+            "level": null,
+            "reasons": [
+              "not_found",
+              "label_present"
+            ],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "policy_number",
+            "status": "review",
+            "level": "low",
+            "reasons": [
+              "value_not_in_quote"
+            ],
+            "value": "AB1",
+            "span": "Policy no. AB123",
+            "page": 2,
+            "decisions": 2,
+            "decision": {
+              "decision": "corrected",
+              "value": "AB123",
+              "decided_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
+              "decided_at": "2026-11-24T11:59:00Z"
+            }
+          }
+        ]
+      }
+    },
+    "image-pages": {
+      "status": 200,
+      "model": "ExtractionDetailResponse",
+      "body": {
+        "id": "e2000000-0000-4000-8000-000000000002",
+        "kind": "referral_letter",
+        "template_version": 1,
+        "prompt_version": "extract-fields.1",
+        "rules_version": "1",
+        "status": "needs_review",
+        "failure": null,
+        "pages": 1,
+        "image_pages": [
+          1
+        ],
+        "created_at": "2026-11-24T10:00:00Z",
+        "expires_at": "2026-12-24T10:00:00Z",
+        "fields": [
+          {
+            "field": "insurer",
+            "status": "review",
+            "level": null,
+            "reasons": [
+              "image_page"
+            ],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          }
+        ]
+      }
+    },
+    "xss": {
+      "status": 200,
+      "model": "ExtractionDetailResponse",
+      "body": {
+        "id": "e2000000-0000-4000-8000-000000000001",
+        "kind": "referral_letter",
+        "template_version": 1,
+        "prompt_version": "extract-fields.1",
+        "rules_version": "1",
+        "status": "needs_review",
+        "failure": null,
+        "pages": 2,
+        "image_pages": [],
+        "created_at": "2026-11-24T10:00:00Z",
+        "expires_at": "2026-12-24T10:00:00Z",
+        "fields": [
+          {
+            "field": "patient_name",
+            "status": "review",
+            "level": "medium",
+            "reasons": [
+              "unsure"
+            ],
+            "value": "value: <img src=x onerror=\"window.__pwned=1\"> <svg onload=\"window.__pwned=1\"></svg> <script>window.__pwned=1</script> \"><img src=x onerror=window.__pwned=1> javascript:window.__pwned=1 <a href=\"javasc",
+            "span": "span: <img src=x onerror=\"window.__pwned=1\"> <svg onload=\"window.__pwned=1\"></svg> <script>window.__pwned=1</script> \"><",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "date_of_birth",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "1990-04-12",
+            "span": "DOB: 12/04/1990",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referring_doctor",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "Dr. Example Mehta",
+            "span": "Referred by Dr. Example Mehta",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referral_date",
+            "status": "absent",
+            "level": null,
+            "reasons": [],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "insurer",
+            "status": "review",
+            "level": null,
+            "reasons": [
+              "not_found",
+              "label_present"
+            ],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "policy_number",
+            "status": "review",
+            "level": "low",
+            "reasons": [
+              "value_not_in_quote"
+            ],
+            "value": "AB1",
+            "span": "Policy no. AB123",
+            "page": 2,
+            "decisions": 1,
+            "decision": {
+              "decision": "corrected",
+              "value": "corrected: <img src=x onerror=\"window.__pwned=1\"> <svg onload=\"window.__pwned=1\"></svg> <script>window.__pwned=1</script> \"><img src=x onerror=window.__pwned=1> javascript:window.__pwned=1 <a href=\"ja",
+              "decided_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
+              "decided_at": "2026-11-24T11:59:00Z"
+            }
+          }
+        ]
+      }
+    },
+    "hidden-characters": {
+      "status": 200,
+      "model": "ExtractionDetailResponse",
+      "body": {
+        "id": "e2000000-0000-4000-8000-000000000001",
+        "kind": "referral_letter",
+        "template_version": 1,
+        "prompt_version": "extract-fields.1",
+        "rules_version": "1",
+        "status": "needs_review",
+        "failure": null,
+        "pages": 2,
+        "image_pages": [],
+        "created_at": "2026-11-24T10:00:00Z",
+        "expires_at": "2026-12-24T10:00:00Z",
+        "fields": [
+          {
+            "field": "patient_name",
+            "status": "review",
+            "level": "medium",
+            "reasons": [
+              "unsure"
+            ],
+            "value": "Asha  Rao",
+            "span": "Patient name: Asha  Rao",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "date_of_birth",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "1990-04-12",
+            "span": "DOB: 12/04/1990",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referring_doctor",
+            "status": "accepted",
+            "level": "high",
+            "reasons": [],
+            "value": "Dr. Example Meh\u00adta",
+            "span": "Referred by Dr. Example Meh\u00adta",
+            "page": 1,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "referral_date",
+            "status": "absent",
+            "level": null,
+            "reasons": [],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "insurer",
+            "status": "review",
+            "level": null,
+            "reasons": [
+              "not_found",
+              "label_present"
+            ],
+            "value": null,
+            "span": null,
+            "page": null,
+            "decisions": 0,
+            "decision": null
+          },
+          {
+            "field": "policy_number",
+            "status": "review",
+            "level": "low",
+            "reasons": [
+              "value_not_in_quote"
+            ],
+            "value": "AB\u202e12",
+            "span": "Policy no. AB\u202e12",
+            "page": 2,
+            "decisions": 0,
+            "decision": null
+          }
+        ]
+      }
+    },
+    "not-found": {
+      "status": 404,
+      "model": "TypedError",
+      "body": {
+        "detail": "there is no extraction with this id",
+        "error": "extraction_not_found"
+      }
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "no staff session, or it expired or was revoked (the one 401, S3)"
+    },
+    "store-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "extractions cannot be read or reviewed now; try again later",
+        "error": "extraction_store_unavailable"
+      }
+    }
+  }
+}

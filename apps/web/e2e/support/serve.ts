@@ -8,6 +8,10 @@
  *   `widget.html` with S9's headers (CSP with `connect-src` narrowed to `/v1/widget/` under
  *   D12 (b), `frame-ancestors` from that business's `allowed_origins`, `nosniff`,
  *   `no-referrer`), and `/_next/...` are the build's files. `/v1/widget/*` is the caller's stub.
+ * - **The staff pages** (M8 PR 5) as PR 2b serves them: `/staff/` is `staff.html` and
+ *   `/staff/{page}` is `staff/{page}.html`, with the dashboard's headers (`staffPageHeaders`:
+ *   `connect-src 'self'`, `frame-ancestors 'none'`, `X-Frame-Options: DENY`, COOP). `/v1/staff/*`
+ *   is then the caller's stub (`Stack.apiPrefix`).
  * - **A business's allowed origin** serves the demo host page (`demo/host.html`), which frames the
  *   widget the way a business's own site would.
  * - **Anything else** is refused; the test fixture (`stack.ts`) records it and fails the test.
@@ -43,6 +47,32 @@ const CONTENT_TYPES: Readonly<Record<string, string>> = {
 };
 
 const WIDGET_PAGE = /^\/widget\/([a-z0-9]+(?:-[a-z0-9]+)*)\/?$/;
+/** `ui.pages`: `/staff/` and `/staff/{page}` for a page name of lowercase letters, digits and
+ * single hyphens. */
+const STAFF_PAGE = /^\/staff\/(?:([a-z0-9]+(?:-[a-z0-9]+)*))?$/;
+
+/** The dashboard's headers, as `ui.pages.STAFF_HEADERS` sends them (PR 2b). */
+export function staffPageHeaders(): Record<string, string> {
+  return {
+    "content-type": CONTENT_TYPES[".html"],
+    "content-security-policy": [
+      "default-src 'none'",
+      "script-src 'self' 'unsafe-inline'",
+      "style-src 'self' 'unsafe-inline'",
+      "connect-src 'self'",
+      "img-src 'self' data:",
+      "font-src 'self'",
+      "base-uri 'none'",
+      "form-action 'none'",
+      "frame-ancestors 'none'",
+    ].join("; "),
+    "x-content-type-options": "nosniff",
+    "referrer-policy": "no-referrer",
+    "cache-control": "no-cache",
+    "x-frame-options": "DENY",
+    "cross-origin-opener-policy": "same-origin",
+  };
+}
 
 /** S9's headers for the widget page, as the plan writes them (PR 2 sends the real ones). */
 export function widgetPageHeaders(frameAncestors: readonly string[]): Record<string, string> {
@@ -99,6 +129,13 @@ export class UiFiles {
 
   /** The response for a path on the API's origin outside `/v1/`, or null when there is none. */
   serve(pathname: string): Served | null {
+    const staff = STAFF_PAGE.exec(pathname);
+    if (staff !== null) {
+      const name = staff[1] === undefined ? "staff.html" : path.join("staff", `${staff[1]}.html`);
+      const file = path.join(this.root, name);
+      if (!existsSync(file)) return null;
+      return { status: 200, headers: staffPageHeaders(), body: readFileSync(file) };
+    }
     const page = WIDGET_PAGE.exec(pathname);
     if (page !== null) {
       return {
@@ -140,12 +177,13 @@ export interface FixtureCase {
 
 const fixtureFiles = new Map<string, Record<string, FixtureCase>>();
 
-/** A copy of one case of `<webDir>/fixtures/widget/<file>.json`. */
-export function readFixture(webDir: string, file: string, name: string): FixtureCase {
-  const key = path.join(webDir, file);
+/** A copy of one case of `<webDir>/fixtures/<folder>/<file>.json` (`widget`, or `staff` for the
+ * dashboard's, M8 PR 5). */
+export function readFixture(webDir: string, file: string, name: string, folder: "widget" | "staff" = "widget"): FixtureCase {
+  const key = path.join(webDir, folder, file);
   let cases = fixtureFiles.get(key);
   if (cases === undefined) {
-    const json = readFileSync(path.join(webDir, "fixtures", "widget", `${file}.json`), "utf8");
+    const json = readFileSync(path.join(webDir, "fixtures", folder, `${file}.json`), "utf8");
     cases = (JSON.parse(json) as { cases: Record<string, FixtureCase> }).cases;
     fixtureFiles.set(key, cases);
   }

@@ -1,0 +1,58 @@
+{
+  "synthetic": true,
+  "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
+  "route": "POST /v1/staff/login",
+  "api": "main (PR 1): vectapilot_api.staff.router.login (204 with the cookie, no body)",
+  "cases": {
+    "ok": {
+      "status": 204,
+      "model": "none",
+      "body": null,
+      "note": "the link was used and a staff session opened (the cookie is HttpOnly: the page never reads it)"
+    },
+    "unauthorized": {
+      "status": 401,
+      "model": "TypedError",
+      "body": {
+        "detail": "authentication required",
+        "error": "unauthorized"
+      },
+      "note": "the link is malformed, expired, already used, or its member is disabled (one 401)"
+    },
+    "session-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "sessions cannot be checked now; try again later",
+        "error": "session_store_unavailable"
+      },
+      "note": "the login could not be stored: the link stays unused (one transaction), so trying again may work"
+    },
+    "cross-site": {
+      "status": 403,
+      "model": "TypedError",
+      "body": {
+        "detail": "this request must come from the API's own origin",
+        "error": "cross_site_refused"
+      },
+      "note": "S5's Origin check refused the request"
+    },
+    "invalid": {
+      "status": 422,
+      "model": "ClosedValidation",
+      "body": {
+        "detail": "the request is invalid: see problems (location, type)",
+        "error": "invalid_request",
+        "problems": [
+          {
+            "loc": [
+              "body",
+              "token"
+            ],
+            "type": "string_too_short"
+          }
+        ]
+      }
+    }
+  }
+}
