@@ -160,3 +160,7 @@ changes.
 **Amended 2026-11-05 (shesha, M4 plan D6; [ADR 0015](0015-intent-router.md)).** `route` stays
 `rag` through M4: the router is measured offline only, and it is wired into `POST /v1/answer`
 with M5's tool route, behind a setting.
+
+**Amended 2026-12-01 (shesha, M9 plan D15; [ADR 0020](0020-observability-and-cost.md)).**
+`traceresponse` (decision 9 (c)) does not land with M9's span: it arrives with the exporter in M10,
+after Q4b.

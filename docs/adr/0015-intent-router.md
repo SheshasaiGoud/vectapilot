@@ -206,3 +206,8 @@ only when every intent has at least 5 gold rows in at least 5 split units.
 - A business type needs an intent the platform set cannot express (business-context §8).
 - Real pilot messages exist (M11): retraining on them is a §5 decision.
 - The embedding model changes (ADR 0008): retrain.
+
+**Amended 2026-12-01 (shesha, M9 plan D12; [ADR 0020](0020-observability-and-cost.md)).**
+Decision 11's "model choice per message and cross-model fallback" is answered: static per-operation
+aliases, measured by operation, alias and intent; per-intent routing is not built in M9 (refused for
+health types, upside unmeasured); cross-model fallback is declined.

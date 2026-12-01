@@ -164,6 +164,7 @@ Planned: `scripts/`.
 - [ADR 0017](docs/adr/0017-document-extraction.md) — document extraction (accepted 2026-11-11, reviewed by ananya-rag, zara-safety and noah-evals, D1–D8 decided as recommended): schemas per business type from configuration compiled into shape-only Pydantic models, one structured `small` call with a verbatim quote per field, confidence as levels from checks in code (quote, value and field label), per-field review routing that fails closed behind a team invariant check, an OCR seam without an engine, file bytes never stored, rows hidden at expiry and purged by hand
 - [ADR 0018](docs/adr/0018-guardrails.md) — guardrails (accepted 2026-11-16, reviewed by zara-safety, noah-evals, diego-backend and leo-agents, D1–D8 decided as recommended): a red-flag screen first that needs neither Redis, the budget nor the model; guards that only tighten and fail closed into a hand-off; one shared text fold and term matcher over per-business-type term files that can only tighten; standard-library PII masking before any provider; Redis limits and budgets with business-scoped keys; guards at the routes and `create_app`, never inside a measured service; a frozen synthetic red-team suite gated in CI
 - [ADR 0019](docs/adr/0019-sessions-staff-access-and-ui-hosting.md) — sessions, staff access and UI hosting (accepted 2026-11-24, D1–D15 decided as recommended): server-side sessions in Postgres under RLS replace the client-asserted `X-Business-Id` and `customer_ref` on customer routes (the header routes stay a local/test/ci seam); the widget is an iframe served by the API with the session token alone in `sessionStorage`; staff log in with one-time links from an owner CLI; the API serves the static UI builds (no new server or image); MCP stays flag-scoped with nothing to confirm
+- [ADR 0020](docs/adr/0020-observability-and-cost.md) — observability and cost (accepted 2026-12-01, D1–D23 decided as recommended): our own standard-library recorder with metadata-only spans, `llm_calls` and `embedding_calls` rows in Postgres under RLS, written off the request path by a bounded queue that fails open; wrap, never edit a measured service; per-business retention with a manual owner purge; server-side latency and cost per session (embeddings included) in an owner report CLI and an `admin` page without cost; the Redis response cache built and off; no exporter, `traceresponse` or error tracker until M10
 
 ## Current status
 - **Next steps for shesha, M1–M4 in one ordered checklist** (commands, caps, rules, what runs in
@@ -314,6 +315,14 @@ Planned: `scripts/`.
   the close-out PR, the note (skeleton `docs/notes/m8-what-i-measured.md`; sofia adds PR 6's
   `web e2e` runs), whether `web e2e` becomes a required check (a settings change, rule 1),
   explain-backs, study PDF, quiz.
+- **M9 (observability + cost) — planned and decided 2026-12-01** (`docs/plans/m9-pr-checks.md`,
+  ADR 0020 accepted; drafted by maya from noah-evals' and diego-backend's targets; reviewed
+  read-only by zara-safety, ananya-rag, leo-agents, kenji-ml and sofia-frontend). D1–D23 decided
+  by shesha as recommended. No new package. H1 `conversation_costs` is shesha's; H2
+  `session_latency_interval` is Claude's at shesha's request (D16). M9 core is built at $0 and
+  may merge inside M3's window; PR 8a (the gateway's own sink, `cache_error`) waits for M3's
+  last live answer run, so M9 closes as "Code done" with it pending (D18). Live runs follow
+  D17 (c), $2.00 ceiling, shesha's alone.
 
 ## Environment
 - Node **24 LTS** via nvm, pinned in `.nvmrc` (CI reads the same file). Node 22.11 is still
@@ -338,11 +347,13 @@ Planned: `scripts/`.
   disk (data volume 96 % used, 9.1 GiB free, 2026-11-11). Free space outside Docker's volumes: no
   `make reset-db` or volume prune during M3's measurement window.
 - The disk reached 99 % on 2026-11-30; the npm cache and Docker's build cache were cleared
-  (8.3 GiB free after; 24 GiB free on 2026-12-01). The next `make up` rebuilds the API image
-  cold; check `df -h /System/Volumes/Data` first.
+  (8.3 GiB free after). On 2026-12-01 free space fell to 4.8 GiB: the cause is macOS swap
+  (14 GB of 15 GB after 10 days without a restart) and OS-update snapshots, not the repo or
+  Docker (`docker image prune -f`: 0 B). A restart is shesha's. Check
+  `df -h /System/Volumes/Data` before `make up` (M9's gate: stop under 10 GiB).
 - `Secret[...]` masks the DSNs in `Settings` (step A), not the plain string handed to SQLAlchemy and
   redis-py: pytest's default traceback can print it if those libraries fail. Tests only ever use
-  dev/CI DSNs; when M9 adds an error tracker, turn off frame-variable capture and add a canary test.
+  dev/CI DSNs; when M10 adds an error tracker (ADR 0020), turn off frame-variable capture and add a canary test.
   Never run pytest with `-l`/`--showlocals` in CI: frame locals can hold prompts, and CI logs are public.
 - Keep exactly one working copy (`~/Developer/vectapilot`) open in Cursor. A second clone in
   `~/Documents` caused edits to land in the wrong copy (moved to the Trash, 2026-10-13).

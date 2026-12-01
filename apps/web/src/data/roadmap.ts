@@ -12,7 +12,7 @@ export interface Milestone {
   pending?: string;
 }
 
-export const currentMilestone = "M8";
+export const currentMilestone = "M9";
 
 /** Teammates who review every milestone; shown as always active. */
 export const reviewers: string[] = ["maya-tech-lead"];
@@ -83,7 +83,7 @@ export const milestones: Milestone[] = [
   {
     id: "M9",
     title: "Observability + cost",
-    summary: "Traces, dashboards, caching, model routing",
+    summary: "Traces, latency and cost reports, caching, model routing",
     owners: ["noah-evals", "diego-backend"],
   },
   {

@@ -171,3 +171,7 @@ values; code decides what is trusted. Each part:
   purge.
 - Q4c and Q7 are answered: real documents, retention, the provider question, `requested_service`.
 - Any silent error appears in a run: stop and fix the checks before any other M6 work.
+
+**Amended 2026-12-01 (shesha, M9 plan D4, D10; [ADR 0020](0020-observability-and-cost.md)).**
+The purge is still run by hand in M9, through M9's owner purge CLI with a documented cadence;
+scheduling moves to M10. Extraction is never cached.
