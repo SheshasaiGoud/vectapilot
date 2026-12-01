@@ -50,6 +50,20 @@ x-api-environment: &api-environment
   # waits for M10.
   VECTAPILOT_TRACE_STORE: "on"
 
+# M9 PR 7a (P5): log rotation for every service through this one anchor. Docker's default driver,
+# `json-file`, never rotates, so a container's log could grow without bound. The `local` driver
+# keeps at most `max-file` files of `max-size` each per container (older files compressed), and
+# `docker compose logs` (`make logs`) still reads it. Quoted: Docker takes log options as strings
+# (a rule of `daemon.json`; Compose converts numbers). A container keeps the logging settings it
+# was created with: this takes effect when each container is recreated (`make up` after the
+# change), and recreating a container deletes its old logs. Hygiene, not a disk fix. A new service
+# gets `logging: *logging` too (apps/api/tests/test_compose_logging.py checks).
+x-logging: &logging
+  driver: local
+  options:
+    max-size: "10m"
+    max-file: "3"
+
 services:
   postgres:
     image: pgvector/pgvector:pg18
@@ -58,6 +72,7 @@ services:
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vectapilot-dev}
       POSTGRES_DB: vectapilot
     ports: ["127.0.0.1:5432:5432"]
+    logging: *logging
     volumes:
       # Postgres 18 keeps its data under /var/lib/postgresql/18/docker; mount the parent.
       - postgres-data:/var/lib/postgresql
@@ -70,6 +85,7 @@ services:
   redis:
     image: redis:8-alpine
     ports: ["127.0.0.1:6379:6379"]
+    logging: *logging
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -90,12 +106,14 @@ services:
       postgres:
         condition: service_healthy
     restart: "no"
+    logging: *logging
 
   api:
     image: vectapilot-api:dev
     build: ../apps/api
     environment: *api-environment
     ports: ["127.0.0.1:8000:8000"]
+    logging: *logging
     # Read-only: the API can read the synthetic sandbox configuration but never change it. A bind
     # mount, not a copy into the image. Takes effect at the next `make up` (image rebuild plus
     # recreate; volumes kept). The image bakes migrations/, so until it is rebuilt with 0006, do

@@ -634,6 +634,37 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 - Check in Docker's docs, on the day, the `local` driver's defaults and that `make logs` still
   works (rule 7). The PR says that recreating the containers drops the old logs.
 - **Window:** no fenced path; may merge.
+- **Verified (2026-12-01, diego):** Docker's docs read that day: the `local` driver page
+  (docs.docker.com/engine/logging/drivers/local/: defaults `max-size` 20m, `max-file` 5,
+  `compress` on, so 100 MB per container), "Configure logging drivers" (default driver
+  `json-file`; the strings rule for log options is about `daemon.json` `log-opts`, and Compose
+  converts an unquoted number, so P5's quotes are house style; "Existing containers retain the
+  logging driver options that were used when they were created") and "Dual logging" (`local` is
+  read by `docker logs` directly, so `make logs`, `docker compose logs --follow`, still works).
+  With P5's values a container keeps at most 3 × 10m (the rotated files compressed), 4 services
+  ≤ 120 MB. `docker compose -f infra/compose.yaml config` (Compose v2.40.3) renders `logging` on
+  `api`, `migrate`, `postgres` and `redis`, exit 0; no container started.
+  `apps/api/tests/test_compose_logging.py` pins the anchor and its use on every service
+  (mutation-checked: a dropped use, an unquoted option and an override each fail it). Takes
+  effect at the next `make up` (containers recreated; their old logs go with them).
+- **Review round (2026-12-01, sofia read-only, then diego's mutation pass).** Approve, 1 minor and
+  3 nits, all applied, none for shesha. (1) The test's service parser only split names of
+  lowercase letters, digits and hyphens, so `redis_cache`, `Redis` or a flow-style service hid
+  inside the block before it and passed: it now splits on any two-space key, reads `services:`
+  up to the next top-level key, and fails a flow-style service (a flow mapping hides `logging:`);
+  self-checks cover hyphen, underscore, uppercase, dot and flow names. (2) "Options must be
+  strings" reworded in compose, the test and above: quoted as house style, Compose converts
+  numbers. (3) `driver:` is now checked inside each service block, so a later `networks:` or
+  volume driver is not a false failure (pinned by a test). (4) The compose comment names
+  `apps/api/tests/test_compose_logging.py`. Mutation probes (compose edited, test run, file
+  restored byte-identical; the old test kept in a scratch copy for comparison): the earlier three
+  and a flow-style driver override still fail it, the old parser's three survivors (an
+  anchor-less `redis_cache`, `Redis` and flow-style service) now fail it, and a top-level
+  `networks:` driver, a false failure before, now passes. **Lead, at `make up`:** observe, not cite, that recreating drops the old
+  logs (`docker compose -f infra/compose.yaml logs --timestamps api | head -1` before and after)
+  and that `docker inspect -f '{{.HostConfig.LogConfig}}'` shows `{local map[max-file:3
+  max-size:10m]}` on all 4 containers; save any old logs wanted (for example M8's smoke output)
+  with `docker compose logs > file` first.
 
 ## PR 1 — `m9/trace-core` (diego; zara reviews O1 and the never-record list, noah the span model) · M · after D1, D2
 - `vectapilot_api/trace/` [proposal P8]: closed `SpanName` and `SpanStatus` enums (P1); the
