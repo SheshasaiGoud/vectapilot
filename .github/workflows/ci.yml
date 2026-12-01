@@ -61,7 +61,7 @@ jobs:
 
       # Pinned to a commit SHA: setup-uv publishes no floating major tag (like `v10`) after v7,
       # and a SHA cannot be re-pointed to different code (supply-chain safety).
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.24" # same as local development
           working-directory: apps/api
@@ -138,7 +138,7 @@ jobs:
       - uses: actions/checkout@v7
 
       # The `api` job's pinned setup-uv; the cache is keyed on this project's own lock.
-      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           version: "0.12.24" # same as local development
           working-directory: packages/mcp_server
