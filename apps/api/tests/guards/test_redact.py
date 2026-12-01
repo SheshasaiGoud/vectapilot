@@ -72,6 +72,7 @@ from vectapilot_api.measure import records
 from vectapilot_api.measure.records import parse_llm_call_lines
 from vectapilot_api.redteam.pii import LABEL_OF, PiiGenerator, PiiType, Placeholder
 from vectapilot_api.tools import executor
+from vectapilot_api.trace.middleware import TraceRoot
 
 MARK: Final = "zq7canary4e1b"
 PHONE: Final = "+91 00000 20777"
@@ -936,7 +937,8 @@ def test_the_middleware_names_only_http_scopes_and_create_app_installs_it() -> N
 
     assert seen == [UNMATCHED, UNMATCHED, "/healthz"]
     installed: list[object] = [m.cls for m in create_app(make_settings()).user_middleware]
-    assert installed == [RequestScope]
+    # Outermost first: M9 PR 1's root span runs inside it (tests/trace/test_app.py).
+    assert installed == [RequestScope, TraceRoot]
 
 
 # ── The masker and configure_logging ─────────────────────────────────────────────────────────

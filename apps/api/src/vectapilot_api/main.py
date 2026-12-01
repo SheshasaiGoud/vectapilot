@@ -81,6 +81,9 @@ from vectapilot_api.staff.router import router as staff_router
 from vectapilot_api.tools.config import ToolsConfig
 from vectapilot_api.tools.executor import TransactionSource
 from vectapilot_api.tools.files import load_tools_dir
+from vectapilot_api.trace.context import TraceCounts
+from vectapilot_api.trace.middleware import TraceRoot
+from vectapilot_api.trace.types import TraceSink, discard
 from vectapilot_api.ui.pages import load_ui
 from vectapilot_api.ui.pages import router as pages_router
 from vectapilot_api.widget.config import (
@@ -138,6 +141,16 @@ def build_action_services(
 
 
 MATCHER_SEAM_REFUSED: Final = "create_app's matcher seam is for tests only (local, test and ci)"
+
+
+def trace_sink(settings: Settings) -> TraceSink:
+    """The sink `TraceRoot` hands each finished trace to while `trace_store` is "on" (M9 PR 1, P2).
+
+    PR 1 has no store yet, so it is the no-op sink, as with "off"; PR 2 returns the writer's
+    bounded queue here. Tests replace this function to read the traces from memory (the
+    never-record canary and the trace-on replays of M3's answer path), as `test_fastapi_telemetry`
+    replaces the process-wide providers: `create_app` grows no test-only argument."""
+    return discard
 
 
 def _agent_gateway(
@@ -598,6 +611,16 @@ def create_app(
     # M8 PR 2b (D2 (a), S9, S13): the product pages from `ui_dir`, their headers on them only.
     app.include_router(pages_router)
     install_error_handlers(app)
+    # M9 PR 1 (ADR 0020, O3, O7, O8, P7): the root span of every request but the probes, inside
+    # `RequestScope` (added first, so it runs after it). It never changes a message, and with
+    # `trace_store = "off"` it hands every trace to the no-op sink (P2).
+    app.state.trace_counts = TraceCounts()
+    app.add_middleware(
+        TraceRoot,
+        sink=trace_sink(settings) if settings.trace_store == "on" else discard,
+        counts=app.state.trace_counts,
+        cap=settings.trace_buffer_cap,
+    )
     # G10-S2: the access line names the matched route's template, read from the request's scope
     # (`guards.redact.AccessLine`). For the log only: it screens and changes nothing.
     app.add_middleware(RequestScope)

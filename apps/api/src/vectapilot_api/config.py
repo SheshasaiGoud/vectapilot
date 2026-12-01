@@ -475,6 +475,16 @@ class Settings(BaseSettings):
     """`VECTAPILOT_HANDOFF_POLL_LIMIT_BUSINESS_PER_MINUTE` [proposal: 1,200, a placeholder,
     unmeasured: 100 sessions polling at P7's 5 s]: status reads per business per minute, the
     route's own per-business window. At least the per-session window."""
+    # ── Traces (M9 PR 1; ADR 0020, D1 (a), D2 (a), P2, P3) ──
+    trace_store: Literal["off", "on"] = "off"
+    """`VECTAPILOT_TRACE_STORE` [P2]: whether a request's trace is handed to the store. The root
+    middleware (`trace.middleware.TraceRoot`) runs either way; `"off"` gives it the no-op sink, so
+    the default path is byte-identical everywhere, and builds no wrapper and installs no record
+    sink (O4: PR 2, PR 3). `infra/compose.yaml` sets `"on"` for `make up`; production's value waits
+    for M10. Until PR 2 brings the store, `"on"` also hands each trace to the no-op sink."""
+    trace_buffer_cap: int = Field(default=256, ge=16, le=4_096)
+    """`VECTAPILOT_TRACE_BUFFER_CAP` [P3: a proposal, configuration, unmeasured]: spans and records
+    one request may buffer (zara Z7). Past it each one is dropped and counted (`buffer_full`)."""
 
     @classmethod
     def settings_customise_sources(
