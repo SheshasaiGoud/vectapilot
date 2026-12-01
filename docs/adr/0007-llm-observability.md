@@ -110,3 +110,8 @@ these lines supersede it where they differ.
   around `complete()`; if one ever is, its expiry is recorded as `cancelled`, not
   `deadline_exceeded`. Held in M3 PR 4: a test scans both route modules and the answer service
   for timeouts and the routes for any logging.
+
+**Amended 2026-12-01 (shesha, M9 plan D1, D15; [ADR 0020](0020-observability-and-cost.md)).**
+The span lands in M9 without its exporter and `traceresponse`: spans are rows in Postgres from our
+own standard-library recorder (no OpenTelemetry SDK); the exporter and `traceresponse` wait for Q4b
+and M10. This replaces "land together" above.

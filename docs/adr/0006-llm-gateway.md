@@ -122,3 +122,9 @@ one `small` call (ADR 0015), which is not a cross-model fallback; the catalog do
 Hands-on streaming does not happen in M8 either: it changes the gateway's output path inside M3's
 measurement window (M8 plan S13), so it waits until that window closes (ADR 0019, "Revisit
 when"). M8 adds no path to a model and does not change the gateway.
+
+**Amended 2026-12-01 (shesha, M9 plan D10–D12, D18; [ADR 0020](0020-observability-and-cost.md)).**
+M9 builds the Redis cache store outside `gateway/`, off and given to no gateway; switching it on
+moves to M11. The `cache_error` field and the `set` bound wait for M3's last live answer run (M9 PR
+8a). Model choice stays static per operation (D12 (a)); cross-model fallback is declined (D12 (e): a
+silent quality swap on a grounded health answer).
