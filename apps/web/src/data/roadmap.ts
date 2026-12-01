@@ -77,7 +77,8 @@ export const milestones: Milestone[] = [
     id: "M8",
     title: "Staff dashboard",
     summary: "Review queue, decisions, corrections exported as eval candidates",
-    owners: ["sofia-frontend"],
+    owners: ["sofia-frontend", "diego-backend"],
+    pending: "Local smoke, accessibility pass and close-out pending",
   },
   {
     id: "M9",

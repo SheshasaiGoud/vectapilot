@@ -80,8 +80,9 @@ From the repository root (`make` lists everything):
   vectapilot_api.extracteval check|report|freeze|run|summarize`; `run --live` is shesha's alone).
   Agents run only `check` and `report --counts`, and read misses from `results.jsonl` and
   `summary.md`: never `documents/`, `gold.jsonl`, `values.jsonl` or the full `report`
-- `python -m vectapilot_api.staff add|issue-link|disable` — M8 owner CLI for staff members and
-  one-time login links (owner role; local, test and ci only until M10)
+- `python -m vectapilot_api.staff add|issue-link|disable|export-candidates|purge-handoffs` — M8
+  owner CLI for staff members, one-time login links, eval candidates (into the git-ignored
+  `evals/reports/tmp/`) and the hand-off purge (owner role; local, test and ci only until M10)
 - `make mcp-check` · `make mcp-test-integration` (stack up, migrations at head) · `make mcp-lock`
   (re-lock `packages/mcp_server`; run it in any PR that changes `apps/api`'s dependencies)
 - `make llm-demo` — the M1 measurement CLI as a dry run (fake provider, $0) into the git-ignored
@@ -299,12 +300,20 @@ Planned: `scripts/`.
   a hand-off row per session plus metadata-only turn rows, no `[HAND-WRITE]` in M8 (workload),
   Playwright and axe as dev-only packages (each install still needs a yes), the wrong-answer rate
   moved to M11 (a deviation from §6). M8 builds against M7's stand-in matchers: nothing waits on H1.
-  PR 1 (`m8/sessions`): migration 0008, `auth/`, widget config, session and staff routes, owner CLI.
-  Merged: PR 0 plan, PR 1 sessions, PR 2 widget API (migration 0009), PR 4 widget UI (#90).
-  PR 3 (`m8/staff-api`, 2026-11-30): the staff hand-off queue (urgent and unscreened items never
-  hidden, `urgent_open`), claim and resolve with labels and `seen_count`, the read-only actions
-  view, extraction review (migration 0010 label rule, 0011 `extraction_reviews`, `withdrawn`),
-  the admin upload, `export-candidates` and `purge-handoffs`. Next: PR 5 staff UI, PR 6 close-out.
+  Merged: PR 0 plan (#85), PR 1 sessions (#88: migration 0008, `auth/`, owner CLI), PR 2 widget
+  API (#89: 0009, hand-off store, parity gate, UI serving), PR 4 widget UI (#90: `web e2e`, not
+  required), PR 3 staff API (#91, 2026-11-30: queue, claim, resolve with labels, actions view,
+  extraction review with 0010 and 0011, admin upload, `export-candidates`, `purge-handoffs`).
+  Then the unscreened follow-up (#92, 2026-11-30: unscreened hand-offs rank right after urgent
+  ones, `unscreened_open`, page and counts in one snapshot; API only) and PR 5 staff UI (#94,
+  2026-12-01: login, queue, detail, claim, resolve, extraction review; no admin upload page).
+  The staff fixture guard is `apps/api/tests/staff/test_web_fixtures.py` (the `api` job), beside
+  the widget's `tests/widget/test_web_fixtures.py`. Code complete; PR 6 (`m8/close-out`) next.
+- **M8 remaining, shesha only** (runbook `docs/plans/m8-close-out.md`, PR 6): the local smoke
+  (both businesses, then the database back to 0005), the manual accessibility pass, CI green on
+  the close-out PR, the note (skeleton `docs/notes/m8-what-i-measured.md`; sofia adds PR 6's
+  `web e2e` runs), whether `web e2e` becomes a required check (a settings change, rule 1),
+  explain-backs, study PDF, quiz.
 
 ## Environment
 - Node **24 LTS** via nvm, pinned in `.nvmrc` (CI reads the same file). Node 22.11 is still
@@ -328,6 +337,9 @@ Planned: `scripts/`.
   `docker desktop stop --force`, then `docker desktop start`. The likely trigger is the nearly full
   disk (data volume 96 % used, 9.1 GiB free, 2026-11-11). Free space outside Docker's volumes: no
   `make reset-db` or volume prune during M3's measurement window.
+- The disk reached 99 % on 2026-11-30; the npm cache and Docker's build cache were cleared
+  (8.3 GiB free after; 24 GiB free on 2026-12-01). The next `make up` rebuilds the API image
+  cold; check `df -h /System/Volumes/Data` first.
 - `Secret[...]` masks the DSNs in `Settings` (step A), not the plain string handed to SQLAlchemy and
   redis-py: pytest's default traceback can print it if those libraries fail. Tests only ever use
   dev/CI DSNs; when M9 adds an error tracker, turn off frame-variable capture and add a canary test.
@@ -402,3 +414,7 @@ Planned: `scripts/`.
   equal); test runs are ledgered before the first paid call, so "once per config" is auditable and
   only a complete, labelled live test run feeds the note; dry-run numbers (fake embedder, canned
   answers) test the plumbing, never the system, so they are never results.
+- M8 · `pg_stat_activity` is a snapshot per transaction: Postgres takes its view of the other
+  backends at the first read and keeps it until the transaction ends, so a poll inside one
+  transaction never sees a waiter that arrives later. #91's race tests failed on CI that way;
+  the fix rolls back after each read (`tests/actions/db.py`, pinned by `test_race_helpers.py`).

@@ -67,6 +67,7 @@ npm run check:i18n   # en, hi, te: every key, the same placeholders, no safety k
 npm run test:e2e     # every state in Chromium (after build:ui); see "Browser tests" below
 npm run demo:host -- --business sunrise-clinic   # the widget framed by a business's page
 npm run measure:js -- out-ui widget.html         # initial JS, gzipped (M8's one measurement)
+node scripts/bundle-at-commit.mjs <commit>       # both pages at a commit, in a temporary worktree (macOS)
 ```
 
 Run the two builds one after the other, never in parallel: both use `.next/`.

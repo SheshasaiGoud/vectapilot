@@ -91,12 +91,16 @@ today no business route can be served in production (`business.py:24,38`).
   floor, never a conformance claim.
 - **Real stack, locally:** a session, a message that hands off, the hand-off in that business's
   queue and not in the other's, claim, resolve with a label. Then the database goes back to 0005.
+  On the real stack resolve takes no label (every hand-off is a system or button row, and
+  migration 0010 refuses one there): labels are proven by PR 3's tests and PR 5's fixtures only
+  (Deviations, "Labels on the real stack", 2026-11-30).
 - **Earlier milestones untouched:** each PR shows an empty `git diff --stat main...HEAD` on the
   fenced paths (S13), `/v1/answer`'s golden test passes unchanged, and `make mcp-check` passes.
 - **Measured in M8, and only this:** the gzipped JavaScript of the widget page and of the
   team-site home page, each on `main` before PR 4 and after it, with commit, `next` version and
-  build command (M0's method); test counts; the parity and PII counts above. Nothing else in M8
-  is a result.
+  build command (PR 4's method, `apps/web/scripts/measure-js.mjs`); test counts; the parity and
+  PII counts above. Nothing else in M8 is a result. (Amended 2026-11-30, shesha: this line said
+  "M0's method", but M0 recorded no method, so its 182.7 KB is not compared.)
 - **§6's metrics in M8** (the note repeats this table; "no" means no number is reported):
 
   | §6 metric | Measured in M8 | Data M8 collects | What blocks it | First milestone |
@@ -342,6 +346,11 @@ today no business route can be served in production (`business.py:24,38`).
     `handoff` (`rag_weak_evidence_outcome = handoff`) stores no hand-off, so no person would see
     it: `create_app` refuses that setting while any widget is enabled. It stays a label, counted
     through `widget_turns.answer_outcome`, until the router is on or M11 decides.
+  - **Labels on the real stack** (decided by shesha 2026-11-30, close-out question 1 (a)): every
+    real hand-off in M8 is a system row (an urgent `guard_error` while M7's H1 is a stub) or a
+    button row, and migration 0010 refuses a label on both, so "resolve with a label" ("How we
+    will know", real stack) cannot be shown on the real stack. Labels are proven by PR 3's
+    integration tests and PR 5's fixtures only, until an H1 makes decision rows possible.
 
 ## Facts this plan relies on (checked 2026-11-24 on `m8/plan` at bbdf5c6)
 - **Business identity.** `business.py:24` (`HEADER_ENVIRONMENTS = {local, test, ci}`), `:32`
@@ -2062,17 +2071,32 @@ H1: route tests use M7's stand-in matchers, as M7's own tests do. D13 changes no
    dataset). Then the database back to 0005.
 2. **Manual accessibility pass** per UI, recorded (S15).
 3. **Bundle sizes:** gzipped JavaScript of the widget page and of the team-site home page, on
-   `main` before PR 4 and after it, each with commit, `next` version and build command (M0's
-   method).
+   `main` before PR 4 and after it, each with commit, `next` version and build command (PR 4's
+   method, `apps/web/scripts/measure-js.mjs`; amended 2026-11-30, shesha: M0 recorded no method).
 4. **CI green:** canary gate, red-team gate, parity gate, `make mcp-check`, `web e2e` (if D8 (a)).
 5. **The note** `docs/notes/m8-what-i-measured.md`: what was built and tested; what was measured
    (item 3, test counts, the parity and PII counts); "How we will know"'s §6 table; what the real
    stack cannot show yet and why (M4, M5 and M7 H1s, the router off); the per-business creation
    window as a lockout risk until M10; that precision waits for M11.
 6. **Explain-backs**, the M8 study PDF and the quiz.
-- **Done when** "How we will know M8 worked" holds, ADR 0019 is accepted and built, the site
+- **Done when** "How we will know M8 worked" holds (its real-stack label item through the
+  Deviation "Labels on the real stack", 2026-11-30), ADR 0019 is accepted and built, the site
   shows M8 with its pending note, and shesha has decided whether `web e2e` becomes a required
   check, from its run and flake counts across M8's PRs (a settings change, rule 1).
+- **Decided 2026-11-30 (close-out prep; shesha, the runbook's questions 1–8, each as
+  recommended):** (1) labels on the real stack: a dated deviation (Deviations); (2) step 1f's
+  guards-off window is done as written, with its fences; (3) responsive mode with macOS
+  VoiceOver counts as the iPhone-width pass, a real-device pass stays "Not measured" until M10;
+  (4) the cookie check by hand: `localhost` only, Safari and Chromium, "127.0.0.1 not tested"
+  recorded; (5) the staff pages' bundle size is not measured in M8; (6) `web e2e` is "clean"
+  when the count includes PR 5's, `m8/staff-unscreened`'s and PR 6's runs and their `main`
+  merges, with no failure of unknown cause and the staff specs reported separately, and shesha
+  decides at close-out; (7) item 3 and "Measured in M8" now name PR 4's method
+  (`apps/web/scripts/measure-js.mjs`), with a dated note that M0 recorded none; (8) sofia's
+  `npx prettier` download is left as is, and agents run only the project's own scripts (no
+  `npx` of anything not in `package.json`). Site: `currentMilestone` stays M8 (it moves in M9's
+  planning PR); `diego-backend` joins M8's owners in `roadmap.ts`. Runbook:
+  `docs/plans/m8-close-out.md`.
 
 ## Review notes (2026-11-24)
 ### Round 1: maya's reconciliation of sofia's and diego's targets

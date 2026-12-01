@@ -1,6 +1,6 @@
 # Lint, type-check and test every pull request and every push to main.
-# Branch protection on main requires api, api image and web; mcp and web e2e are not required
-# until shesha changes the setting (rule 1).
+# Branch protection on main requires api, api image, web and mcp (mcp since 2026-11-11); web e2e
+# is not required until shesha changes the setting (rule 1).
 name: CI
 
 on:
