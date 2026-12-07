@@ -21,7 +21,21 @@ LIMITER_URL: Final = "redis://redis:6379/0"
 
 
 def settings(**fields: Any) -> CacheCliSettings:
+    """The CLI's settings from `fields` alone. `_env_file=None` keeps `.env` out, and both URLs
+    default to unset here, because an init value beats an environment variable: CI's `api` job
+    exports `VECTAPILOT_REDIS_URL` for every step, which a test of "no limiter URL" must not see
+    (#100's first CI run)."""
+    fields.setdefault("cache_redis_url", None)
+    fields.setdefault("redis_url", None)
     return CacheCliSettings(_env_file=None, **fields)
+
+
+def test_the_settings_helper_ignores_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
+    # The positive control for the helper: both URLs exported, as in CI, and still unset.
+    monkeypatch.setenv("VECTAPILOT_REDIS_URL", LIMITER_URL)
+    monkeypatch.setenv("VECTAPILOT_CACHE_REDIS_URL", CACHE_URL)
+
+    assert (settings().redis_url, settings().cache_redis_url) == (None, None)
 
 
 def planted() -> FakeRedis:
