@@ -26,12 +26,16 @@ NEVER_LOADED: Final = (
     "vectapilot_api.auth.http",
     "vectapilot_api.widget",
     "vectapilot_api.staff",
+    "vectapilot_api.trace.writer",
+    "vectapilot_api.trace.sink",
 )
 """Prefixes: the confirm service and tokens (W2), the agent loop (another caller entirely), M7's
 guards (PR 6: the server's results are the core's observation, never the guarded route's screened
 copy, so `server.py`'s docstring can say so), and M8's session code (ADR 0019 decision 9: the MCP
 server gets no session). The app role it connects as may INSERT a staff session (migration 0008),
-so only code keeps the MCP from minting one: it must never hold the statements that do.
+so only code keeps the MCP from minting one: it must never hold the statements that do. The same
+for M9's trace writer and record sink (leo, review of M9 PR 2): the app role may INSERT trace and
+cost rows (migration 0012), and PR 4's report counts "API traffic only".
 `vectapilot_api.auth.origins` may load (`config` needs it); `startup.SESSION_CUSTOMER_REF` is
 written out there for this reason."""
 EXECUTE: Final = "vectapilot_api.tools.execute"

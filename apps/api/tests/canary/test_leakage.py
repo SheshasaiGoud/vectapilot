@@ -112,6 +112,8 @@ from vectapilot_api.tools import book as tool_book
 from vectapilot_api.tools import check_slots as tool_check_slots
 from vectapilot_api.tools import order_status as tool_order_status
 from vectapilot_api.tools import reschedule as tool_reschedule
+from vectapilot_api.trace import cli as trace_cli
+from vectapilot_api.trace import purge as trace_purge
 
 pytestmark = [integration, pytest.mark.anyio]
 
@@ -134,6 +136,11 @@ HANDOFF_TABLES: Final = {"handoffs", "widget_turns", "turn_feedback"}
 """Migration 0009's tables (M8 PR 2, D6 (a)): the catalog must find them too."""
 REVIEW_TABLES: Final = {"extraction_reviews"}
 """Migration 0011's table (M8 PR 3b): the catalog must find it too."""
+TRACE_TABLES: Final = {"trace_spans", "embedding_calls", "trace_drops"}
+"""Migration 0012's tables (M9 PR 2, ADR 0020 decision 1): the catalog must find them too."""
+BAIT_SPAN_ID: Final = "ca7a0000ca7a0001"
+"""M9 PR 2's shared bait (as `sessions.BAIT_TRACE_ID`): the same root span id, trace id and widget
+session in both businesses, so a trace read without its business clause meets two rows."""
 
 VECTOR: Final = "[" + ",".join(["0"] * 1023 + ["1"]) + "]"
 PLANT_LANGUAGE: Final = "en"
@@ -181,9 +188,9 @@ PLANT: Final = (
         "INSERT INTO llm_calls (business_id, record_version, alias, catalog_version, outcome,"
         " attempts, retries, repairs, attempt_timeouts, input_tokens, output_tokens,"
         " cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cost_usd,"
-        " cost_complete, cache_hit, latency_ms, operation)"
+        " cost_complete, cache_hit, latency_ms, operation, trace_id)"
         " VALUES (:b, 1, 'small', 'canary', 'ok', 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, true, false, 1,"
-        " :canary)"
+        " :canary, :trace_id)"  # M9 PR 2 (zara 6): on the shared bait trace, as PR 4 joins it
     ),
 )
 # M5 PR 1: the sandbox bait (read_paths.py, "BAIT_SLOT_IDS"). The app role may not write slots,
@@ -273,6 +280,36 @@ APP_PLANT: Final = (
         " to_jsonb(CAST(:canary AS text)), :canary, 1"
         " FROM extractions WHERE business_id = :b AND kind = 'canary_app'"
     ),
+    # M9 PR 2 (migration 0012): a widget turn's root span on the shared bait session, and two
+    # embedding calls (one on that trace, one KB ingest without a trace), written as the writer
+    # writes them, through the app role's column grants: the database sets both times.
+    text(
+        "INSERT INTO trace_spans (business_id, trace_id, span_id, parent_span_id, name, seq,"
+        " session_id, started_at, start_offset_ms, duration_ms, approximate, status, attrs,"
+        " retention_days)"
+        " VALUES (:b, :trace_id, :span_id, NULL, 'http.request', 0, :widget_session_id, now(),"
+        " 0, 12.5, false, 'ok', CAST('{\"route\": \"/v1/widget/messages\"}' AS jsonb), 14)"
+    ),
+    text(
+        "INSERT INTO embedding_calls (business_id, operation, input_type, model_requested,"
+        " model_answered, outcome, inputs, token_estimate, reported_tokens, attempts, retries,"
+        " latency_ms, trace_id, cost_usd, cost_complete, usd_per_million_tokens, price_checked,"
+        " retention_days)"
+        " VALUES (:b, 'rag-search', 'query', 'voyage-4', 'voyage-4', 'ok', 1, 20, 12, 1, 0, 3,"
+        " :trace_id, 0.00000072, true, 0.06, DATE '2026-10-21', 90)"
+    ),
+    text(
+        "INSERT INTO embedding_calls (business_id, operation, input_type, model_requested,"
+        " model_answered, outcome, inputs, token_estimate, reported_tokens, attempts, retries,"
+        " latency_ms, trace_id, cost_usd, cost_complete, retention_days)"
+        " VALUES (:b, 'kb-ingest', 'document', 'fake-embedding-1024', 'fake-embedding-1024',"
+        " 'ok', 2, 300, 0, 1, 0, 3, NULL, 0, true, 90)"
+    ),
+    # noah F2 (c): what the business lost, stored for it (the writer's own column grant).
+    text(
+        "INSERT INTO trace_drops (business_id, reason, count, first_at, last_at, retention_days)"
+        " VALUES (:b, 'queue_full', 1, now(), now(), 90)"
+    ),
 )
 # M8 PR 3b (migration 0011): one decision per business on the bait extraction's field, by the
 # shared bait member, its value the business's canary (a correction), so the review read paths
@@ -285,6 +322,10 @@ REVIEW_PLANT: Final = (
     ),
 )
 UPROOT: Final = (
+    # M9 PR 2: spans before the sessions they name; calls and drops with them.
+    text("DELETE FROM trace_spans WHERE business_id = :b"),
+    text("DELETE FROM embedding_calls WHERE business_id = :b"),
+    text("DELETE FROM trace_drops WHERE business_id = :b"),
     # M8 PR 1: sessions and links before the staff they name (M8 PR 3b: decisions first).
     *SESSION_UPROOT,
     text("DELETE FROM tool_audit WHERE business_id = :b"),
@@ -377,6 +418,7 @@ async def plant(owner: AsyncEngine, app: AsyncEngine, letter: str) -> Planted:
         "action_id": bait_action_id(planted.business_id),
         "token_sha256": hashlib.sha256(BAIT_CONFIRM_TOKEN.encode()).hexdigest(),
         "extraction_id": BAIT_EXTRACTION_ID,
+        "span_id": BAIT_SPAN_ID,
         **owner_session_params(planted.business_id),
     }
     async with business_transaction(owner, planted.business_id) as connection:
@@ -688,6 +730,80 @@ async def test_the_handoff_tables_keys_are_read_and_pair_the_business(
     }
     assert checks.foreign_key_problems(keys, tables) == []
     assert checks.key_problems(indexes) == []
+
+
+async def test_the_catalog_finds_the_trace_tables_with_forced_rls_and_their_keys_pair_the_business(
+    owner_engine: AsyncEngine,
+) -> None:
+    # M9 PR 2 (migration 0012): both are business tables, so every catalog-wide check covers them,
+    # and `plant` seeds each (`APP_PLANT`), so the positive controls do too. A span's session is a
+    # composite key into its own business's sessions; one root per trace, `business_id` first.
+    async with owner_engine.connect() as connection:
+        relations = {r.name: r for r in await load_relations(connection)}
+        keys = [k for k in await load_foreign_keys(connection) if k.table in TRACE_TABLES]
+        indexes = [k for k in await load_key_indexes(connection) if k.table in TRACE_TABLES]
+        tables = await business_tables(connection)
+
+    assert set(relations) >= TRACE_TABLES, sorted(relations)
+    for table in TRACE_TABLES:
+        assert (relations[table].kind, relations[table].rls_enabled) == ("r", True), table
+        assert relations[table].rls_forced, table
+    composite = {
+        (k.table, k.columns, k.referenced_table, k.referenced_columns)
+        for k in keys
+        if k.referenced_table != "businesses"
+    }
+    assert composite == {
+        ("trace_spans", ("business_id", "session_id"), "sessions", ("business_id", "id")),
+    }
+    assert {(k.table, k.columns, k.predicate is not None) for k in indexes} == {
+        ("trace_spans", ("business_id", "trace_id", "span_id"), False),
+        ("trace_spans", ("business_id", "trace_id"), True),  # one root per trace
+        ("embedding_calls", ("business_id", "id"), False),
+        ("trace_drops", ("business_id", "id"), False),
+    }
+    assert checks.foreign_key_problems(keys, tables) == []
+    assert checks.key_problems(indexes) == []
+
+
+SPAN_BY_ID: Final = text(
+    "SELECT business_id, session_id FROM trace_spans WHERE trace_id = :trace_id"
+    " AND span_id = :span_id ORDER BY 1"
+)
+COSTS_BY_TRACE: Final = {
+    table: text(
+        f"SELECT business_id FROM {table} WHERE trace_id = :trace_id ORDER BY 1"  # noqa: S608
+    )
+    for table in ("llm_calls", "embedding_calls")
+}
+"""zara 6: PR 4's cost per conversation joins these by `(business_id, trace_id)`."""
+
+
+async def test_the_same_trace_and_span_ids_in_both_businesses_are_invisible_across_them(
+    owner_engine: AsyncEngine, fresh_engine: AsyncEngine, planted: tuple[Planted, Planted]
+) -> None:
+    # The shared bait: on the owner's connection (no RLS) both rows answer one id; as each
+    # business under RLS, only its own does, its own session with it. The same for the cost rows
+    # on that trace id (zara 6, review of PR 2).
+    params = {"trace_id": BAIT_TRACE_ID, "span_id": BAIT_SPAN_ID}
+    businesses = sorted(p.business_id for p in planted)
+    async with owner_engine.connect() as connection:
+        both = (await connection.execute(SPAN_BY_ID, params)).all()
+        costs = {
+            table: [row.business_id for row in (await connection.execute(query, params)).all()]
+            for table, query in COSTS_BY_TRACE.items()
+        }
+    assert [row.business_id for row in both] == businesses
+    assert costs == {table: businesses for table in COSTS_BY_TRACE}
+    for me in planted:
+        async with business_transaction(fresh_engine, me.business_id) as connection:
+            [row] = (await connection.execute(SPAN_BY_ID, params)).all()
+            mine = {
+                table: [r.business_id for r in (await connection.execute(query, params)).all()]
+                for table, query in COSTS_BY_TRACE.items()
+            }
+        assert (row.business_id, row.session_id) == (me.business_id, BAIT_WIDGET_SESSION_ID)
+        assert mine == {table: [me.business_id] for table in COSTS_BY_TRACE}
 
 
 HANDOFF_BY_ID: Final = text(
@@ -1613,6 +1729,159 @@ async def test_red_proof_a_purge_without_its_business_clause_is_caught_as_the_ow
 
     assert (b_expired, b_expired_after) == (1, 0)  # b's expired extraction was deleted too...
     assert after != before  # ...and the owner-connection comparison sees it
+
+
+# ── M9 PR 2: the owner's trace purge, where RLS cannot help (D4 (a), zara Z6, leo 9) ─────────
+# One expired row per purged table and business (as the owner: a past `created_at`), on a trace and
+# a turn of their own; the planted live rows stay. The purge runs as the owner, which skips RLS and
+# the expiry policies, so only each statement's own clause keeps the other business out.
+
+EXPIRED_TRACE_ID: Final = "ca7a0000ca7a0002ca7a0000ca7a0002"
+PLANT_EXPIRED_TRACES: Final = (
+    text(
+        "INSERT INTO trace_spans (business_id, trace_id, span_id, parent_span_id, name, seq,"
+        " started_at, start_offset_ms, duration_ms, status, created_at)"
+        " VALUES (:b, :t, :s, NULL, 'http.request', 0, now() - interval '15 days', 0, 1, 'ok',"
+        " now() - interval '15 days')"
+    ),
+    text(
+        "INSERT INTO llm_calls (business_id, record_version, alias, catalog_version, outcome,"
+        " attempts, retries, repairs, attempt_timeouts, input_tokens, output_tokens,"
+        " cache_read_tokens, cache_write_5m_tokens, cache_write_1h_tokens, cost_usd,"
+        " cost_complete, cache_hit, latency_ms, trace_id, operation, created_at)"
+        " VALUES (:b, 1, 'small', 'canary', 'ok', 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, true, false, 1,"
+        " :t, :canary, now() - interval '91 days')"
+    ),
+    text(
+        "INSERT INTO embedding_calls (business_id, operation, input_type, model_requested,"
+        " outcome, inputs, token_estimate, reported_tokens, attempts, retries, latency_ms,"
+        " trace_id, cost_usd, cost_complete, created_at)"
+        " VALUES (:b, 'kb-reindex', 'document', 'fake-embedding-1024', 'ok', 1, 10, 0, 1, 0, 1,"
+        " NULL, 0, true, now() - interval '91 days')"
+    ),
+    text(
+        "INSERT INTO widget_turns (business_id, session_id, trace_id, kind, channel, ui_language,"
+        " server_latency_ms, created_at) VALUES (:b, :session, :t, 'reply', 'web', 'en', 1,"
+        " now() - interval '91 days')"
+    ),
+    text(
+        "INSERT INTO turn_feedback (business_id, session_id, trace_id, rating, created_at)"
+        " VALUES (:b, :session, :t, 'up', now() - interval '91 days')"
+    ),
+    text(
+        "INSERT INTO trace_drops (business_id, reason, count, first_at, last_at, created_at)"
+        " VALUES (:b, 'write_failed', 1, now() - interval '91 days', now() - interval '91 days',"
+        " now() - interval '91 days')"
+    ),
+)
+TRACE_PURGED: Final = (
+    "trace_spans",
+    "llm_calls",
+    "embedding_calls",
+    "trace_drops",
+    "turn_feedback",
+    "widget_turns",
+)
+EXPIRED_IN: Final = {
+    table: text(
+        f"SELECT count(*) FROM {table} WHERE business_id = :b AND expires_at < now()"  # noqa: S608
+    )
+    for table in TRACE_PURGED
+}
+
+
+async def plant_expired_traces(owner: AsyncEngine, me: Planted) -> None:
+    params = {
+        "b": me.business_id,
+        "t": EXPIRED_TRACE_ID,
+        "s": BAIT_SPAN_ID,
+        "canary": me.canary,
+        "session": BAIT_WIDGET_SESSION_ID,
+    }
+    async with business_transaction(owner, me.business_id) as connection:
+        for statement in PLANT_EXPIRED_TRACES:
+            await connection.execute(statement, params)
+
+
+AUDIT_COUNT: Final = text("SELECT count(*) FROM tool_audit WHERE business_id = :b")
+
+
+async def expired_counts(connection: AsyncConnection, me: Planted) -> dict[str, int]:
+    return {
+        table: int(await connection.scalar(query, {"b": me.business_id}) or 0)
+        for table, query in EXPIRED_IN.items()
+    }
+
+
+async def test_the_trace_purge_deletes_only_the_businesss_own_expired_rows_where_rls_cannot_help(
+    owner_engine: AsyncEngine, fresh_engine: AsyncEngine, planted: tuple[Planted, Planted]
+) -> None:
+    a, b = planted
+    for business in planted:
+        await plant_expired_traces(owner_engine, business)
+    async with owner_engine.connect() as connection:
+        assert await owner_is_superuser(connection), "needs an owner that skips RLS"
+        b_before = await rows_as_the_owner(connection, b)
+        a_before = await rows_as_the_owner(connection, a)
+        a_audit_before = await connection.scalar(AUDIT_COUNT, {"b": a.business_id})
+        assert await expired_counts(connection, b) == dict.fromkeys(TRACE_PURGED, 1)
+    a_visible = await sql_on_every_business_table(fresh_engine, a)
+
+    dry = await trace_cli.purge_with_owner(owner_url(), a.business_id, dry_run=True)
+    async with owner_engine.connect() as connection:
+        assert await rows_as_the_owner(connection, a) == a_before  # the dry run rolled back
+    purged = await trace_cli.purge_with_owner(owner_url(), a.business_id, dry_run=False)
+
+    async with owner_engine.connect() as connection:
+        b_after = await rows_as_the_owner(connection, b)
+        a_expired = await expired_counts(connection, a)
+        a_audit = await connection.scalar(AUDIT_COUNT, {"b": a.business_id})
+    expected = dict.fromkeys(TRACE_PURGED, 1) | {"extractions": 0, "handoffs": 0}
+    assert dict(purged) == dict(dry) == expected  # the positive control: a's expired rows went
+    assert a_expired == dict.fromkeys(TRACE_PURGED, 0)
+    assert b_after == b_before  # every table, b's expired rows included
+    # `tool_audit` is never touched (leo 9): however many audit rows the planters left (one per
+    # planted confirm, more once other tests have run on the shared database), all of them stay.
+    assert a_audit_before and a_audit == a_audit_before
+    assert await sql_on_every_business_table(fresh_engine, a) == a_visible  # a's live rows stay
+
+
+@pytest.mark.parametrize("table", TRACE_PURGED)
+async def test_red_proof_a_trace_purge_statement_without_its_clause_is_caught_as_the_owner(
+    owner_engine: AsyncEngine,
+    planted: tuple[Planted, Planted],
+    monkeypatch: pytest.MonkeyPatch,
+    table: str,
+) -> None:
+    a, b = planted
+    statements = dict(trace_purge.PURGE_STATEMENTS)
+    statement = statements[table].text
+    clause = next(
+        c
+        for c in ("f.business_id = :business_id AND ", "business_id = :business_id AND ")
+        if c in statement
+    )
+    statements[table] = text(statement.replace(clause, ""))
+    monkeypatch.setattr(trace_purge, "PURGE_STATEMENTS", tuple(statements.items()))
+    for business in planted:
+        await plant_expired_traces(owner_engine, business)
+    async with rolled_back(owner_engine) as connection:
+        if table == "widget_turns":
+            # zara 1, leo 4 (review of PR 2): b's expired turn unrated, as most expired turns are,
+            # so the statement without its clause deletes it (and the comparison below must see
+            # that), instead of failing on its rating's foreign key and proving nothing.
+            await connection.execute(
+                text("DELETE FROM turn_feedback WHERE business_id = :b AND trace_id = :t"),
+                {"b": b.business_id, "t": EXPIRED_TRACE_ID},
+            )
+        before = await rows_as_the_owner(connection, b)
+        await connection.execute(
+            text("SELECT set_config('app.business_id', :b, true)"), {"b": a.business_id}
+        )
+        await trace_purge.purge_expired_rows(connection, a.business_id)
+        after = await rows_as_the_owner(connection, b)
+
+    assert after != before  # b's expired row went too, and the owner-connection check sees it
 
 
 # ── Writes through the API: never another business's rows, never without a business ────────

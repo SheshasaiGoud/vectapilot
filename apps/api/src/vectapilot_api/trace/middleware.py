@@ -32,6 +32,14 @@ route template (`Untraced`; `app_error` when an exception escaped before a respo
 request that named two businesses, or whose records name another trace id, is dropped whole and
 counted (zara Z7). Otherwise the sink gets one `FinishedTrace`, root first.
 
+**KB ingest and reindex (PR 2; decided 2026-12-01, shesha: (b)).** `/v1/kb/documents` and
+`/v1/kb/reindex` set no `X-Trace-Id`, and their `embedding_call` records carry no trace id. A
+request without a trace id whose every record is such a call (`KB_OPERATIONS`), all naming one
+business (and the one it bound, if any), hands the sink its records as `BusinessRecords`:
+business-level cost rows with no span, and the count of records it lost before its hand-off (with
+no root to carry it, the writer stores that for the business). It is not counted untraced: it
+ended, as that. Any other request without a trace id is counted as before.
+
 **Fail open (O3).** Its own failures (starting the buffer, reading a message, finishing, the sink)
 are caught, counted and never re-raised; the app's exceptions re-raise unchanged (the same object,
 its traceback untouched). Health probes (`/healthz`, `/readyz`) and non-HTTP scopes pass straight
@@ -54,14 +62,18 @@ from vectapilot_api.trace.context import (
     release_buffer,
 )
 from vectapilot_api.trace.types import (
+    KB_OPERATIONS,
     SYSTEM_CLOCK,
     UNMATCHED,
+    BusinessRecords,
     FinishedTrace,
     RecordEntry,
+    RecordKind,
     Span,
     SpanName,
     SpanStatus,
     TraceClock,
+    Traced,
     TraceDrop,
     TraceSink,
     Untraced,
@@ -189,7 +201,7 @@ class _Request:
     def finish(self, scope: Scope) -> None:
         """Close the buffer, build the root and hand the trace on (module docstring). Never
         raises; always releases the buffer."""
-        finished: FinishedTrace | None = None
+        finished: Traced | None = None
         try:
             finished = self._finished(scope)
         except Exception:
@@ -205,7 +217,7 @@ class _Request:
         except Exception:
             self.root.counts.drop(TraceDrop.SINK_ERROR)
 
-    def _finished(self, scope: Scope) -> FinishedTrace | None:
+    def _finished(self, scope: Scope) -> Traced | None:
         buffer, counts = self.buffer, self.root.counts
         end = self.ended if self.ended is not None else self.root.clock.monotonic()
         spans, records = buffer.close()
@@ -224,6 +236,9 @@ class _Request:
             counts.drop(TraceDrop.ATTR_REJECTED, rejected)
         trace_id = self.trace_id
         if trace_id is None:
+            business_level = self._business_level(records)
+            if business_level is not None:
+                return business_level
             crashed = self.error_type is not None and not self.started
             counts.untraced(Untraced.APP_ERROR if crashed else Untraced.NO_TRACE_ID, route)
             return None
@@ -253,6 +268,33 @@ class _Request:
             session_id=buffer.session_id,
             spans=(root, *spans),
             records=records,
+        )
+
+    def _business_level(self, records: tuple[RecordEntry, ...]) -> BusinessRecords | None:
+        """A request without a trace id whose every record is a KB ingest or reindex embedding
+        call (`KB_OPERATIONS`, no trace id), all naming one business that agrees with any the
+        request bound: its records, business-level (module docstring). None otherwise: such a
+        request is counted as before."""
+        if not records or self.buffer.mismatch:
+            return None
+        for record in records:
+            fields = record.fields
+            if (
+                record.kind is not RecordKind.EMBEDDING_CALL
+                or fields.get("trace_id") is not None
+                or fields.get("operation") not in KB_OPERATIONS
+            ):
+                return None
+        named = {record.fields.get("business_id") for record in records}
+        bound = self.buffer.business_id
+        if len(named) != 1 or (bound is not None and named != {bound}):
+            return None
+        [business] = named
+        valid = checked_business(business)
+        if valid is None:
+            return None
+        return BusinessRecords(
+            business_id=valid, records=records, records_dropped=self.buffer.records_dropped
         )
 
     def _status(self) -> SpanStatus:

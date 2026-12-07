@@ -12,9 +12,11 @@ the canary in the query, the User-Agent, the body and, for the path cases, the p
   whose one root carries the route's template and whose trace id is the response's `X-Trace-Id`,
   or as one count (no trace id, no business, a drop). The probes leave nothing.
 
-In PR 1 no record reaches the buffer yet (PR 2's sink), so a header-seam route (`X-Business-Id`)
-names no business and is counted; the widget's message and confirm routes and the staff upload,
-which name a session's business and set `X-Trace-Id`, are traced.
+Since PR 2 the record sink reaches the buffer, so a header-seam route (`X-Business-Id`) whose
+records name its business is traced too, and a KB ingest or reindex (no trace id, KB embedding
+calls only) ends as its business-level records (`BusinessRecords`, decided 2026-12-01 (b)); the
+widget's message and confirm routes and the staff upload name a session's business. The rows the
+writer would store from all of it are checked too (`test_no_row_holds_the_canary`).
 """
 
 from datetime import UTC, datetime
@@ -40,12 +42,23 @@ from tests.guards.test_log_canary import (
 )
 from tests.tools.helpers import CORPUS_DIR, SANDBOX_DIR
 from tests.trace.sinks import as_text, use_memory_sink
+from tests.trace.stores import rows_text, use_memory_store
 from tests.ui.helpers import write_ui
 from tests.widget.helpers import ORIGIN, WIDGET_DIR
 from vectapilot_api.auth.store import customer_ref_for
 from vectapilot_api.auth.tokens import token_sha256
 from vectapilot_api.config import Settings
-from vectapilot_api.trace.types import FinishedTrace, Span, SpanName, SpanStatus, Untraced
+from vectapilot_api.trace.types import (
+    KB_OPERATIONS,
+    FinishedTrace,
+    RecordKind,
+    Span,
+    SpanName,
+    SpanStatus,
+    Traced,
+    Untraced,
+)
+from vectapilot_api.trace.writer import TraceWriter
 
 __all__ = ["registered"]  # G10's autouse fixture (the registry lookup, the self-test stand-in)
 
@@ -109,11 +122,12 @@ def test_no_trace_holds_the_canary_and_every_request_ends_once(
     logged = run(exchange)
 
     assert logged.response.status_code == exchange.status, logged.response.text
-    assert [leaks(as_text(trace), route) for trace in sink.traces] == [[]] * len(sink.traces)
+    handed: list[Traced] = [*sink.traces, *sink.business_level]
+    assert [leaks(as_text(trace), route) for trace in handed] == [[]] * len(handed)
     stderr = capfd.readouterr().err
     assert leaks(stderr, route) == []
     counts = exchange.app.state.trace_counts
-    ended = len(sink.traces) + sum(counts.untraced_counts().values())
+    ended = len(handed) + sum(counts.untraced_counts().values())
     ended += sum(counts.dropped().values())
     if route in PROBES:
         assert ended == 0
@@ -130,6 +144,79 @@ def test_no_trace_holds_the_canary_and_every_request_ends_once(
         assert label == route[1] or (label, kind) == ("unmatched", "refusal"), label
         if reason == Untraced.NO_TRACE_ID:
             assert "x-trace-id" not in logged.response.headers
+    for business_level in sink.business_level:  # PR 2 (b): KB embedding calls, nothing else
+        assert route[1] in ("/v1/kb/documents", "/v1/kb/reindex")
+        assert "x-trace-id" not in logged.response.headers
+        assert {r.kind for r in business_level.records} == {RecordKind.EMBEDDING_CALL}
+        assert {r.fields["operation"] for r in business_level.records} <= KB_OPERATIONS
+
+
+@pytest.mark.parametrize(("route", "kind"), cases())
+def test_no_row_holds_the_canary(
+    route: tuple[str, str],
+    kind: Kind,
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+    capfd: pytest.CaptureFixture[str],
+) -> None:
+    # PR 2: the same exchanges through the real writer (`main.trace_sink`) into a store in
+    # memory: no row it would write (`trace_spans`, `llm_calls`, `embedding_calls`,
+    # `trace_drops`) holds any part of the canary, a token, its hash, a staff id or name, or
+    # `customer_ref`; nor does stderr. zara 7 (review of PR 2): the store got rows exactly when
+    # the writer was handed a trace or business-level records, so the check cannot pass by
+    # writing nothing (12 of the 111 cases write today).
+    store = use_memory_store(monkeypatch)
+    handed: list[Traced] = []
+    real = TraceWriter.__call__
+
+    def seen(self: TraceWriter, trace: Traced) -> None:
+        handed.append(trace)
+        real(self, trace)
+
+    monkeypatch.setattr(TraceWriter, "__call__", seen)
+    exchange = ROUTES[route](kind, settings, monkeypatch)
+
+    logged = run(exchange)
+
+    assert logged.response.status_code == exchange.status, logged.response.text
+    assert leaks(rows_text(store), route) == []
+    assert leaks(capfd.readouterr().err, route) == []
+    assert bool(store.written) is bool(handed), (handed, store.written)
+    assert store.closed or route in PROBES
+
+
+@pytest.mark.parametrize(
+    ("route", "names"),
+    [
+        (("POST", "/v1/widget/messages"), {"http.request", "guard"}),
+        (("POST", "/v1/kb/documents"), set()),
+    ],
+    ids=["widget message", "kb ingest"],
+)
+def test_the_writer_stores_a_widget_turn_and_a_kb_ingests_business_level_cost(
+    route: tuple[str, str],
+    names: set[str],
+    settings: Settings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # The positive control for the rows canary: the success paths reach the store.
+    store = use_memory_store(monkeypatch)
+    exchange = ROUTES[route]("success", settings, monkeypatch)
+
+    logged = run(exchange)
+
+    assert logged.response.status_code == exchange.status
+    spans = store.spans()
+    assert {span["name"] for span in spans} >= names
+    if names:
+        [root] = [span for span in spans if span["parent_span_id"] is None]
+        assert root["session_id"] == SESSION_ID
+        assert root["trace_id"] == logged.response.headers["x-trace-id"]
+        assert all(span["session_id"] is None for span in spans if span is not root)
+    else:  # decided 2026-12-01 (b): business-level rows, no span, no trace id
+        assert spans == []
+        rows = store.embedding_calls()
+        assert rows and {(r["operation"], r["trace_id"]) for r in rows} == {("kb-ingest", None)}
 
 
 @pytest.mark.parametrize("name", PATH_CASES)

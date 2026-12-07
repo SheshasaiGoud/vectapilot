@@ -36,7 +36,7 @@ from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, Field, StringConstraints
 
-from vectapilot_api.gateway.types import BusinessId
+from vectapilot_api.gateway.types import BusinessId, OpaqueId, Slug
 
 
 class SpanName(StrEnum):
@@ -110,6 +110,75 @@ class TraceDrop(StrEnum):
     ORPHANED = "orphaned"
     """A span or record whose parent span was lost (it ended after the hand-off, or its finish
     failed): kept, and re-parented to the root (noah, review of PR 1)."""
+    RECORD_REJECTED = "record_rejected"
+    """PR 2: a record that failed stdout's gate (an id field of the wrong shape) or its
+    re-validation (`CallRecord`, `EmbeddingCallRecord`), or that has no usable duration: the
+    whole record is dropped, never a part of it (O5, zara Z7)."""
+    QUEUE_FULL = "queue_full"
+    """PR 2: the writer's queue was at its bound (`trace_queue_size`): the trace is dropped."""
+    WRITER_NOT_RUNNING = "writer_not_running"
+    """PR 2: a trace handed on while the writer was not running (before the app's startup, after
+    its shutdown, or one the bounded final flush could not write): dropped."""
+    WRITE_FAILED = "write_failed"
+    """PR 2: the database refused or failed a batch (one business's transaction): its traces are
+    dropped (they were never written: the transaction rolled back)."""
+    WRITE_TIMEOUT = "write_timeout"
+    """PR 2: a batch past its bound (`trace_write_timeout_seconds`): its traces are dropped."""
+
+
+DropUnit = Literal["requests", "records", "spans", "attributes", "items"]
+"""What a drop count counts: whole requests, records, spans, attributes, or `items` (a span, a
+record or a bind, whichever failed or came too late)."""
+DROP_UNITS: Final[Mapping[TraceDrop, DropUnit]] = {
+    TraceDrop.ATTR_REJECTED: "attributes",
+    TraceDrop.SPAN_REJECTED: "spans",
+    TraceDrop.SPAN_ERROR: "items",
+    TraceDrop.BUFFER_FULL: "items",
+    TraceDrop.LATE_APPEND: "items",
+    TraceDrop.BUSINESS_MISMATCH: "requests",
+    TraceDrop.TRACE_MISMATCH: "requests",
+    TraceDrop.MIDDLEWARE_ERROR: "requests",
+    TraceDrop.SINK_ERROR: "requests",
+    TraceDrop.ORPHANED: "items",
+    TraceDrop.RECORD_REJECTED: "records",
+    TraceDrop.QUEUE_FULL: "requests",
+    TraceDrop.WRITER_NOT_RUNNING: "requests",
+    TraceDrop.WRITE_FAILED: "requests",
+    TraceDrop.WRITE_TIMEOUT: "requests",
+}
+"""Each code's unit (noah F7, review of PR 2): the writer's `trace_dropped` line names it beside
+its `count`, so a count of records is never read as a count of requests."""
+
+
+class StoredDrop(StrEnum):
+    """What a business lost that the writer stores in `trace_drops`, for that business (noah F2,
+    review of PR 2): PR 4 reads Postgres one business at a time under RLS, so a loss only in the
+    log could never make that business's cost a lower bound. A drop whose business is not known
+    (a request that named two, a record naming another trace) stays in the log only."""
+
+    QUEUE_FULL = "queue_full"
+    """Requests dropped at a full queue."""
+    WRITER_NOT_RUNNING = "writer_not_running"
+    """Requests handed on while the writer was not running, or left at its stop."""
+    WRITE_FAILED = "write_failed"
+    """Requests in a batch the database refused (or that could not become rows)."""
+    WRITE_TIMEOUT = "write_timeout"
+    """Requests in a batch past its bound."""
+    RECORDS_DROPPED = "records_dropped"
+    """Records lost by a request without a root span (a KB ingest or reindex, `BusinessRecords`):
+    before its hand-off, or refused when it became rows. A traced request's lost records are on
+    its root (`records_dropped`) instead."""
+
+
+STORED_DROP_UNITS: Final[Mapping[StoredDrop, DropUnit]] = {
+    StoredDrop.QUEUE_FULL: "requests",
+    StoredDrop.WRITER_NOT_RUNNING: "requests",
+    StoredDrop.WRITE_FAILED: "requests",
+    StoredDrop.WRITE_TIMEOUT: "requests",
+    StoredDrop.RECORDS_DROPPED: "records",
+}
+"""What a `trace_drops.count` counts, by its `reason` (the table stores the reason; the unit
+follows from it)."""
 
 
 class Untraced(StrEnum):
@@ -233,6 +302,16 @@ ToolNameCode = Literal["book", "check_slots", "create_ticket", "order_status", "
 PhaseCode = Literal["run", "propose", "confirm"]
 """`tools.executor.AuditPhase`: a tool call's phase."""
 
+RoutingCode = Literal["off", "on", "none"]
+"""`agent.service.Routing`: whether the turn's router ran (`none` is the eval harness's)."""
+InputTypeCode = Literal["document", "query"]
+"""`embeddings.base.InputType`: what an embedding call embedded (the router's and retrieval's
+query embeddings are told apart by `operation`, ananya C3)."""
+PromptVersion = Annotated[
+    str, StringConstraints(pattern=r"^[a-z][a-z0-9]*(-[a-z0-9]+)*[.][1-9][0-9]*$", max_length=40)
+]
+"""A prompt version (`rag-answer.1`, `agent-step.1`): migration 0007's `VERSION` shape."""
+
 RouteTemplate = Annotated[
     str, StringConstraints(pattern=r"^(?:unmatched|/[A-Za-z0-9_./{}:~-]{0,127})$")
 ]
@@ -294,6 +373,19 @@ class SpanAttrs(BaseModel):
     # open at the hand-off. A trace without either is complete.
     spans_dropped: Count | None = None
     records_dropped: Count | None = None
+    # PR 2 (noah 2; zara reviews): what the record spans of `agent_turn`, `rag_answer`,
+    # `extraction`, `llm_call` and `embedding_call` carry. Closed `Literal`s where the source is
+    # closed; the gateway's own rules otherwise (`Slug`, `OpaqueId`), never free text.
+    prompt_version: PromptVersion | None = None
+    routing: RoutingCode | None = None
+    router_timeout: bool | None = None
+    steps: Count | None = None
+    operation: Slug | None = None
+    alias: Slug | None = None
+    input_type: InputTypeCode | None = None
+    model_requested: OpaqueId | None = None
+    model_answered: OpaqueId | None = None
+    catalog_version: OpaqueId | None = None
 
 
 ATTR_KEYS: Final = frozenset(SpanAttrs.model_fields)
@@ -413,10 +505,35 @@ class FinishedTrace:
         return self.spans[0]
 
 
-TraceSink = Callable[[FinishedTrace], None]
-"""Takes one finished trace. Called in the request's task after the response's last byte, so it
-must not block: PR 2's sink puts it on a bounded queue (`put_nowait`) and returns."""
+KB_OPERATIONS: Final = frozenset({"kb-ingest", "kb-reindex"})
+"""`kb.service.INGEST_OPERATION` and `REINDEX_OPERATION` (copied: `kb.service` pulls in the
+ingestion pipeline; tests/trace/test_rows.py compares them)."""
 
 
-def discard(trace: FinishedTrace) -> None:
-    """The no-op sink: `trace_store = "off"` (P2), and `"on"` until PR 2 brings the store."""
+@dataclass(frozen=True, slots=True)
+class BusinessRecords:
+    """A request with no trace id whose every record is a KB ingest or reindex embedding call
+    (`KB_OPERATIONS`, `trace_id` None): business-level `embedding_calls` rows with no span
+    (decided 2026-12-01, shesha: (b); noah 5). `/v1/kb/documents` and `/v1/kb/reindex` set no
+    `X-Trace-Id`, and a route edit to give them one is what O4 forbids. Their business is the
+    records' own, which the header seam named (local, test and ci only: `business.py`), so PR 4's
+    report labels these rows "header seam, unverified business"."""
+
+    business_id: BusinessId
+    records: tuple[RecordEntry, ...]
+    records_dropped: int = 0
+    """Records the request lost before its hand-off (the buffer's count): with no root to carry
+    it, the writer stores it for the business (`StoredDrop.RECORDS_DROPPED`, noah F2)."""
+
+
+Traced = FinishedTrace | BusinessRecords
+"""What the middleware hands a sink: one request's trace, or its business-level records."""
+
+TraceSink = Callable[[Traced], None]
+"""Takes one finished trace (or business-level records). Called in the request's task after the
+response's last byte, so it must not block: PR 2's writer puts it on a bounded queue
+(`put_nowait`) and returns."""
+
+
+def discard(trace: Traced) -> None:
+    """The no-op sink: `trace_store = "off"` (P2)."""

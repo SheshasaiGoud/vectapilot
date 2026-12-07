@@ -53,7 +53,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import DBAPIError, IntegrityError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
@@ -580,9 +580,19 @@ TURN_COLUMNS: Final = frozenset(
         "ui_language",
         "server_latency_ms",
         "created_at",
+        # M9 PR 2 (migration 0012, D4 (a)): its retention and the expiry the database derives.
+        "retention_days",
+        "expires_at",
     }
 )
 """A turn row's columns: metadata only, no text (D6 (a))."""
+
+
+PLAIN_RATING: Final = text(
+    "INSERT INTO turn_feedback (business_id, session_id, trace_id, rating)"
+    " VALUES (:business_id, :session_id, :trace_id, :rating)"
+)
+"""`INSERT_RATING` without `ON CONFLICT` and `RETURNING`: only the foreign key can refuse it."""
 
 
 def rate(client: TestClient, token: str, trace_id: str, rating: str = "down") -> httpx2.Response:
@@ -676,10 +686,18 @@ async def test_red_proof_the_database_refuses_a_rating_of_another_sessions_turn(
         "rating": "up",
     }
 
-    with pytest.raises(IntegrityError) as raised:
+    # M9 PR 2: since 0012 the route's own statement meets `hidden_at_expiry` first. Postgres
+    # checks a SELECT policy on every row an INSERT returns (`RETURNING id`), and Y's session has
+    # no such turn, so the row is refused as not visible (42501) before the key is checked.
+    with pytest.raises(DBAPIError) as hidden:
         async with business_transaction(app_engine, a.business_id) as connection:
             await connection.execute(INSERT_RATING, params)
+    # A plain insert (nothing returned, so no SELECT policy) still meets 0009's composite key.
+    with pytest.raises(IntegrityError) as raised:
+        async with business_transaction(app_engine, a.business_id) as connection:
+            await connection.execute(PLAIN_RATING, params)
 
+    assert getattr(hidden.value.orig, "sqlstate", None) == "42501"
     assert getattr(raised.value.orig, "sqlstate", None) == "23503"
 
 
