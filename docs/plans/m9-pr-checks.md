@@ -409,7 +409,9 @@ and refused for health types). Each keeps its conditions below for the milestone
     ACL and TLS on both Redis services are M10 items. `cache_error` is a closed code.
   - **Never the limiter's Redis** (zara Z11, sofia 7): a separate `VECTAPILOT_CACHE_REDIS_URL`;
     startup refuses when any business has `response_cache = on` and the cache URL names the
-    limiter's host, port and database, or the server reports `maxmemory 0` or `noeviction`. No
+    limiter's server (host and port, or socket path) whatever the database [amended in PR 7's
+    review, for shesha: LRU eviction is per server], or both servers report the same `run_id`
+    [proposal, zara], or the server reports `maxmemory 0` or `noeviction`. No
     `depends_on` from `api` and no `/readyz` check: the cache fails open. These startup checks
     live in `create_app`, never in `Settings` validators, which the MCP server also builds
     (leo 12).
@@ -435,7 +437,12 @@ and refused for health types). Each keeps its conditions below for the milestone
   - reusing one query embedding for the router and retrieval within a turn (halves `agent-route`
     and query embeddings only when the text and `input_type` are identical; it changes
     `embedding_call` counts, so after the window: ananya C3);
-  - auth or ACL and TLS on both Redis services (M10, zara Z11);
+  - auth or ACL and TLS on both Redis services (M10, zara Z11); on `redis-cache` the app's user
+    is denied `SAVE`, `BGSAVE`, `CONFIG SET`, `DEBUG` and `MONITOR` and keeps `CONFIG GET
+    maxmemory*` and `INFO server`, or the startup checks fail and the cache never turns on (zara,
+    PR 7 review 2); `--maxmemory 64mb` bounds the data, not the process (sofia measured 26.6 MB
+    RSS idle on `redis:8-alpine` 8.10.2, which loads five modules): a container memory limit is
+    M10 sizing (sofia, PR 7 review 5);
   - a worker or scheduler; purges run by hand (D4; scheduling with M10's hosting);
   - Grafana, Jaeger, Tempo, Langfuse or any new image;
   - a client-side latency beacon (D6; M11);
@@ -642,7 +649,7 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   logging driver options that were used when they were created") and "Dual logging" (`local` is
   read by `docker logs` directly, so `make logs`, `docker compose logs --follow`, still works).
   With P5's values a container keeps at most 3 × 10m (the rotated files compressed), 4 services
-  ≤ 120 MB. `docker compose -f infra/compose.yaml config` (Compose v2.40.3) renders `logging` on
+  ≤ 120 MB (5 ≤ 150 MB with PR 7's `redis-cache` running under its profile). `docker compose -f infra/compose.yaml config` (Compose v2.40.3) renders `logging` on
   `api`, `migrate`, `postgres` and `redis`, exit 0; no container started.
   `apps/api/tests/test_compose_logging.py` pins the anchor and its use on every service
   (mutation-checked: a dropped use, an unquoted option and an override each fail it). Takes
@@ -971,8 +978,9 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 - `response_cache: Literal["off", "on"] = "off"` per business in configuration, refused at
   startup (in `create_app`) for health, unknown and unresolved business types; the store may
   only ever be given to `answer_route_gateway` or `agent_answer_gateway` (O14), with the startup
-  assertion and `app.state` test on the other three. **Nothing passes the store to a gateway in
-  M9** (O6): `build_gateway` and `BudgetedGateway` are fenced.
+  assertion and `app.state` test on the other three (and, in M9, on all five: review round
+  below). **Nothing passes the store to a gateway in M9** (O6): `build_gateway` and
+  `BudgetedGateway` are fenced.
 - Compose (D11 (a)): `redis-cache` from `redis:8-alpine`, `--maxmemory 64mb --maxmemory-policy
   allkeys-lru --save '' --appendonly no`, no volume, no published port, under
   `profiles: ["cache"]` so `make up` does not start it while nothing uses it (sofia 7); no
@@ -989,15 +997,86 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   a retired chunk's entry unreachable; the same question with a staff-only chunk gives a
   different key; a hit's `AnswerResponse` equals the response of the miss that stored it; a
   forged entry of valid shape citing a chunk not in the prompt → `citation_unverified`; a hit
-  with a red-flag output is dropped by `check_reply`.
+  with a red-flag output is found by `check_reply` and withheld by the guarded route with a
+  `guard_output` hand-off, hit or miss (`tests/cache/test_guarded_hit.py`, added in review).
 - **Window:** outside `gateway/`, off, wired to nothing; may merge.
+- **Review round (2026-12-01, zara, leo, noah and sofia read-only, then diego's fix and mutation
+  pass).** No major finding; 7 minor and 13 nits (several shared between reviewers), all
+  applied but zara's `tmpfs` (below) and sofia's memory observation (recorded as M10 sizing in
+  "Out of scope"); three items for shesha.
+  - *Never the limiter's server* (zara 1, proposal 1). (a) Hosts compare in one spelling: lower
+    case, no trailing dot, every loopback or unspecified address and `localhost` as one host
+    (`127.0.0.0/8`, `0.0.0.0`, `::`, `::1`, `127.1`, `2130706433`), IPv4-mapped IPv6 unwrapped.
+    (b) [proposal, for shesha] `open_store` also compares `INFO server`'s `run_id` of the cache's
+    client with the limiter's (`app.state.redis`) within `cache_timeout_seconds`: equal stops
+    startup, unreadable (either server, a proxy without `run_id`) is no store. The CLI keeps the
+    URL check only and says on stderr when `VECTAPILOT_REDIS_URL` is unset (zara 5). O14's text
+    now says "the limiter's server whatever the database" [for shesha: it differed from the
+    plan's "host, port and database"].
+  - *Startup assertion* (leo 1, noah 3): `require_uncached(gateways, cacheable=frozenset())` runs
+    after `open_store` and covers all five gateways; `cacheable` may only name the two of O14,
+    so 8b names `answer_route_gateway` on purpose. Leo's mutation (a handover right after
+    `open_store`) now stops startup in a test of its own.
+  - *Static fences* (leo 2, noah 1, zara 4): the scan also refuses `**{"cache": ...}`, a store
+    to `._cache` or `["_cache"]`, and `setattr`/`__setattr__` of `"_cache"`, over `src/` and the
+    MCP server; only `main.py` and `cache/` import `vectapilot_api.cache` or name
+    `response_cache`, `open_store` or `RedisResponseCache` (so `from vectapilot_api.main import
+    open_store` in a harness fails too), only `gateway/` and `cache/` import `ResponseCache`;
+    `CappedGateway` and `BudgetedGateway` are the only gateway classes outside `gateway/` and
+    take neither `cache` nor `**kwargs`; a tripwire pins that `fingerprint_payload` and
+    `ConfigInfo` name no cache (noah 4); `extraction/` joins the import-graph roots (leo 3).
+  - *A hit on the guarded route* (zara 3, noah 2): `test_guarded_hit.py` drives `POST
+    /v1/answer` (`guard_answer = on`, fixture guard folder, `fx-shop`) with an in-test store:
+    the dose instruction is a `guard_output` hand-off on the miss and on the hit (one model
+    call).
+  - *Compose* (sofia 1 and 3, zara 2): `read_only: true` on `redis-cache` [proposal, for
+    shesha] (sofia showed `BGSAVE` then fails with "Read-only file system" and the server starts
+    cleanly); the service's keys are pinned to exactly `image`, `profiles`, `read_only`,
+    `command`, `logging`, `healthcheck`, so `network_mode: host` and `tmpfs:` fail. Zara's
+    `tmpfs: ["/data"]` is not added: with it a `BGSAVE` succeeds into memory outside the 64 MB
+    bound, while read-only makes it fail. The M10 ACL list is in "Out of scope". The comment says
+    to start `redis-cache` before `api` or restart `api` (sofia 4). `make down`, `reset-db` and
+    `ps` use `--profile cache` (sofia 2; harmless when it is not running; **lead:** confirm once
+    at a free stack that `make down` stops a hand-started `redis-cache`). PR 7a's log bound
+    above is 150 MB with the profile (sofia 6).
+  - Nits: `CACHEABLE_GATEWAYS`' docstring says `agent_answer_gateway` only after
+    `answer_route_gateway`'s evidence (leo 4); the new-version test says why it misses (noah 5);
+    an integration test shows a real `INFO server` reply's `run_id` is equal for two databases of
+    one server (collected; the lead runs it).
+  - Mutation probes (44, run by a script that restores each file byte-identical and checks its
+    sha256; the whole tree's checksums matched after the run; all 44 killed): the host folding
+    (trailing dot, lower case, IPv4-mapped, unspecified, `127/8`, `inet_aton` spellings,
+    `localhost`), the `run_id` check (removed, a missing or empty id read as an id, an all-digit
+    id, the limiter never asked), the assertion (before `open_store`, removed, both cacheable
+    named in `main`, the old three-only rule, any name allowed as cacheable, leo's handover and
+    a computed `setattr` handover after `open_store`), the CLI note, a `._cache` store,
+    `setattr`, `object.__setattr__` and `**{"cache": ...}` in harness modules and the MCP
+    server, the store imported or named outside `main` (`open_store` through `main` included),
+    `ResponseCache` imported by the agent, extraction reaching the cache through `main`, a new
+    gateway class, `**kwargs` on `CappedGateway`, `cache=` on `BudgetedGateway`, a cache field
+    in `ConfigInfo`, the guarded route skipping its output check (always, or on a repeat), and
+    compose (`tmpfs`, `network_mode: host`, `read_only` removed or false, a port, the profile
+    removed, `--save "60 1"`, a volume). One survived at first: dropping `.lower()` in `_host`,
+    because `urlsplit(...).hostname` lowercases a plain host; it keeps the case after a `%`,
+    and redis-py connects to `unquote(hostname)`, so `redis://%4Cocalhost` and `%52EDIS` are
+    now test cases and kill it. Probes on fenced files (`evalrun/`, `guards/`) were temporary
+    and restored.
+  - **Lead, before merge:** the `api` job's duration on this branch against `main`'s last run
+    (`gh run view --json jobs`, sofia 12).
+- **Decided 2026-12-07 (shesha, PR 7's review questions, each as recommended):** the startup
+  identity check (`INFO server` `run_id` compared with the limiter's; unreadable means no store) is
+  kept; the cache never shares the limiter's Redis server whatever the logical database (O14 as
+  amended); `redis-cache` is `read_only: true` with no tmpfs; the real-Redis cache tests use
+  logical database 14 (checked before each flush), never 0, beside the limiter tests' 15.
 
 ## PR 8a — M9 late (after M3's last live answer run)
 - **8a `m9/gateway-sink` (diego; noah):** an additive `cache_error` field on `CallRecord`
   (`record_version` stays 1, a nullable column, a closed code: zara Z10); the cache `set` after
   the answer is returned or under its own bound (ADR 0006's open question); optionally a
   `record_sink` parameter replacing the logging handler for `llm_call`. Changes the gateway:
-  after the window only.
+  after the window only. Also a public read-only `LLMGateway.cache` property, so
+  `cache.config.gateway_cache` stops reading `vars(gateway)["_cache"]` (leo, noah, zara: PR 7
+  review).
 
 ## 8b–8d — out of M9 under the recommendations (conditions kept for whoever takes them)
 - **8b cache on** [D10 (b) only; recommended (a): built and off, "on" in M11] (ananya A2, zara
@@ -1007,11 +1086,14 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
     non-health pilot and its own eval set;
   - the instances are named: `answer_route_gateway` first; `agent_answer_gateway` (rag answers
     inside an agent turn) only after the `/v1/answer` evidence [proposal, leo 3; D10's (b)
-    sub-question, not reached under D10 (a)];
+    sub-question, not reached under D10 (a)]; named in `require_uncached`'s `cacheable` (PR 7);
   - `BudgetedGateway` (fenced, forwards no cache, `guards/budget.py:108-133`) changes to forward
-    the cache and settle a hit at $0;
+    the cache and settle a hit at $0 (PR 7's signature pin in `tests/cache/test_harness_pins.py`
+    turns red on purpose);
   - `response_cache` is added to `fingerprint_payload` (`evalrun/report.py:351-370`) before any
-    harness runs with the cache on;
+    harness runs with the cache on (PR 7's tripwire beside the pin);
+  - `cache/` joins the coverage gate; the policy and `run_id` checks are repeated when the cache
+    client reconnects, not only at startup (zara, PR 7 review);
   - evidence is the $0 tests of PR 7 ("answers unchanged on hits"); a paid paired run measures
     nothing a $0 test does not, and hit rate needs real traffic;
   - a canary: PII seeded in a customer message never appears in `redis-cache` values once

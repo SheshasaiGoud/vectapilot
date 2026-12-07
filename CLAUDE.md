@@ -357,6 +357,9 @@ Planned: `scripts/`.
   Never run pytest with `-l`/`--showlocals` in CI: frame locals can hold prompts, and CI logs are public.
 - Keep exactly one working copy (`~/Developer/vectapilot`) open in Cursor. A second clone in
   `~/Documents` caused edits to land in the wrong copy (moved to the Trash, 2026-10-13).
+- Redis tests use only isolated logical databases, never the app's 0: 15 for the limiter
+  tests (`ISOLATION_DB`) and 14 for the cache store's tests (M9 PR 7, shesha 2026-12-07); each
+  checks its database before it flushes.
 - The Docker healthcheck calls `/healthz` every 10 s, so API access logs contain those requests.
 - GitHub secret scanning and push protection are enabled (GitHub default for public repos; verified
   2026-10-13). Dependabot keeps GitHub Actions updated monthly (`.github/dependabot.yml`).

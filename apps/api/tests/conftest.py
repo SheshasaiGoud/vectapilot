@@ -104,6 +104,12 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     # (`tests/trace/sinks.py`).
     "trace_store": "off",
     "trace_buffer_cap": 256,
+    # M9 PR 7 (D10 (a)): the response cache is off; no business file, no cache Redis.
+    "cache_config_dir": None,
+    "cache_redis_url": None,
+    "cache_ttl_seconds": 86_400,
+    "cache_timeout_seconds": 0.1,
+    "cache_namespace_version": 1,
 }
 """Every Settings field, explicitly (a test checks none is missing): none comes from the shell."""
 

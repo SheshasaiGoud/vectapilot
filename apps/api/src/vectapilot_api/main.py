@@ -7,6 +7,7 @@ Or directly:  uv run uvicorn --factory vectapilot_api.main:create_app
 import logging
 from collections.abc import AsyncIterator, Mapping
 from contextlib import AbstractAsyncContextManager, asynccontextmanager, nullcontext
+from types import MappingProxyType
 from typing import Final
 
 from fastapi import FastAPI
@@ -25,6 +26,12 @@ from vectapilot_api.agent.service import AgentService, AnswerSource, ProposalSto
 from vectapilot_api.agent.types import LoopLimits
 from vectapilot_api.answer.router import router as answer_router
 from vectapilot_api.answer.service import ANSWER_ALIAS, AnswerService, RagConfig
+from vectapilot_api.cache.config import (
+    load_cache_dir,
+    open_store,
+    require_cache_url,
+    require_uncached,
+)
 from vectapilot_api.config import (
     GUARD_OFF_ENVIRONMENTS,
     WIDGET_HTTP_ORIGIN_ENVIRONMENTS,
@@ -315,6 +322,16 @@ def create_app(
         business_id: loaded.config.emergency_guidance
         for business_id, loaded in (tools or {}).items()
     }
+    # Fail fast (M9 PR 7, O14, D10 (a)): with a cache folder, every file must be valid, and a
+    # business with `response_cache = on` must resolve to a non-health type and have a cache URL
+    # that names another server than the limiter's, or the app stops here (CacheConfigError).
+    # Nothing hands the store to a gateway in M9 (the lifespan asserts it).
+    cache_allow = load_cache_dir(
+        settings.cache_config_dir,
+        settings.corpus_dir,
+        {business_id: (business_type,) for business_id, business_type in served.items()},
+    )
+    require_cache_url(settings, cache_allow)
     guards = None
     guard_selftest = None
     if settings.guard_config_dir is not None:
@@ -565,10 +582,31 @@ def create_app(
             )
             app.state.extraction_store = PostgresExtractionStore(database)
             app.state.extraction_reader = extraction_reader  # M7 PR 7: the scan reads here too
-            logger.info(
-                "startup", extra={"environment": settings.environment, "version": __version__}
+            # M9 PR 7 (O14, D10 (a)): the five gateways by name. The store (only when a business
+            # is allowed and its server's policy and identity were checked) is given to no gateway
+            # in M9: the startup assertion runs after it is built and covers all five
+            # (`cacheable` empty; leo and noah, PR 7 review).
+            app.state.gateways = MappingProxyType(
+                {
+                    "gateway": gateway,
+                    "agent_gateway": agent_gateway,
+                    "agent_answer_gateway": agent_answer_gateway,
+                    "answer_route_gateway": answer_route_gateway,
+                    "extraction_gateway": extraction_gateway,
+                }
             )
-            yield
+            app.state.response_cache = await open_store(
+                settings, cache_allow, limiter=app.state.redis
+            )
+            try:
+                require_uncached(app.state.gateways, cacheable=frozenset())
+                logger.info(
+                    "startup", extra={"environment": settings.environment, "version": __version__}
+                )
+                yield
+            finally:
+                if app.state.response_cache is not None:
+                    await app.state.response_cache.aclose()
         await app.state.embedder.aclose()
         await app.state.redis.aclose()
         await app.state.db_engine.dispose()

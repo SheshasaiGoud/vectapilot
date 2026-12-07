@@ -2,7 +2,7 @@
 
 Read as text, like the other compose tests: no YAML parser is a direct dependency of the API.
 `docker compose -f infra/compose.yaml config` checks the rendered file; these tests keep a new
-service from starting without the anchor (`redis-cache` in PR 7 included).
+service from starting without the anchor (PR 7 added `redis-cache` to `SERVICES`).
 """
 
 import re
@@ -28,7 +28,7 @@ SERVICES_SECTION: Final = re.compile(r"^services:\n(.*?)(?=^[^\s#]|\Z)", re.MULT
 SERVICE_KEY: Final = re.compile(r"^  ([^\s#][^:\n]*):([^\n]*)\n", re.MULTILINE)
 """Any two-space key, whatever its name, and the rest of its line (empty in block style)."""
 
-SERVICES: Final = ["api", "migrate", "postgres", "redis"]
+SERVICES: Final = ["api", "migrate", "postgres", "redis", "redis-cache"]
 
 
 def compose_text() -> str:
@@ -79,7 +79,7 @@ def test_every_service_uses_the_anchor_once() -> None:
 @pytest.mark.parametrize(
     ("name", "service"),
     [
-        ("redis-cache", "  redis-cache:\n    image: redis:8-alpine\n"),
+        ("redis-spare", "  redis-spare:\n    image: redis:8-alpine\n"),
         ("redis_cache", "  redis_cache:\n    image: redis:8-alpine\n"),
         ("Redis", "  Redis:\n    image: redis:8-alpine\n"),
         ("cache2.local", "  cache2.local:\n    image: redis:8-alpine\n"),
