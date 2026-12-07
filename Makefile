@@ -1,6 +1,9 @@
 # VectaPilot developer commands. Run `make` (or `make help`) to list them.
 
 COMPOSE := docker compose -f infra/compose.yaml
+# Every profile's services, for the commands that stop or list (never `up`): `redis-cache` (the
+# `cache` profile, M9 PR 7) is then stopped and shown too when it was started by hand.
+COMPOSE_ALL := $(COMPOSE) --profile cache
 API     := cd apps/api &&
 MCP     := cd packages/mcp_server &&
 # The API's role and the owner's (ADR 0009); the passwords default like infra/compose.yaml's.
@@ -19,20 +22,20 @@ up: ## Start Postgres + Redis, run migrations, start the API (http://127.0.0.1:8
 	$(COMPOSE) up --build --detach --wait
 
 down: ## Stop the local stack (database data is kept)
-	$(COMPOSE) down
+	$(COMPOSE_ALL) down
 
 logs: ## Follow the logs of every service
 	$(COMPOSE) logs --follow
 
 ps: ## Show the status of every service
-	$(COMPOSE) ps --all
+	$(COMPOSE_ALL) ps --all
 
 migrate: ## Apply database migrations (as the owner) and set the app role's login
 	$(COMPOSE) run --rm migrate
 
 reset-db: ## DELETE all local database data (asks for confirmation)
 	@read -p "This deletes ALL local Postgres data. Type 'yes' to continue: " answer && [ "$$answer" = yes ]
-	$(COMPOSE) down --volumes
+	$(COMPOSE_ALL) down --volumes
 
 # ── Quality checks (the same ones CI runs) ──────────────────────────────────────────────
 lint: ## Format check + lint (API and web)

@@ -49,6 +49,10 @@ x-api-environment: &api-environment
   # store, the trace is discarded as with "off" (the default everywhere else); production's value
   # waits for M10.
   VECTAPILOT_TRACE_STORE: "on"
+  # M9 PR 7 (D11 (a)): the response cache's own Redis (`redis-cache`, `cache` profile). Unused
+  # while no business has `response_cache = on` (none does in M9, and no cache folder is mounted):
+  # the API never connects to it, so `make up` without the profile is unaffected.
+  VECTAPILOT_CACHE_REDIS_URL: redis://redis-cache:6379/0
 
 # M9 PR 7a (P5): log rotation for every service through this one anchor. Docker's default driver,
 # `json-file`, never rotates, so a container's log could grow without bound. The `local` driver
@@ -85,6 +89,40 @@ services:
   redis:
     image: redis:8-alpine
     ports: ["127.0.0.1:6379:6379"]
+    logging: *logging
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+
+  # M9 PR 7 (ADR 0020 decision 7, D11 (a)): the response cache's own Redis, never the limiter's,
+  # so an LRU eviction can never drop a budget or a rate window. Built and off (D10 (a)): under
+  # the `cache` profile, so `make up` does not start it while nothing uses it; start it with
+  # `docker compose -f infra/compose.yaml --profile cache up -d redis-cache`, before `api` starts
+  # (or `docker compose -f infra/compose.yaml restart api` after it): the API checks the cache's
+  # server once, at startup. 64 MB, `allkeys-lru`, no persistence (`--save ''`, no AOF), no volume
+  # and a read-only filesystem, so even a client's `BGSAVE` or `CONFIG SET save` cannot write
+  # cached model text to disk (sofia and zara, PR 7 review). No published port (only the API
+  # reaches it, on the compose network), no `depends_on` from `api` and no `/readyz` check: the
+  # cache fails open. Auth/ACL and TLS on both Redis services are M10 items; the app's ACL user
+  # keeps `CONFIG GET maxmemory*` and `INFO server` (the startup checks) and is denied `SAVE`,
+  # `BGSAVE`, `CONFIG SET`, `DEBUG` and `MONITOR`. apps/api/tests/cache/test_compose_cache.py pins
+  # these keys and flags.
+  redis-cache:
+    image: redis:8-alpine
+    profiles: ["cache"]
+    read_only: true
+    command:
+      - redis-server
+      - --maxmemory
+      - 64mb
+      - --maxmemory-policy
+      - allkeys-lru
+      - --save
+      - ""
+      - --appendonly
+      - "no"
     logging: *logging
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]

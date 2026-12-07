@@ -9,6 +9,7 @@ then run on the real catalog in CI (tests/canary/test_leakage.py).
 Anything these checks do not understand is a problem, never a pass: fail closed.
 """
 
+import secrets
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
 from typing import Final
@@ -78,6 +79,17 @@ class RoleFacts:
     member_of_privileged: bool  # can SET ROLE to a superuser or BYPASSRLS role
     owned_objects: int  # relations, schemas, functions, types, databases it (or a role it is a
     # member of) owns
+
+
+CANARY_ALPHABET: Final = "abcdefghijklmnop"
+"""Sixteen letters, no digit: a canary can never look like a phone, ID, card, passport or IFSC
+number, so M7's masking never rewrites it (a hex canary held 12 digits in a row once in about 50
+runs and was masked as an ID number: M9 PR 7's run, 2026-12-07)."""
+
+
+def new_canary() -> str:
+    """A fresh canary string: `canary-` and 16 random letters from `CANARY_ALPHABET` (64 bits)."""
+    return "canary-" + "".join(secrets.choice(CANARY_ALPHABET) for _ in range(16))
 
 
 @dataclass(frozen=True)

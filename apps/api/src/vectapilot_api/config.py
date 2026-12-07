@@ -486,6 +486,32 @@ class Settings(BaseSettings):
     """`VECTAPILOT_TRACE_BUFFER_CAP` [P3: a proposal, configuration, unmeasured]: spans and records
     one request may buffer (zara Z7). Past it each one is dropped and counted (`buffer_full`)."""
 
+    # ── The response cache (M9 PR 7, ADR 0020 decision 7; D10 (a), D11 (a), O14, P3) ──
+    # Built and off: nothing hands the store to a gateway in M9. Which businesses may ever use it
+    # is per business (`cache_config_dir`); its startup refusals live in `create_app`
+    # (`vectapilot_api.cache.config`), never here: the MCP server and every CLI build Settings.
+    cache_config_dir: Path | None = None
+    """`VECTAPILOT_CACHE_CONFIG_DIR`: the folder of per-business cache files
+    (`businesses/<business_id>.json`, `response_cache: "off" | "on"`, default off). Optional:
+    without it, and for a business without a file, the cache is off. Read whole and validated at
+    startup (`cache.config.load_cache_dir`); `on` is refused for a health, unknown or unresolved
+    business type, and needs `cache_redis_url` naming another server than `redis_url`."""
+    cache_redis_url: Secret[RedisDsn] | None = None
+    """`VECTAPILOT_CACHE_REDIS_URL`: the cache's own Redis (`redis-cache` under compose's `cache`
+    profile: 64 MB, `allkeys-lru`, no persistence), never the limiter's (`redis_url`): an LRU
+    eviction there could drop a budget or a rate window. Unused while no business has
+    `response_cache = on`."""
+    cache_ttl_seconds: int = Field(default=86_400, ge=60, le=7 * 86_400)
+    """`VECTAPILOT_CACHE_TTL_SECONDS` [P3: 24 h, configuration, unmeasured]: every entry's
+    lifetime."""
+    cache_timeout_seconds: float = Field(default=0.1, gt=0, le=2, allow_inf_nan=False)
+    """`VECTAPILOT_CACHE_TIMEOUT_SECONDS` [P3: 100 ms, a bound, not a measurement]: each `get` and
+    `set`'s limit (and the startup policy check's); past it the call is a miss or a dropped
+    write (fails open)."""
+    cache_namespace_version: int = Field(default=1, ge=1, le=10_000)
+    """`VECTAPILOT_CACHE_NAMESPACE_VERSION`: hashed into every stored key, so raising it makes
+    every earlier entry unreachable at once (they expire by their TTL or LRU)."""
+
     @classmethod
     def settings_customise_sources(
         cls,
