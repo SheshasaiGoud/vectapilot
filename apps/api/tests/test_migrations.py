@@ -1,12 +1,14 @@
 import importlib.util
+import json
 import re
 import secrets
 from collections.abc import AsyncIterator, Mapping, Sequence
 from contextlib import asynccontextmanager
 from datetime import timedelta
+from decimal import Decimal
 from pathlib import Path
 from types import ModuleType
-from typing import Final, NamedTuple, cast, get_args
+from typing import Final, Literal, NamedTuple, cast, get_args, get_origin
 from uuid import UUID
 
 import pytest
@@ -619,14 +621,16 @@ async def schema_0006(connection: AsyncConnection) -> dict[str, list[tuple[objec
 async def test_migration_0006_downgrades_and_upgrades_to_the_same_schema() -> None:
     # CI ran `alembic upgrade head`: the tables are there. Their own downgrade and upgrade SQL, in
     # one transaction that is rolled back; the catalog afterwards equals the one before, so the
-    # database at head is exactly this file (grants and policies included).
-    module = migration_0006()
+    # database at head is exactly this file (grants and policies included). M9 PR 2: 0012 indexes
+    # `tool_audit` and `pending_actions` by confirm trace id (PR 4's report), so it goes first and
+    # comes back last, as alembic would step down and up through both.
+    module, latest = migration_0006(), migration_0012()
     async with owner_rolled_back() as connection:
         before = await schema_0006(connection)
-        for statement in module.DOWNGRADE:
+        for statement in (*latest.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await schema_0006(connection)
-        for statement in module.UPGRADE:
+        for statement in (*module.UPGRADE, *latest.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await schema_0006(connection)
 
@@ -1288,8 +1292,10 @@ async def test_migration_0008_downgrades_and_upgrades_to_the_same_schema() -> No
     # catalog afterwards equals the one before, so the database at head is exactly this file.
     # M8 PR 2: 0009's tables reference 0008's, so they go first and come back last, as alembic
     # would step down and up through both. M8 PR 3: so do 0010's CHECK on `handoffs` and 0011's
-    # `extraction_reviews` (its `decided_by` references `staff_users`).
-    module, later = migration_0008(), (migration_0009(), migration_0010(), migration_0011())
+    # `extraction_reviews` (its `decided_by` references `staff_users`). M9 PR 2: and 0012's
+    # `trace_spans` (its session references `sessions`).
+    module = migration_0008()
+    later = (migration_0009(), migration_0010(), migration_0011(), migration_0012())
     down = tuple(statement for step in reversed(later) for statement in step.DOWNGRADE)
     up = tuple(statement for step in later for statement in step.UPGRADE)
     async with owner_rolled_back() as connection:
@@ -1829,14 +1835,15 @@ def test_migration_0009s_checks_mirror_the_code() -> None:
 @pytest.mark.anyio
 async def test_migration_0009_downgrades_and_upgrades_to_the_same_schema() -> None:
     # M8 PR 3: 0010 adds a CHECK to `handoffs`, so it goes first and comes back last, as alembic
-    # would step down and up through both.
-    module, later = migration_0009(), migration_0010()
+    # would step down and up through both. M9 PR 2: so does 0012 (an expiry on the turns and the
+    # ratings).
+    module, later, latest = migration_0009(), migration_0010(), migration_0012()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0009)
-        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
+        for statement in (*latest.DOWNGRADE, *later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0009)
-        for statement in (*module.UPGRADE, *later.UPGRADE):
+        for statement in (*module.UPGRADE, *later.UPGRADE, *latest.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0009)
 
@@ -1852,7 +1859,9 @@ async def test_migration_0009_stores_only_the_decided_columns() -> None:
         schema = await catalog_rows(connection, TABLES_0009)
 
     types = {(row[0], row[1]): row[2] for row in schema["columns"]}
-    assert {table: {c for t, c in types if t == table} for table in TABLES_0009} == COLUMNS_0009
+    at_head = {table: {c for t, c in types if t == table} for table in TABLES_0009}
+    # M9 PR 2: 0012 gives the turns and the ratings a retention and an expiry, no text.
+    assert at_head == {t: COLUMNS_0009[t] | COLUMNS_ADDED_0012.get(t, set()) for t in TABLES_0009}
     assert types[("handoffs", "guidance_shown")] == "text[]"
 
 
@@ -1886,7 +1895,11 @@ async def test_migration_0009s_app_grants_and_policies_are_the_decided_ones() ->
     assert not inserted & {"id", "created_at", "expires_at", "status", "count", "staff_label"}
     updated = {c for t, c, p in schema["column_grants"] if p == "UPDATE"}
     assert not updated & {"business_id", "session_id", "channel", "ui_language", "retention_days"}
-    restrictive = [p for p in schema["policies"] if p[2] == "RESTRICTIVE"]
+    restrictive = [
+        p
+        for p in schema["policies"]
+        if p[2] == "RESTRICTIVE" and (p[0], p[1]) not in POLICIES_ADDED_0012  # M9 PR 2's
+    ]
     assert restrictive == [
         (
             "handoffs",
@@ -2867,3 +2880,762 @@ async def test_migration_0011s_decisions_go_with_their_extraction_in_the_owners_
         after = await connection.scalar(count, {"b": a})
 
     assert (before, purged, after) == (2, 1, 1)  # the cascade: field, then its decisions
+
+
+# ── Migration 0012: the trace store (ADR 0020, M9 PR 2) ─────────────────────────────────────
+
+MIGRATION_0012 = VERSIONS / "0012_trace_store.py"
+LATEST_TRACE_CHECKS: Final = MIGRATION_0012
+"""The migration whose named list CHECKs on the trace tables are current (noah F4, review of PR
+2). When the code adds a span name, status, attribute key, check code, call outcome, input type or
+stored drop reason, a NEW migration drops and re-adds that named CHECK and this constant points at
+it: 0012 is never edited once merged."""
+FROZEN: Final = (
+    "the code's list changed: add a NEW migration that drops and re-adds this named CHECK and point"
+    " LATEST_TRACE_CHECKS at it; never edit 0012 (merged: a database already at 0012 keeps the old"
+    " CHECK and refuses every batch that carries the new value)"
+)
+NEW_TABLES_0012: Final = ("trace_spans", "embedding_calls", "trace_drops")
+TABLES_0012: Final = (*NEW_TABLES_0012, "llm_calls", "widget_turns", "turn_feedback")
+COLUMNS_ADDED_0012: Final = {
+    "llm_calls": {"retention_days", "expires_at"},
+    "widget_turns": {"retention_days", "expires_at"},
+    "turn_feedback": {"retention_days", "expires_at"},
+}
+POLICIES_ADDED_0012: Final = frozenset(
+    (table, "hidden_at_expiry") for table in ("widget_turns", "turn_feedback")
+)
+"""What 0012 adds to 0009's tables (0009's own tests leave it out)."""
+SPAN_COLUMNS_0012: Final = {
+    "business_id",
+    "trace_id",
+    "span_id",
+    "parent_span_id",
+    "name",
+    "seq",
+    "session_id",
+    "started_at",
+    "start_offset_ms",
+    "duration_ms",
+    "approximate",
+    "status",
+    "attrs",
+    "retention_days",
+    "created_at",
+    "expires_at",
+}
+"""O1's columns, `seq` and `approximate`, and the retention: no text column (O1)."""
+DROP_COLUMNS_0012: Final = {
+    "business_id",
+    "id",
+    "reason",
+    "count",
+    "first_at",
+    "last_at",
+    "retention_days",
+    "created_at",
+    "expires_at",
+}
+"""noah F2 (c): a closed reason, a count and its window, and the retention."""
+
+
+def migration_0012() -> ModuleType:
+    return load_migration(MIGRATION_0012)
+
+
+def code_lists() -> dict[str, set[str]]:
+    """Each named list CHECK on the trace tables, and the code's list it must hold (noah F4)."""
+    from vectapilot_api.embeddings.base import InputType
+    from vectapilot_api.gateway.types import CallOutcome
+    from vectapilot_api.trace.types import CheckCode, SpanAttrs, SpanName, SpanStatus, StoredDrop
+
+    outcomes = {outcome.value for outcome in CallOutcome}
+    return {
+        "trace_spans_name": {name.value for name in SpanName},
+        "trace_spans_status": {status.value for status in SpanStatus},
+        "trace_spans_attrs_keys": set(SpanAttrs.model_fields),
+        "trace_spans_attrs_durations": set(get_args(CheckCode)),
+        "embedding_calls_outcome": outcomes,
+        "embedding_calls_input_type": set(get_args(InputType)),
+        "trace_drops_reason": {reason.value for reason in StoredDrop},
+        "llm_calls_outcome": outcomes,
+    }
+
+
+def test_migration_0012_upgrade_and_downgrade_run_their_statements(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = migration_0012()
+    recorder = RecordingOp()
+    monkeypatch.setattr(module, "op", recorder)
+
+    module.upgrade()
+    module.downgrade()
+
+    assert recorder.executed == [*module.UPGRADE, *module.DOWNGRADE]
+    assert (module.revision, module.down_revision) == ("0012", "0011")
+    # `op.execute` wraps each string in `text()`: no ":name" in it may turn into a bind.
+    dialect = postgresql.asyncpg.dialect()  # type: ignore[no-untyped-call]
+    for statement in (*module.UPGRADE, *module.DOWNGRADE):
+        compiled = text(statement).compile(dialect=dialect)
+        assert (compiled.params, str(compiled)) == ({}, statement)
+
+
+def test_migration_0012_puts_its_tables_under_the_business_policy_and_grants_no_change() -> None:
+    module = migration_0012()
+
+    assert module.NEW_TABLES == NEW_TABLES_0012 and module.APP_ROLE == APP_ROLE
+    for table in NEW_TABLES_0012:
+        for statement in module.row_security(table):
+            assert statement in module.UPGRADE, statement
+    grants = " ".join(module.GRANTS)
+    for privilege in ("UPDATE", "DELETE", "TRUNCATE", " ALL "):
+        assert privilege not in grants, privilege  # append-only: only the owner's purge deletes
+    for columns in (
+        module.SPAN_INSERT_COLUMNS,
+        module.EMBEDDING_INSERT_COLUMNS,
+        module.DROP_INSERT_COLUMNS,
+        module.LLM_INSERT_COLUMNS,
+    ):
+        assert not {"id", "created_at", "expires_at"} & set(columns)
+    # [proposal] 0002's table-wide INSERT on `llm_calls` is narrowed, and comes back on downgrade.
+    assert module.GRANTS[-2:] == (
+        f"REVOKE INSERT ON llm_calls FROM {APP_ROLE}",
+        f"GRANT INSERT ({', '.join(module.LLM_INSERT_COLUMNS)}) ON llm_calls TO {APP_ROLE}",
+    )
+    assert module.DOWNGRADE[:2] == (
+        f"REVOKE INSERT ON llm_calls FROM {APP_ROLE}",
+        f"GRANT INSERT ON llm_calls TO {APP_ROLE}",
+    )
+    assert module.DOWNGRADE[-1] == "DROP TABLE trace_drops, embedding_calls, trace_spans"
+    assert "PRIMARY KEY (business_id, trace_id, span_id)" in module.CREATE_TABLES[0]
+    assert (
+        "FOREIGN KEY (business_id, session_id) REFERENCES sessions (business_id, id)"
+        in module.CREATE_TABLES[0]
+    )
+
+
+def test_migration_0012_grants_insert_by_named_columns_and_hides_expiry_restrictively() -> None:
+    # Mutations G1 and G2 (review of PR 2), caught without Postgres: a table-wide INSERT would let
+    # the app set `created_at` (and so its own expiry); a PERMISSIVE expiry policy would be OR-ed
+    # with `business_isolation` and show every business's unexpired rows.
+    module = migration_0012()
+
+    inserts = [grant for grant in module.GRANTS if grant.startswith("GRANT INSERT")]
+    assert len(inserts) == 4
+    for grant in module.GRANTS:
+        assert grant.startswith(("GRANT SELECT ON", "GRANT INSERT (", "REVOKE INSERT ON")), grant
+    assert len(module.EXPIRY_POLICIES) == len(TABLES_0012)
+    for policy in module.EXPIRY_POLICIES:
+        assert f" AS RESTRICTIVE FOR SELECT TO {APP_ROLE} USING (" in policy, policy
+
+
+def test_the_latest_trace_checks_mirror_the_code() -> None:
+    # noah F4: compared with the migration that holds the current CHECKs, never by editing 0012.
+    latest = load_migration(LATEST_TRACE_CHECKS)
+
+    assert set(latest.LIST_CHECKS) == set(code_lists())
+    for name, values in code_lists().items():
+        listed = latest.LIST_CHECKS[name]
+        assert len(set(listed)) == len(listed) and set(listed) == values, f"{name}: {FROZEN}"
+    for name in latest.LIST_CHECKS:  # each is a named CHECK in the upgrade
+        assert f"CONSTRAINT {name} CHECK (" in " ".join(latest.UPGRADE), name
+
+
+def test_migration_0012s_checks_mirror_the_trace_core_and_the_records() -> None:
+    from vectapilot_api.embeddings.runner import EmbeddingCallRecord
+    from vectapilot_api.gateway.types import SLUG_PATTERN, CallRecord
+    from vectapilot_api.trace import rows, writer
+    from vectapilot_api.trace.types import ATTR_KEYS, KB_OPERATIONS, SpanName
+
+    module = migration_0012()
+
+    assert SpanName.HTTP_REQUEST.value == module.ROOT
+    assert set(module.ATTR_KEYS) == ATTR_KEYS
+    assert all(f"'{key}'" in module.ATTRS_KEYS_CHECK for key in ATTR_KEYS)
+    assert set(module.KB_OPERATIONS) == KB_OPERATIONS
+    assert "^" + SLUG_PATTERN.replace("(?:", "(") + "$" == module.SLUG
+    assert module.TRACE_ID == migration_0009().TRACE_ID
+    assert module.RETENTION_DAYS == rows.RETENTION_DAYS
+    assert (
+        module.SPAN_RETENTION_DAYS,
+        module.CALL_RETENTION_DAYS,
+        module.TURN_RETENTION_DAYS,
+    ) == (rows.SPAN_RETENTION_DAYS, rows.CALL_RETENTION_DAYS, rows.TURN_RETENTION_DAYS)
+    assert module.MAX_DURATION_MS == rows.MAX_DURATION_MS
+    assert module.EXPIRES_AT == migration_0007().EXPIRES_AT
+    # The writer's statements name exactly the granted columns: the records' fields, the cost,
+    # the retention.
+    assert module.SPAN_INSERT_COLUMNS == writer.SPAN_COLUMNS
+    assert module.LLM_INSERT_COLUMNS == writer.LLM_CALL_COLUMNS
+    assert module.EMBEDDING_INSERT_COLUMNS == writer.EMBEDDING_CALL_COLUMNS
+    assert module.DROP_INSERT_COLUMNS == writer.DROP_COLUMNS
+    assert set(module.LLM_INSERT_COLUMNS) == set(CallRecord.model_fields) | {"retention_days"}
+    assert set(module.EMBEDDING_INSERT_COLUMNS) == set(EmbeddingCallRecord.model_fields) | {
+        "cost_usd",
+        "cost_complete",
+        "usd_per_million_tokens",
+        "price_checked",
+        "retention_days",
+    }
+
+
+# zara 2 (review of PR 2): the `attrs` CHECKs hold value shapes too. Postgres runs them; here
+# their Python mirror shows that every value `SpanAttrs` allows fits, so they can never refuse a
+# batch the writer makes (a refused batch is a lost one).
+
+
+def fits_the_attrs_checks(attrs: Mapping[str, object], module: ModuleType) -> bool:
+    """The four `trace_spans_attrs_*` CHECKs, in Python (`json.dumps` as Postgres prints jsonb)."""
+    string = re.compile(module.ATTR_STRING)
+    printed = json.dumps(dict(attrs), separators=(", ", ": "))
+    if len(printed.encode()) > module.ATTRS_MAX_BYTES or set(attrs) - set(module.ATTR_KEYS):
+        return False
+    for key, value in attrs.items():
+        if key == "durations_ms":
+            if not isinstance(value, dict) or set(value) - set(module.CHECK_CODES):
+                return False
+            numbers = [v for v in value.values() if type(v) in (int, float)]
+            if len(numbers) != len(value) or not all(
+                0 <= v <= module.MAX_DURATION_MS for v in numbers
+            ):
+                return False
+        elif isinstance(value, dict | list) or (
+            isinstance(value, str) and string.fullmatch(value) is None
+        ):
+            return False
+    return True
+
+
+def largest_span_attrs() -> dict[str, object]:
+    """Every `SpanAttrs` key at its longest valid value, as the writer would store it."""
+    import uuid
+
+    from vectapilot_api.trace import types as trace_types
+
+    def longest(literal: object) -> str:
+        return max((str(v) for v in get_args(literal)), key=len)
+
+    raw: dict[str, object] = {
+        "route": "/" + "a" * 127,
+        "method": longest(trace_types.HttpMethod),
+        "http_status": 599,
+        "error_type": "E" + "a" * 99,
+        "kind": longest(trace_types.KindCode),
+        "reason": longest(trace_types.ReasonCode),
+        "priority": longest(trace_types.PriorityCode),
+        "intent": longest(trace_types.IntentCode),
+        "outcome": "a" + "b" * 39,
+        "decided_by": longest(trace_types.DecidedByCode),
+        "action": longest(trace_types.GuardActionCode),
+        "phase": longest(trace_types.PhaseCode),
+        "tool": longest(trace_types.ToolNameCode),
+        "model_called": False,
+        "audited": False,
+        "hits": 1_000_000,
+        "evidence": 1_000_000,
+        "cited": 1_000_000,
+        "top_score": -0.12345678901234568,
+        "min_score": -0.12345678901234568,
+        "action_id": uuid.UUID(int=2**128 - 1),
+        "router_artifact": "f" * 64,
+        "durations_ms": dict.fromkeys(get_args(trace_types.CheckCode), 86_399_999.99999999),
+        "spans_dropped": 1_000_000,
+        "records_dropped": 1_000_000,
+        "prompt_version": "a" * 38 + ".9",
+        "routing": longest(trace_types.RoutingCode),
+        "router_timeout": False,
+        "steps": 1_000_000,
+        "operation": "a" * 64,
+        "alias": "a" * 64,
+        "input_type": longest(trace_types.InputTypeCode),
+        "model_requested": "a" * 128,
+        "model_answered": "a" * 128,
+        "catalog_version": "a" * 128,
+    }
+    assert set(raw) == set(trace_types.SpanAttrs.model_fields)
+    dumped: dict[str, object] = trace_types.SpanAttrs.model_validate(raw).model_dump(mode="json")
+    return dumped
+
+
+def test_every_value_span_attrs_allows_fits_the_attrs_checks() -> None:
+    from vectapilot_api.trace import types as trace_types
+
+    module = migration_0012()
+    largest = largest_span_attrs()
+
+    assert fits_the_attrs_checks(largest, module)  # every key at once, each at its longest
+    string = re.compile(module.ATTR_STRING)
+    literals = [
+        part
+        for field in trace_types.SpanAttrs.model_fields.values()
+        for part in get_args(field.annotation)
+        if get_origin(part) is Literal
+    ]
+    assert len(literals) >= 10  # the closed codes are read, not skipped
+    for literal in literals:  # every closed code, each value
+        for value in get_args(literal):
+            assert string.fullmatch(str(value)), value
+    # The red cases the integration test sends: each refused by the mirror too.
+    for refused in (
+        {"outcome": "a customer message with spaces"},
+        {"durations_ms": {"free text": 1}},
+        {"durations_ms": {"clean": "1"}},
+        {"durations_ms": {"clean": -1}},
+        {"durations_ms": [1]},
+        {"route": ["/v1/answer"]},
+        {"route": {"path": "/v1/answer"}},
+        {"outcome": "a" * 129},
+        {"message": "hello"},
+    ):
+        assert not fits_the_attrs_checks(refused, module), refused
+
+
+def test_every_span_the_writer_makes_from_the_records_fits_the_attrs_checks() -> None:
+    from tests.trace.records import SAMPLES, entry, finished
+    from vectapilot_api.embeddings.catalog import load_embedding_catalog
+    from vectapilot_api.trace.rows import DEFAULT_RETENTION, catalog_prices, trace_rows
+
+    module = migration_0012()
+    made = trace_rows(
+        finished(*(entry(kind, seq=i + 2) for i, kind in enumerate(SAMPLES))),
+        retention=DEFAULT_RETENTION,
+        prices=catalog_prices(load_embedding_catalog()),
+    )
+
+    assert len(made.spans) == 2 + len(SAMPLES)
+    for span in made.spans:
+        assert isinstance(span["attrs"], str)
+        assert fits_the_attrs_checks(json.loads(span["attrs"]), module), span["name"]
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0012_downgrades_and_upgrades_to_the_same_schema() -> None:
+    # CI ran `alembic upgrade head`: everything 0012 made is there. Its own downgrade and upgrade
+    # SQL in one rolled-back transaction; the catalog afterwards equals the one before.
+    module = migration_0012()
+    async with owner_rolled_back() as connection:
+        before = await catalog_rows(connection, TABLES_0012)
+        for statement in module.DOWNGRADE:
+            await connection.execute(text(statement))  # as op.execute does
+        gone = await catalog_rows(connection, TABLES_0012)
+        for statement in module.UPGRADE:
+            await connection.execute(text(statement))  # as op.execute does
+        after = await catalog_rows(connection, TABLES_0012)
+
+    assert before["tables"] == [(table, True, True) for table in sorted(TABLES_0012)]
+    assert {row[0] for row in gone["tables"]} == {"llm_calls", "widget_turns", "turn_feedback"}
+    gone_columns = {(row[0], row[1]) for row in gone["columns"]}
+    assert not gone_columns & {(t, c) for t, cs in COLUMNS_ADDED_0012.items() for c in cs}
+    assert not {row[1] for row in gone["constraints"]} & {"llm_calls_outcome", "llm_calls_trace_id"}
+    # 0002's table-wide INSERT is back on downgrade.
+    assert ("llm_calls", "INSERT") in set(gone["table_grants"])
+    assert after == before
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0012_stores_only_the_decided_columns() -> None:
+    from vectapilot_api.embeddings.runner import EmbeddingCallRecord
+    from vectapilot_api.gateway.types import CallRecord
+
+    async with owner_rolled_back() as connection:
+        schema = await catalog_rows(connection, TABLES_0012)
+
+    columns = {table: {r[1] for r in schema["columns"] if r[0] == table} for table in TABLES_0012}
+    defaults = {(r[0], r[1]): r[4] for r in schema["columns"]}
+    assert columns["trace_spans"] == SPAN_COLUMNS_0012
+    assert columns["embedding_calls"] == set(EmbeddingCallRecord.model_fields) | {
+        "id",
+        "cost_usd",
+        "cost_complete",
+        "usd_per_million_tokens",
+        "price_checked",
+        "retention_days",
+        "created_at",
+        "expires_at",
+    }
+    assert columns["trace_drops"] == DROP_COLUMNS_0012
+    # ananya C1: `llm_calls` stays `CallRecord`'s fields plus the retention columns.
+    assert columns["llm_calls"] == set(CallRecord.model_fields) | {
+        "id",
+        "created_at",
+        "retention_days",
+        "expires_at",
+    }
+    for table, days in (
+        ("trace_spans", "14"),
+        ("embedding_calls", "90"),
+        ("trace_drops", "90"),
+        ("llm_calls", "90"),
+        ("widget_turns", "90"),
+        ("turn_feedback", "90"),
+    ):
+        assert defaults[(table, "retention_days")] == days, table
+        assert defaults[(table, "created_at")] == "now()", table
+
+
+LIST_CHECK_DEFINITIONS: Final = text(
+    "SELECT conname::text, pg_get_constraintdef(oid) FROM pg_catalog.pg_constraint"
+    " WHERE contype = 'c' AND conname = ANY(CAST(:names AS text[]))"
+)
+
+
+def listed_values(definition: str) -> set[str]:
+    """The quoted values of the first `ARRAY[...]` in a CHECK as Postgres prints it back."""
+    array = re.search(r"ARRAY\[(.*?)\]", definition)
+    assert array is not None, definition
+    return set(re.findall(r"'([^']*)'::text", array[1]))
+
+
+@integration
+@pytest.mark.anyio
+async def test_the_live_trace_checks_at_head_mirror_the_code() -> None:
+    # noah F4: the database's own CHECKs, read back at head. A list that changed in the code but
+    # not in a migration fails here, and on every database a new value would be refused.
+    expected = code_lists()
+    async with owner_rolled_back() as connection:
+        rows = (await connection.execute(LIST_CHECK_DEFINITIONS, {"names": list(expected)})).all()
+
+    found = {name: listed_values(definition) for name, definition in rows}
+    assert set(found) == set(expected)
+    for name, values in expected.items():
+        assert found[name] == values, f"{name}: {FROZEN}"
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0012s_app_grants_and_policies_are_the_decided_ones() -> None:
+    module = migration_0012()
+    async with owner_rolled_back() as connection:
+        schema = await catalog_rows(connection, TABLES_0012)
+        granted = await privileged_roles_of(connection, TABLES_0012)
+
+    table_grants = set(schema["table_grants"])
+    assert table_grants == {(table, "SELECT") for table in TABLES_0012}  # no table-wide INSERT
+    expected = {
+        ("trace_spans", module.SPAN_INSERT_COLUMNS),
+        ("embedding_calls", module.EMBEDDING_INSERT_COLUMNS),
+        ("trace_drops", module.DROP_INSERT_COLUMNS),
+        ("llm_calls", module.LLM_INSERT_COLUMNS),
+        ("widget_turns", migration_0009().TURN_INSERT_COLUMNS),
+        ("turn_feedback", migration_0009().FEEDBACK_INSERT_COLUMNS),
+    }
+    assert set(schema["column_grants"]) == {
+        (table, column, "INSERT") for table, columns in expected for column in columns
+    }
+    restrictive = {(p[0], p[1]): p for p in schema["policies"] if p[2] == "RESTRICTIVE"}
+    assert {key for key in restrictive if key[1] == "hidden_at_expiry"} == {
+        (table, "hidden_at_expiry") for table in TABLES_0012
+    }
+    for table in (*NEW_TABLES_0012, "llm_calls", "widget_turns"):
+        policy = restrictive[(table, "hidden_at_expiry")]
+        assert (policy[3], policy[4], policy[5], policy[6]) == (
+            [APP_ROLE],
+            "SELECT",
+            "(expires_at > now())",
+            None,
+        ), table
+    rating = str(restrictive[("turn_feedback", "hidden_at_expiry")][5])
+    assert "(expires_at > now())" in rating and "FROM widget_turns t" in rating
+    permissive = sorted((p[0], p[1]) for p in schema["policies"] if p[2] == "PERMISSIVE")
+    assert permissive == sorted((table, "business_isolation") for table in TABLES_0012)
+    # Only the app role holds a privilege on any of the five: the one the expiry policy hides
+    # rows from (leo 3: a grant to another role, or PUBLIC, would show it expired rows).
+    assert granted == {table: {APP_ROLE} for table in TABLES_0012}
+
+
+SPAN_AS_OWNER: Final = text(
+    "INSERT INTO trace_spans (business_id, trace_id, span_id, parent_span_id, name, seq,"
+    " session_id, started_at, start_offset_ms, duration_ms, status, attrs, created_at)"
+    " VALUES (:b, :t, :s, :p, :name, :seq, :session, now(), 0, 1, 'ok', CAST(:attrs AS jsonb),"
+    " now() - make_interval(days => :age))"
+)
+EMBEDDING_AS_OWNER: Final = text(
+    "INSERT INTO embedding_calls (business_id, operation, input_type, model_requested,"
+    " model_answered, outcome, inputs, token_estimate, reported_tokens, attempts, retries,"
+    " latency_ms, trace_id, cost_usd, cost_complete, created_at)"
+    " VALUES (:b, :operation, 'query', 'voyage-4', 'voyage-4', 'ok', 1, 10, :reported, 1, 0, 1,"
+    " :t, :cost, true, now() - make_interval(days => :age))"
+)
+DROP_AS_OWNER: Final = text(
+    "INSERT INTO trace_drops (business_id, reason, count, first_at, last_at, created_at)"
+    " VALUES (:b, :reason, 1, now(), now(), now() - make_interval(days => :age))"
+)
+LLM_CALL_COLUMNS_0012: Final = (
+    "business_id, record_version, alias, catalog_version, outcome, attempts, retries, repairs,"
+    " attempt_timeouts, input_tokens, output_tokens, cache_read_tokens, cache_write_5m_tokens,"
+    " cache_write_1h_tokens, cost_usd, cost_complete, cache_hit, latency_ms, trace_id, operation"
+)
+LLM_CALL_VALUES_0012: Final = (
+    ":b, 1, 'small', 'canary', :outcome, 1, 0, 0, 0, 1, 1, 0, 0, 0, 0, true, false, 1, :t,"
+    " 'rag-answer'"
+)
+EMBEDDING_COLUMNS_0012: Final = (
+    "business_id, operation, input_type, model_requested, outcome, inputs, token_estimate,"
+    " reported_tokens, attempts, retries, latency_ms, trace_id, cost_usd, cost_complete,"
+    " usd_per_million_tokens, price_checked"
+)
+EMBEDDING_VALUES_0012: Final = (
+    ":b, :operation, 'query', 'voyage-4', 'ok', 1, 10, :reported, 1, 0, 1, :t, :cost, true,"
+    " :price, :checked"
+)
+DROP_COLUMNS_SQL_0012: Final = "business_id, reason, count, first_at, last_at"
+DROP_VALUES_0012: Final = ":b, :reason, :count, now() - make_interval(mins => :before), now()"
+
+
+def insert_into(
+    table: str, columns: str, values: str, column: str = "", value: str = ""
+) -> TextClause:
+    """An insert of `columns`, plus `column` (with `value`) when one is named. S608: every part is
+    this module's own fixed text, never input."""
+    extra, more = (f", {column}", f", {value}") if column else ("", "")
+    return text(f"INSERT INTO {table} ({columns}{extra}) VALUES ({values}{more})")  # noqa: S608
+
+
+def llm_call_insert(column: str = "", value: str = "") -> TextClause:
+    """An `llm_calls` insert of `CallRecord`'s required fields, plus `column` if named."""
+    return insert_into("llm_calls", LLM_CALL_COLUMNS_0012, LLM_CALL_VALUES_0012, column, value)
+
+
+def embedding_insert(column: str = "", value: str = "") -> TextClause:
+    return insert_into(
+        "embedding_calls", EMBEDDING_COLUMNS_0012, EMBEDDING_VALUES_0012, column, value
+    )
+
+
+def drop_insert(column: str = "", value: str = "") -> TextClause:
+    return insert_into("trace_drops", DROP_COLUMNS_SQL_0012, DROP_VALUES_0012, column, value)
+
+
+LLM_AS_OWNER: Final = llm_call_insert("created_at", "now() - make_interval(days => :age)")
+VISIBLE_SPANS: Final = text("SELECT span_id FROM trace_spans")
+VISIBLE_EMBEDDINGS: Final = text("SELECT operation FROM embedding_calls")
+VISIBLE_DROPS: Final = text("SELECT reason FROM trace_drops")
+
+
+def span_params(business: str, **changes: object) -> dict[str, object]:
+    return {
+        "b": business,
+        "t": "c" * 32,
+        "s": "d" * 16,
+        "p": None,
+        "name": "http.request",
+        "seq": 0,
+        "session": None,
+        "attrs": '{"route": "/v1/answer"}',
+        "age": 0,
+    } | changes
+
+
+async def new_business(connection: AsyncConnection) -> str:
+    business = f"mig-{secrets.token_hex(4)}"
+    await connection.execute(
+        text("INSERT INTO businesses (business_id) VALUES (:b)"), {"b": business}
+    )
+    return business
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0012_hides_expired_rows_from_the_app_and_sets_their_expiry_itself() -> (
+    None
+):
+    async with owner_rolled_back() as connection:
+        business = await new_business(connection)
+        await connection.execute(SPAN_AS_OWNER, span_params(business))
+        await connection.execute(SPAN_AS_OWNER, span_params(business, t="e" * 32, age=15))
+        embedding = {"b": business, "t": "c" * 32, "reported": 10, "cost": Decimal(0), "age": 0}
+        await connection.execute(EMBEDDING_AS_OWNER, embedding | {"operation": "rag-search"})
+        await connection.execute(
+            EMBEDDING_AS_OWNER, embedding | {"operation": "kb-ingest", "age": 91}
+        )
+        await connection.execute(DROP_AS_OWNER, {"b": business, "reason": "queue_full", "age": 0})
+        await connection.execute(
+            DROP_AS_OWNER, {"b": business, "reason": "write_failed", "age": 91}
+        )
+        expiry = await connection.scalar(
+            text(
+                "SELECT expires_at - created_at FROM trace_spans WHERE business_id = :b AND"
+                " trace_id = :t"
+            ),
+            {"b": business, "t": "c" * 32},
+        )
+        await as_app(connection, business)
+        spans = (await connection.execute(VISIBLE_SPANS)).scalars().all()
+        embeddings = (await connection.execute(VISIBLE_EMBEDDINGS)).scalars().all()
+        drops = (await connection.execute(VISIBLE_DROPS)).scalars().all()
+
+    assert expiry == timedelta(days=14)  # the column default, from the database's clock
+    assert spans == ["d" * 16]  # the 15-day-old root is hidden: spans keep 14 days
+    assert embeddings == ["rag-search"]  # the 91-day-old call is hidden: calls keep 90
+    assert drops == ["queue_full"]  # drops keep 90 days too
+
+
+TURN_AS_OWNER: Final = text(
+    "INSERT INTO widget_turns (business_id, session_id, trace_id, kind, channel, ui_language,"
+    " server_latency_ms, created_at) VALUES (:b, :session, :t, 'reply', 'web', 'en', 1,"
+    " now() - make_interval(days => :age))"
+)
+RATING_AS_OWNER: Final = text(
+    "INSERT INTO turn_feedback (business_id, session_id, trace_id, rating, created_at)"
+    " VALUES (:b, :session, :t, 'up', now() - make_interval(days => :age))"
+)
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0012_hides_a_rating_with_its_expired_turn_and_expired_llm_calls() -> None:
+    # leo 2 (review of PR 2): on real rows, not by the policy's text. A rating 89 days old is
+    # within its own 90 days, but its turn is 91 days old: the rating goes with its turn. A wrong
+    # join inside the policy's EXISTS (an unqualified column resolving to `t`'s own) would leave
+    # it visible.
+    old, fresh = "a" * 32, "b" * 32
+    async with owner_rolled_back() as connection:
+        business = await new_business(connection)
+        session = await connection.scalar(
+            SESSION_AS_OWNER, {"b": business, "sha256": secrets.token_hex(32), "age": 0}
+        )
+        for trace_id, turn_age, rating_age in ((old, 91, 89), (fresh, 0, 0)):
+            turn = {"b": business, "session": session, "t": trace_id}
+            await connection.execute(TURN_AS_OWNER, turn | {"age": turn_age})
+            await connection.execute(RATING_AS_OWNER, turn | {"age": rating_age})
+        for trace_id, age in ((old, 91), (fresh, 0)):
+            await connection.execute(
+                LLM_AS_OWNER, {"b": business, "outcome": "ok", "t": trace_id, "age": age}
+            )
+        await as_app(connection, business)
+        ratings = (await connection.execute(text("SELECT trace_id FROM turn_feedback"))).all()
+        turns = (await connection.execute(text("SELECT trace_id FROM widget_turns"))).all()
+        calls = (await connection.execute(text("SELECT trace_id FROM llm_calls"))).all()
+
+    assert [row[0] for row in ratings] == [fresh]
+    assert [row[0] for row in turns] == [fresh]
+    assert [row[0] for row in calls] == [fresh]
+
+
+@integration
+@pytest.mark.anyio
+async def test_migration_0012_refuses_what_the_app_role_must_never_write() -> None:
+    async with owner_rolled_back() as connection:
+        business = await new_business(connection)
+        await as_app(connection, business)
+
+        async def insert(statement: TextClause, params: Mapping[str, object]) -> str | None:
+            return await refused_sqlstate(connection, statement, params)
+
+        span = text(
+            "INSERT INTO trace_spans (business_id, trace_id, span_id, parent_span_id, name, seq,"
+            " session_id, started_at, start_offset_ms, duration_ms, status, attrs)"
+            " VALUES (:b, :t, :s, :p, :name, :seq, :session, now(), 0, 1, 'ok',"
+            " CAST(:attrs AS jsonb))"
+        )
+        # The app role's column grants: no `created_at`, so no row can be inserted already
+        # expired, nor expire more than 90 days from now.
+        assert await insert(SPAN_AS_OWNER, span_params(business)) == "42501"
+        checks = [
+            span_params(business, attrs='{"message": "hello"}'),  # a key outside O1's list
+            span_params(business, attrs='["route"]'),  # not an object
+            span_params(business, s="0" * 16),  # an all-zero span id
+            span_params(business, t="0" * 32),
+            span_params(business, name="db.query"),  # not a P1 name
+            span_params(business, p="d" * 16),  # a root with a parent (its own)
+            span_params(business, name="turn", seq=1),  # a child without a parent
+            span_params(business, name="turn", p="e" * 16, seq=0),  # a child without a seq
+        ]
+        # zara 2 (review of PR 2): text under an allowed key, or in an allowed shape that is not
+        # the key's, is refused too: no sentence, no array, no other object, no free check code,
+        # no number of the wrong kind, and nothing past the size bound.
+        for attrs in (
+            {"outcome": "a customer message with spaces"},
+            {"outcome": "a" * 129},
+            {"route": ["/v1/answer"]},
+            {"route": {"path": "/v1/answer"}},
+            {"durations_ms": {"free text": 1}},
+            {"durations_ms": {"clean": "1"}},
+            {"durations_ms": {"clean": -1}},
+            {"durations_ms": [1]},
+        ):
+            checks.append(span_params(business, attrs=json.dumps(attrs)))
+        checks.append(span_params(business, attrs='{"hits": 1' + "0" * 4200 + "}"))
+        for params in checks:
+            assert await insert(span, params) == "23514", params
+        # A session is a widget root's alone, and pairs the business (a foreign key).
+        child_session = span_params(business, name="turn", p="e" * 16, seq=1, session=UUID(int=1))
+        assert await insert(span, child_session) == "23514"
+        assert await insert(span, span_params(business, session=UUID(int=1))) == "23503"
+        # The largest attributes `SpanAttrs` allows are stored (the positive control).
+        largest = span_params(business, t="9" * 32, attrs=json.dumps(largest_span_attrs()))
+        await connection.execute(span, largest)
+        # One root per trace (a partial unique index, `business_id` first).
+        await connection.execute(span, span_params(business))
+        assert await insert(span, span_params(business, s="f" * 16)) == "23505"
+        # A row without a trace id is a KB ingest or reindex call only (decided (b)); a call with
+        # no reported tokens costs $0; a price comes with its checked day.
+        embedding = embedding_insert()
+        good = {
+            "b": business,
+            "operation": "kb-ingest",
+            "reported": 10,
+            "t": None,
+            "cost": Decimal(0),
+            "price": None,
+            "checked": None,
+        }
+        for bad_call in (
+            {"operation": "rag-search"},
+            {"reported": None, "cost": Decimal(1)},
+            {"price": Decimal(1)},
+            {"operation": "Rag Search", "t": "c" * 32},
+        ):
+            assert await insert(embedding, good | bad_call) == "23514", bad_call
+        await connection.execute(embedding, good)
+        # noah F2 (c): a drop has a closed reason, a positive count and a window in order.
+        drop = drop_insert()
+        good_drop = {"b": business, "reason": "queue_full", "count": 2, "before": 5}
+        for bad_drop in ({"reason": "lost"}, {"count": 0}, {"before": -5}):
+            assert await insert(drop, good_drop | bad_drop) == "23514", bad_drop
+        await connection.execute(drop, good_drop)
+        # [proposal] leo: `llm_calls` holds the shapes `embedding_calls` holds.
+        llm = llm_call_insert()
+        good_llm = {"b": business, "outcome": "ok", "t": "c" * 32}
+        for bad_llm in ({"outcome": "maybe"}, {"t": "not-a-trace-id"}, {"t": "0" * 32}):
+            assert await insert(llm, good_llm | bad_llm) == "23514", bad_llm
+        await connection.execute(llm, good_llm)  # the positive control, as the app role
+        # leo 1 (review of PR 2): every write the app role must never make, refused by privilege
+        # at run time, not only absent from the catalog: an id or `created_at` it would choose
+        # (proposal 1 on `llm_calls`), an update, a delete, a truncate.
+        never: list[tuple[TextClause, Mapping[str, object]]] = [
+            (llm_call_insert("id", "gen_random_uuid()"), good_llm),
+            (llm_call_insert("created_at", "now()"), good_llm),
+            (embedding_insert("id", "gen_random_uuid()"), good),
+            (embedding_insert("created_at", "now()"), good),
+            (drop_insert("id", "gen_random_uuid()"), good_drop),
+            (drop_insert("created_at", "now()"), good_drop),
+        ]
+        for sql in (
+            "UPDATE trace_spans SET retention_days = 90 WHERE business_id = :b",
+            "UPDATE embedding_calls SET cost_usd = 0 WHERE business_id = :b",
+            "UPDATE llm_calls SET cost_usd = 0 WHERE business_id = :b",
+            "UPDATE trace_drops SET count = 1 WHERE business_id = :b",
+            "DELETE FROM trace_spans WHERE business_id = :b",
+            "DELETE FROM embedding_calls WHERE business_id = :b",
+            "DELETE FROM llm_calls WHERE business_id = :b",
+            "DELETE FROM trace_drops WHERE business_id = :b",
+        ):
+            never.append((text(sql), {"b": business}))
+        for refused, values in never:
+            assert await insert(refused, values) == "42501", refused.text
+        assert await insert(text("TRUNCATE trace_spans"), {}) == "42501"
+        # RLS: another business's row is refused (WITH CHECK).
+        other = await new_business_as_owner(connection)
+        assert await insert(span, span_params(other, t="a" * 32)) == "42501"
+
+
+async def new_business_as_owner(connection: AsyncConnection) -> str:
+    """A second registered business, planted as the owner from inside an app-role transaction."""
+    await connection.exec_driver_sql("RESET ROLE")
+    business = await new_business(connection)
+    await connection.exec_driver_sql(f"SET LOCAL ROLE {APP_ROLE}")
+    return business

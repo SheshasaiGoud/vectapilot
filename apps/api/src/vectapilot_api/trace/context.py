@@ -66,7 +66,8 @@ _BUSINESS_ID: Final = TypeAdapter(BusinessId)
 
 class TraceCounts:
     """What tracing dropped or did not store, for one app (O3, O7): counts only, under a lock (a
-    sync dependency appends from a worker thread). PR 2's writer logs them (`trace_dropped`)."""
+    sync dependency appends from a worker thread). PR 2's writer task logs what they gain
+    (`trace_dropped`, `trace_untraced`), never inside a request."""
 
     def __init__(self) -> None:
         self._lock = threading.Lock()
@@ -270,10 +271,11 @@ def _append_record(kind: RecordKind, fields: Mapping[str, object]) -> None:
     """Add one record to the request's buffer, under the innermost open span (O8); a no-op
     without a buffer. Never raises.
 
-    Private, with no caller in PR 1 but tests: it stores `fields` as given, so it is not an entry
-    point (zara, review of PR 1). PR 2's sink, in this package, is its one caller, after its gate
-    and re-validation (O5); tests/trace/test_context.py checks that no module outside `trace/`
-    names it, `add_record` or `current_buffer`."""
+    Private: it stores `fields` as given, so it is not an entry point (zara, review of PR 1).
+    `trace.sink.RecordSink`, in this package, is its one caller, after stdout's gate and the
+    re-validation (O5, PR 2); tests/trace/test_context.py checks that no module outside `trace/`
+    names it, `add_record` or `current_buffer`, and tests/trace/test_sink.py that the sink is its
+    only caller in `src/`."""
     buffer = _BUFFER.get()
     if buffer is None:
         return

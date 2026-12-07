@@ -481,10 +481,25 @@ class Settings(BaseSettings):
     middleware (`trace.middleware.TraceRoot`) runs either way; `"off"` gives it the no-op sink, so
     the default path is byte-identical everywhere, and builds no wrapper and installs no record
     sink (O4: PR 2, PR 3). `infra/compose.yaml` sets `"on"` for `make up`; production's value waits
-    for M10. Until PR 2 brings the store, `"on"` also hands each trace to the no-op sink."""
+    for M10. `"on"` installs the record sink and hands each trace to the writer (PR 2,
+    `trace.writer`), which stores it on its own one-connection engine."""
     trace_buffer_cap: int = Field(default=256, ge=16, le=4_096)
     """`VECTAPILOT_TRACE_BUFFER_CAP` [P3: a proposal, configuration, unmeasured]: spans and records
     one request may buffer (zara Z7). Past it each one is dropped and counted (`buffer_full`)."""
+    trace_queue_size: int = Field(default=1_000, ge=1, le=100_000)
+    """`VECTAPILOT_TRACE_QUEUE_SIZE` [P3: 1,000 requests, configuration, unmeasured]: finished
+    requests waiting for the writer. Past it each one is dropped and counted (`queue_full`)."""
+    trace_flush_rows: int = Field(default=100, ge=1, le=10_000)
+    """`VECTAPILOT_TRACE_FLUSH_ROWS` [P3: 100, configuration]: a batch is written once it holds
+    about this many rows, or `trace_flush_seconds` after its first request, whichever is first."""
+    trace_flush_seconds: float = Field(default=1.0, gt=0, le=60, allow_inf_nan=False)
+    """`VECTAPILOT_TRACE_FLUSH_SECONDS` [P3: 1 s, configuration]: the longest a batch waits for
+    more requests once it has one."""
+    trace_write_timeout_seconds: float = Field(default=2.0, gt=0, le=10, allow_inf_nan=False)
+    """`VECTAPILOT_TRACE_WRITE_TIMEOUT_SECONDS` [P3: 2 s, the store bound M8 uses, a safety bound,
+    not a measurement]: one business's write (its transaction, each statement bounded on the
+    server too); past it the batch is dropped and counted (`write_timeout`). Also the whole bound
+    of the final flush at shutdown."""
 
     # ── The response cache (M9 PR 7, ADR 0020 decision 7; D10 (a), D11 (a), O14, P3) ──
     # Built and off: nothing hands the store to a gateway in M9. Which businesses may ever use it

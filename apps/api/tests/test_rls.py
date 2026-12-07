@@ -309,12 +309,20 @@ async def test_every_table_has_forced_rls_and_the_business_policy(
             assert nullable == "NO", table
             policies = (
                 await connection.execute(
-                    text("SELECT cmd, qual, with_check FROM pg_policies WHERE tablename = :t"),
+                    text(
+                        "SELECT cmd, qual, with_check, permissive, policyname FROM pg_policies"
+                        " WHERE tablename = :t"
+                    ),
                     {"t": table},
                 )
             ).all()
-            assert len(policies) == 1, table
-            command, using, check = policies[0]
+            # M9 PR 2 (migration 0012): `llm_calls` also hides expired rows from the app role, a
+            # RESTRICTIVE policy (AND-ed: it can only narrow, never open, the business policy).
+            restrictive = {row[4] for row in policies if row[3] == "RESTRICTIVE"}
+            assert restrictive == ({"hidden_at_expiry"} if table == "llm_calls" else set()), table
+            permissive = [row[:3] for row in policies if row[3] == "PERMISSIVE"]
+            assert len(permissive) == 1, table
+            command, using, check = permissive[0]
             expected = (
                 "business_id = nullif(current_setting('app.business_id'::text, true), ''::text)"
             )
@@ -394,8 +402,13 @@ async def test_the_app_role_is_safe_and_owns_nothing(
     # Migration 0011's table (M8 PR 3): SELECT on the table, INSERT on named columns only, never
     # UPDATE or DELETE (append-only decisions; only the owner's purge deletes).
     sessions |= {"extraction_reviews"}
+    # Migration 0012's tables (M9 PR 2): SELECT on the table, INSERT on named columns only, never
+    # UPDATE or DELETE (only the owner's purge deletes). `llm_calls`' table-wide INSERT (0002) is
+    # narrowed to named columns there too, so it shows SELECT only here.
+    traces = {"trace_spans", "embedding_calls", "trace_drops"}
     assert {tuple(row) for row in grants} == (
-        {("businesses", "SELECT"), ("llm_calls", "SELECT"), ("llm_calls", "INSERT")}
+        {("businesses", "SELECT"), ("llm_calls", "SELECT")}
+        | {(table, "SELECT") for table in traces}
         | {("documents", privilege) for privilege in write}
         | {("chunks", privilege) for privilege in write}
         | {(table, "SELECT") for table in sandbox | extraction | sessions}
@@ -414,7 +427,13 @@ async def test_llm_calls_has_the_call_record_fields(owner_engine: AsyncEngine) -
             )
         ).all()
 
-    assert set(columns) == set(CallRecord.model_fields) | {"id", "created_at"}
+    # M9 PR 2 (ananya C1): the record's fields plus the retention columns (migration 0012).
+    assert set(columns) == set(CallRecord.model_fields) | {
+        "id",
+        "created_at",
+        "retention_days",
+        "expires_at",
+    }
 
 
 async def test_vectors_round_trip_as_text(

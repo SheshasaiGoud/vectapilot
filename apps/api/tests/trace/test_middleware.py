@@ -769,3 +769,81 @@ async def test_a_failure_inside_the_middleware_is_counted_once_and_changes_nothi
     assert counts.dropped() == {TraceDrop.MIDDLEWARE_ERROR: 1, TraceDrop.LATE_APPEND: 1}
     assert trace.records == ()
     context._BUFFER.set(None)
+
+
+# ── KB ingest and reindex: business-level records (PR 2; decided 2026-12-01, (b)) ────────────
+
+
+def kb(
+    business: str | None = "clinic-a", operation: str = "kb-ingest", trace: str | None = None
+) -> Callable[[], None]:
+    def emit() -> None:
+        append_record(
+            RecordKind.EMBEDDING_CALL,
+            {"business_id": business, "trace_id": trace, "operation": operation},
+        )
+
+    return emit
+
+
+async def test_a_kb_request_hands_on_its_business_level_records_and_is_not_counted() -> None:
+    app = sending(start(trace=None), body(), before=then(kb(), kb(operation="kb-reindex")))
+
+    _, sink, counts = await serve(app)
+
+    assert sink.traces == []
+    [business_level] = sink.business_level
+    assert business_level.business_id == "clinic-a" and len(business_level.records) == 2
+    assert counts.untraced_counts() == {} and counts.dropped() == {}
+
+
+async def test_a_kb_request_hands_on_the_records_it_lost_before_its_hand_off() -> None:
+    # noah F2 (c): with no root to carry them, the writer stores them for the business.
+    def lost() -> None:
+        append_record("not a kind", {"business_id": "clinic-a"})  # type: ignore[arg-type]
+
+    app = sending(start(trace=None), body(), before=then(kb(), lost))
+
+    _, sink, counts = await serve(app)
+
+    [business_level] = sink.business_level
+    assert (len(business_level.records), business_level.records_dropped) == (1, 1)
+    assert counts.dropped() == {TraceDrop.SPAN_REJECTED: 1}
+
+
+async def test_a_kb_request_whose_business_was_bound_the_same_is_business_level() -> None:
+    app = sending(start(trace=None), body(), before=then(lambda: bind_business("clinic-a"), kb()))
+
+    _, sink, _ = await serve(app)
+
+    assert [b.business_id for b in sink.business_level] == ["clinic-a"]
+
+
+@pytest.mark.parametrize(
+    "before",
+    [
+        kb(operation="rag-search"),  # not a KB operation
+        kb(trace=TRACE),  # a record with a trace id, on a response without one
+        then(kb(), records(("clinic-a", None))),  # another kind of record beside it
+        then(kb(), kb(business="vet-b")),  # two businesses
+        then(lambda: bind_business("vet-b"), kb()),  # not the business the request bound
+        kb(business="Not A Business"),  # malformed
+        then(customer, lambda: bind_business("vet-b"), kb()),  # the request named two
+    ],
+    ids=[
+        "another operation",
+        "a trace id",
+        "another kind",
+        "two businesses",
+        "another bound business",
+        "malformed",
+        "mismatched request",
+    ],
+)
+async def test_anything_else_without_a_trace_id_is_counted_as_before(
+    before: Callable[[], None],
+) -> None:
+    _, sink, counts = await serve(sending(start(trace=None), body(), before=before))
+
+    assert sink.traces == [] and sink.business_level == []
+    assert counts.untraced_counts() == {(Untraced.NO_TRACE_ID, ROUTE): 1}

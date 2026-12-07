@@ -18,7 +18,9 @@ import pytest
 from pydantic import ValidationError
 
 from vectapilot_api.agent.responses import HandoffReason
+from vectapilot_api.agent.service import Routing
 from vectapilot_api.answer.types import AbstainReason, AnswerOutcome
+from vectapilot_api.embeddings.base import InputType
 from vectapilot_api.guards.redact import METADATA_RECORDS
 from vectapilot_api.guards.types import Check, DecidedBy, GuardAction
 from vectapilot_api.intents.decide import DecidedBy as RouterDecidedBy
@@ -129,6 +131,17 @@ def test_the_allow_list_is_o1s_keys_and_nothing_else() -> None:
         "durations_ms",
         "spans_dropped",
         "records_dropped",
+        # PR 2 (noah 2; zara reviews): what the record spans carry.
+        "prompt_version",
+        "routing",
+        "router_timeout",
+        "steps",
+        "operation",
+        "alias",
+        "input_type",
+        "model_requested",
+        "model_answered",
+        "catalog_version",
     } == ATTR_KEYS
     for never in (
         "message",
@@ -175,6 +188,14 @@ def string_keys() -> list[str]:
         "phase",
         "tool",
         "router_artifact",
+        "prompt_version",
+        "routing",
+        "operation",
+        "alias",
+        "input_type",
+        "model_requested",
+        "model_answered",
+        "catalog_version",
     ]
 
 
@@ -204,6 +225,9 @@ CLOSED_SOURCES: Final[dict[str, set[str]]] = {
     "action": values(GuardAction),
     "phase": values(AuditPhase),
     "tool": values(ToolName),
+    # PR 2: `agent.service.Routing` (a union of two `Literal`s) and `embeddings.base.InputType`.
+    "routing": {value for part in get_args(Routing) for value in get_args(part)},
+    "input_type": values(InputType),
 }
 """Each closed key and the enums it is filled from (zara, review of PR 1)."""
 
@@ -284,6 +308,17 @@ def test_a_text_shaped_value_fails_for_every_string_key(key: str) -> None:
         ("durations_ms", {"Not A Code": 1.0}),
         ("durations_ms", {f"c{i}": 1.0 for i in range(17)}),
         ("error_type", "RuntimeError: forced failure"),
+        # PR 2's keys.
+        ("prompt_version", "rag-answer"),  # no version number
+        ("prompt_version", "Rag-Answer.1"),
+        ("router_timeout", 1),
+        ("steps", "2"),
+        ("steps", -1),
+        ("operation", "Rag Answer"),
+        ("alias", "LARGE"),
+        ("model_requested", "sk-ant-abc123"),  # secret-shaped: the gateway's own rule
+        ("model_answered", "a" * 129),
+        ("catalog_version", "2026 10 21"),
     ],
 )
 def test_a_wrong_type_or_shape_fails(key: str, value: object) -> None:
@@ -308,6 +343,16 @@ def test_values_of_the_right_shape_pass() -> None:
             "router_artifact": "a" * 64,
             "spans_dropped": 1,
             "records_dropped": 0,
+            "prompt_version": "rag-answer.1",
+            "routing": "off",
+            "router_timeout": False,
+            "steps": 2,
+            "operation": "rag-answer",
+            "alias": "large",
+            "input_type": "query",
+            "model_requested": "claude-model-1",
+            "model_answered": "fake-embedding-1024",
+            "catalog_version": "2026-10-21",
         }
     )
     assert attrs.model_dump(mode="json", exclude_none=True)["action_id"] == str(uuid.UUID(int=7))

@@ -83,6 +83,9 @@ From the repository root (`make` lists everything):
 - `python -m vectapilot_api.staff add|issue-link|disable|export-candidates|purge-handoffs` — M8
   owner CLI for staff members, one-time login links, eval candidates (into the git-ignored
   `evals/reports/tmp/`) and the hand-off purge (owner role; local, test and ci only until M10)
+- `python -m vectapilot_api.trace purge --business <id> [--dry-run]` — M9 owner purge of expired
+  spans, calls, drops, turns and ratings (owner role; local, test and ci only; by hand, weekly;
+  never `tool_audit`; never across an open M11 window)
 - `make mcp-check` · `make mcp-test-integration` (stack up, migrations at head) · `make mcp-lock`
   (re-lock `packages/mcp_server`; run it in any PR that changes `apps/api`'s dependencies)
 - `make llm-demo` — the M1 measurement CLI as a dry run (fake provider, $0) into the git-ignored

@@ -26,6 +26,7 @@ from vectapilot_api.agent.service import AgentService, AnswerSource, ProposalSto
 from vectapilot_api.agent.types import LoopLimits
 from vectapilot_api.answer.router import router as answer_router
 from vectapilot_api.answer.service import ANSWER_ALIAS, AnswerService, RagConfig
+from vectapilot_api.business import HEADER_ENVIRONMENTS
 from vectapilot_api.cache.config import (
     load_cache_dir,
     open_store,
@@ -90,7 +91,10 @@ from vectapilot_api.tools.executor import TransactionSource
 from vectapilot_api.tools.files import load_tools_dir
 from vectapilot_api.trace.context import TraceCounts
 from vectapilot_api.trace.middleware import TraceRoot
+from vectapilot_api.trace.rows import catalog_prices
+from vectapilot_api.trace.sink import install_record_sink, uninstall_record_sink
 from vectapilot_api.trace.types import TraceSink, discard
+from vectapilot_api.trace.writer import TraceStore, TraceWriter, open_trace_store
 from vectapilot_api.ui.pages import load_ui
 from vectapilot_api.ui.pages import router as pages_router
 from vectapilot_api.widget.config import (
@@ -150,14 +154,34 @@ def build_action_services(
 MATCHER_SEAM_REFUSED: Final = "create_app's matcher seam is for tests only (local, test and ci)"
 
 
-def trace_sink(settings: Settings) -> TraceSink:
-    """The sink `TraceRoot` hands each finished trace to while `trace_store` is "on" (M9 PR 1, P2).
+def trace_sink(settings: Settings, counts: TraceCounts) -> TraceSink:
+    """The sink `TraceRoot` hands each finished trace to while `trace_store` is "on" (M9 PR 1, P2):
+    the writer (PR 2, D2 (a)), whose bounded queue the app's lifespan drains on its own engine
+    (`trace_store_for`). Embedding cost is priced from the embeddings catalog at write time (O10).
 
-    PR 1 has no store yet, so it is the no-op sink, as with "off"; PR 2 returns the writer's
-    bounded queue here. Tests replace this function to read the traces from memory (the
-    never-record canary and the trace-on replays of M3's answer path), as `test_fastapi_telemetry`
-    replaces the process-wide providers: `create_app` grows no test-only argument."""
-    return discard
+    Tests replace this function to read the traces from memory (the never-record canary and the
+    trace-on replays of M3's answer path), as `test_fastapi_telemetry` replaces the process-wide
+    providers: `create_app` grows no test-only argument. A sink that is not a `TraceWriter` gets no
+    lifespan task."""
+    return TraceWriter(
+        counts=counts,
+        prices=catalog_prices(load_embedding_catalog()),
+        queue_size=settings.trace_queue_size,
+        flush_rows=settings.trace_flush_rows,
+        flush_seconds=settings.trace_flush_seconds,
+        write_timeout_s=settings.trace_write_timeout_seconds,
+        business_level=settings.environment in HEADER_ENVIRONMENTS,
+    )
+
+
+def trace_store_for(settings: Settings) -> TraceStore:
+    """The writer's store, on its own one-connection engine of the app role (M9 PR 2, zara Z1):
+    never the app's shared engine. The DSN is unwrapped only here, straight into the engine.
+    Tests replace this function with a store in memory (a hung or failing one included)."""
+    return open_trace_store(
+        str(settings.database_url.get_secret_value()),
+        statement_timeout_s=settings.trace_write_timeout_seconds,
+    )
 
 
 def _agent_gateway(
@@ -257,6 +281,7 @@ def create_app(
         raise ValueError(MATCHER_SEAM_REFUSED)
     guarded = settings.guard_routes == "on"
     answer_guarded = settings.guard_answer == "on"
+    tracing = settings.trace_store == "on"
     screen_matcher: Matcher = match_terms if matcher is None else matcher
     # E11 (M6 PR 3): the extraction route's model is the fake provider, never one Settings name.
     if extraction_provider is not None and not isinstance(extraction_provider, FakeProvider):
@@ -600,10 +625,29 @@ def create_app(
             )
             try:
                 require_uncached(app.state.gateways, cacheable=frozenset())
+                # M9 PR 2 (D2 (a), D3 (a), O3): the record sink, and the writer on its own engine,
+                # last, so a startup that failed above leaves neither behind.
+                writer: TraceWriter | None = app.state.trace_writer
+                store = None if writer is None else trace_store_for(settings)
+                if writer is not None and store is not None:
+                    await writer.start(store)
+                if tracing:
+                    install_record_sink()
                 logger.info(
                     "startup", extra={"environment": settings.environment, "version": __version__}
                 )
-                yield
+                try:
+                    yield
+                finally:
+                    # zara 5 (review of PR 2): even when the app's shutdown is cut short, the sink
+                    # is detached, the writer stopped and its engine disposed.
+                    if tracing:
+                        uninstall_record_sink()
+                    if writer is not None and store is not None:
+                        try:
+                            await writer.stop()
+                        finally:
+                            await store.aclose()
             finally:
                 if app.state.response_cache is not None:
                     await app.state.response_cache.aclose()
@@ -652,10 +696,13 @@ def create_app(
     # M9 PR 1 (ADR 0020, O3, O7, O8, P7): the root span of every request but the probes, inside
     # `RequestScope` (added first, so it runs after it). It never changes a message, and with
     # `trace_store = "off"` it hands every trace to the no-op sink (P2).
+    # M9 PR 2: with "on", the record sink and the writer (`trace_sink`), started by the lifespan.
     app.state.trace_counts = TraceCounts()
+    sink = trace_sink(settings, app.state.trace_counts) if tracing else discard
+    app.state.trace_writer = sink if isinstance(sink, TraceWriter) else None
     app.add_middleware(
         TraceRoot,
-        sink=trace_sink(settings) if settings.trace_store == "on" else discard,
+        sink=sink,
         counts=app.state.trace_counts,
         cap=settings.trace_buffer_cap,
     )

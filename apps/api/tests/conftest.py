@@ -110,6 +110,11 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     "cache_ttl_seconds": 86_400,
     "cache_timeout_seconds": 0.1,
     "cache_namespace_version": 1,
+    # M9 PR 2 (P3): the defaults; writer tests pass their own.
+    "trace_queue_size": 1_000,
+    "trace_flush_rows": 100,
+    "trace_flush_seconds": 1.0,
+    "trace_write_timeout_seconds": 2.0,
 }
 """Every Settings field, explicitly (a test checks none is missing): none comes from the shell."""
 

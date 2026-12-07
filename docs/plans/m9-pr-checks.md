@@ -347,9 +347,10 @@ and refused for health types). Each keeps its conditions below for the milestone
   `cost_complete = false`), with the same formula as `evalrun/budget.py:106` (`embedding_usd`,
   reused without moving it inside the window) so M9 and M2/M3 costs agree, the free allowance
   never applied, the per-million price and its checked date stored with the row (ananya B4).
-  `token_estimate` is an upper bound, not an estimate: rows without `reported_tokens` are
-  reported beside the total as "+ up to $X, k rows, upper bound", never inside it, and a failed
-  call with no response counts as possibly billed only where the gateway's rule says so. Any
+  `token_estimate` is an upper bound, not an estimate: rows that may have been billed (retried
+  attempts, or no response after an attempt the gateway's rule calls possibly billed; amended
+  2026-12-07, PR 2's review, noah F1) are reported beside the total as "+ up to $X, k rows, upper
+  bound", never inside it, and are `cost_complete = false`. Any
   `cost_complete = false` row, or any dropped batch in the window, makes a total a lower bound
   ("k of n"). Cache hits and budget refusals are $0 and counted. KB ingest and reindex embedding
   cost has no session: it is its own business-level "KB" line (ananya C2). The `guard` record's
@@ -424,6 +425,8 @@ and refused for health types). Each keeps its conditions below for the milestone
 
 ## Out of scope, and playbook deviations
 - **Not in M9** [proposal]:
+  - per-business retention values (D4 (a)): every business takes D4's defaults through
+    `RetentionFor` until M10's configuration work (decided 2026-12-07, a deviation);
   - an OTLP exporter, a hosted tracing backend, the W3C `traceresponse` header (D15; Q4b);
   - an external error tracker (D14; candidate for M10). Its conditions are recorded now (zara
     Z14): frame locals off, request bodies off, default PII capture off, exception messages
@@ -817,6 +820,170 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 - **Window:** additive migration, no fenced path; may merge. After `make up`, then `make
   migrate` (CLAUDE.md), then `make mcp-test-integration` (leo 12), and the local database back
   to 0005 after integration runs.
+- **Built (2026-12-07, diego; for noah's, zara's and leo's review).** Branch `m9/trace-store`
+  from `main` at 350a97d.
+  - **Migration 0012** (`0012_trace_store.py`, the next free number, P6): `trace_spans` (O1's
+    columns plus `seq`, `approximate`, `retention_days`, `created_at`, STORED `expires_at`; PK
+    `(business_id, trace_id, span_id)`; one root per trace, a partial unique index; indexes
+    `(business_id, started_at)`, `(business_id, session_id) WHERE session_id IS NOT NULL`,
+    `(business_id, expires_at)`; the session a composite key into `sessions`; `attrs` a JSON
+    object whose keys the CHECK holds to `SpanAttrs`' list), `embedding_calls`
+    (`EmbeddingCallRecord`'s fields, `cost_usd`, `cost_complete`, `usd_per_million_tokens`,
+    `price_checked`, retention; PK `(business_id, id)`; no trace id only for `kb-ingest` and
+    `kb-reindex`), `llm_calls` (retention, expiry, `(business_id, trace_id)` and
+    `(business_id, expires_at)`), `widget_turns` and `turn_feedback` (retention 90 as the column
+    default, expiry; a rating hidden with its turn). ENABLE and FORCE RLS and `business_isolation`
+    on the new tables; a restrictive `hidden_at_expiry` SELECT policy for the app role on all
+    five; app role `SELECT` plus `INSERT` on named columns (never an id, `created_at` or
+    `expires_at`); no `UPDATE`, `DELETE` or `TRUNCATE`. Defaults are D4's placeholders (spans 14
+    days, the rest 90).
+  - **The record sink** (`trace/sink.py`): one handler on the seven records' loggers
+    (`RECORD_LOGGERS`, read from the emitting modules by a test), installed by the lifespan when
+    `trace_store = on` and counted, so two apps share it and the last shutdown removes it; stdout's
+    gate and the re-validation, a copy appended, the `LogRecord` never touched (stdout
+    byte-identical: a test per record kind and one over the root handler); `handleError` silent.
+  - **The rows** (`trace/rows.py`, pure): the record → duration field → span name table
+    (`DURATION_FIELDS`, a test per kind), closed fields only (`RECORD_FIELDS`), statuses from closed
+    fields, embedding cost by the answering model with `evalrun/budget.py`'s own `embedding_usd`.
+  - **The writer** (`trace/writer.py`): the bounded queue, the lifespan task, one transaction per
+    business, `asyncio.timeout` plus a transaction-local `statement_timeout`; its own engine
+    (`create_api_engine(url, pool_size=1, max_overflow=0)`); drops counted and logged by the task as
+    `trace_dropped` (`queue_full`, `write_failed`, `write_timeout`, `writer_not_running`,
+    `record_rejected`); a stop writes what the task was gathering, then a final flush bounded by
+    one write's bound. New settings (P3): `trace_queue_size` 1,000, `trace_flush_rows` 100,
+    `trace_flush_seconds` 1, `trace_write_timeout_seconds` 2.
+  - **KB ingest (decided (b))**: a request without a trace id whose every record is a KB embedding
+    call hands the sink `BusinessRecords` (middleware), stored as `embedding_calls` rows with no
+    trace id and no span, and only where the header seam exists (local, test, ci).
+  - **The purge** (`trace/purge.py`, `trace/cli.py`): `uv run python -m vectapilot_api.trace purge
+    --business <id> [--dry-run]`, owner, local/test/ci, one transaction; the closed list
+    `trace_spans`, `llm_calls`, `embedding_calls`, `turn_feedback` (and ratings of expired
+    turns), `widget_turns`, then `extraction.purge.purge_expired` and
+    `staff.purge.purge_expired_handoffs`; never `tool_audit` or `pending_actions` (D22 (a)). A dry
+    run sends the same statements and rolls back. **Runbook (P4): weekly, by hand, while the stack
+    is local.**
+  - **Tests:** `tests/trace/test_sink.py`, `test_rows.py`, `test_writer.py`, `test_fail_open.py`
+    (the widget route with the writer hung and its queue full, every write refused, a dead task, a
+    raising sink: responses identical to tracing off, every urgent hand-off stored),
+    `test_purge.py`, `test_middleware.py` (business-level), `test_canary.py` (the never-record
+    canary over the writer's rows, every route and kind); `test_types.py` and `test_app.py`
+    updated. Integration, written and only collected here: `tests/trace/test_store_db.py`
+    (rows under RLS, a write for another business refused, zara Z1 against Postgres),
+    `tests/test_migrations.py` (0012's round trip, columns, grants, policies, expiry, CHECKs; 0008
+    and 0009's tests step through 0012), `tests/test_rls.py` (the grant set, `llm_calls`' policy
+    and columns), `tests/canary/test_leakage.py` (catalog and keys, the shared span bait, the
+    purge as the owner and its red proof per statement).
+  - **[proposal]s, for review:** (1) `llm_calls`' table-wide `INSERT` (0002) narrowed to named
+    columns, so the database's clock decides its expiry (leo); (2) the session on the root row
+    only; (3) an embedding call with no response is $0 and complete when the requested model is
+    priced, its price kept for PR 4's upper-bound line (noah); (4) a `(business_id, expires_at)`
+    index on each table for the purge; (5) `attrs` keys held to the allow-list by a CHECK; (6) the
+    rows' retention per business through `RetentionFor`, filled with D4's defaults for every
+    business until a source is decided (open question); (7) `trace/cli.py` is the one module of
+    `trace/` the format fence exempts (it prints counts and fixed text, and imports `purge` only,
+    a test; zara).
+  - **Not in this PR:** a canary read path for the new tables beyond the whole-table SQL one: a
+    read path is production code with its own business clause, also run on the owner's connection
+    (`tests/test_canary_checks.py`), and PR 2 has no reader; PR 4's reader brings one. Until then
+    the SQL path, the catalog and key checks, the shared trace and span ids test and the purge's
+    red proofs cover them. The H1/H2 scaffolds (PR 4's, on `m9/ops-report`); the measured, labelled
+    plumbing (the sink's added time, table sizes before and after a seeded run and a purge plus
+    `VACUUM`, `du`/`df` around it) needs `make up` and is the lead's (O12's disk gate first).
+- **Review round 1 (2026-12-07; noah-evals rows and cost columns, zara-safety the canary and purge,
+  leo-agents the grants, a 15-mutant pass by noah-evals; applied by diego):**
+  - **Honest embedding cost** (noah F1, amends proposal 3): a call that may have been billed more
+    than it reports is `cost_complete` false whatever its price: `retries > 0`, or no
+    `reported_tokens` after at least one attempt that ended `deadline_exceeded`, `cancelled`,
+    `transient_exhausted`, `provider_error` or `internal_error` (`rows.MAYBE_BILLED_OUTCOMES`, the
+    gateway's own rule). A call refused outright (one attempt, `auth_failed` and the like) stays
+    complete at $0. O10's wording is amended to match ("rows that may have been billed"); H1's
+    rule 5 and PR 4's reader change with it (below).
+  - **Every drop logged** (noah F2 (a)): the writer task logs what `TraceCounts` gained since its
+    last lines, the middleware's drops included, as `trace_dropped` (`reason`, `count`, `unit`:
+    noah F7 replaced `traces`, which mixed units) and `trace_untraced` (`reason`, `route`
+    template, `count`); after each batch, after `trace_flush_seconds` with nothing queued, and at
+    the stop. **Root complete only when complete** (F2 (b)): a record refused at rows time is added
+    to its root's `records_dropped`.
+  - **Drops stored per business** (F2 (c), [proposal, needs shesha], applied as recommended):
+    a `trace_drops` table in 0012 (`business_id`, a closed `reason` from `trace.types.StoredDrop`,
+    `count`, `first_at`, `last_at`, retention 90 and expiry; RLS forced, `business_isolation`,
+    the restrictive expiry policy, app `SELECT` plus `INSERT` on named columns; in the purge's
+    closed list). The writer keeps per business what it lost (queue full, writer not running,
+    write failed, write timed out, a KB request's lost records, `BusinessRecords.records_dropped`
+    now carried by the middleware) and writes it in that business's next transaction; after a
+    refused write (not a timeout) one more transaction carries the drops alone, and the stop
+    writes what is left. A drop whose business is unknown stays in the log only. PR 4 reads it
+    under RLS, marks that business's totals lower bounds, and reconciles `widget_turns` rows that
+    have no root ("k of m stored turns without a trace").
+  - **Frozen CHECKs** (noah F4): every list CHECK in 0012 is named (`LIST_CHECKS`), the migration
+    says each list is frozen once merged, the unit test compares the code with
+    `LATEST_TRACE_CHECKS` ("add a migration, never edit 0012"), and an integration test reads each
+    named CHECK back from the database at head.
+  - **`attrs` value shapes** (zara 2, extends proposal 5): every string value an id or code
+    (`^[A-Za-z0-9_./{}:~-]{1,128}$`), no array, the only object `durations_ms` (check-code keys,
+    numbers 0 to one day), the whole at most 4,096 bytes. The largest object `SpanAttrs` allows
+    (every key at its longest) is 2,018 bytes, measured; a Python mirror of the CHECKs passes it and
+    every span the writer makes from the sample records, and refuses each red case the
+    integration test sends.
+  - **[proposal] leo, applied, needs shesha:** `llm_calls` gets 0012's CHECKs on its trace id's
+    shape and its closed outcome (the table is empty; defence in depth).
+  - **Tests and fences:** the Z1 Postgres test now hangs a real span insert holding the session's
+    foreign-key locks, on `open_trace_store`'s own engine, and stores the hand-off for that session
+    (zara 3); `trace_store_for` runs once through the lifespan (zara 4); the stop waits for its task
+    at most one write's bound and its tail runs in `finally`, and the lifespan's trace shutdown
+    too (zara 5, mutation 7); the bait `llm_call` sits on the shared trace id and the shared-ids
+    test reads `llm_calls` and `embedding_calls` by it (zara 6); the rows canary checks that rows
+    were written exactly when the writer was handed something (zara 7: 12 of the 111 cases,
+    measured); the `widget_turns` red proof deletes b's expired rating first and no longer
+    accepts a foreign-key error (zara 1, leo 4); 42501 at run time for every write the app role
+    must never make (leo 1); a rating hidden with its expired turn, and an expired `llm_calls`
+    row, on real rows (leo 2); only the app role holds any privilege on the five tables (leo 3);
+    the docstrings say a row can never be inserted already expired, nor expire past 90 days
+    (leo 5); `vectapilot_api.trace.writer` and `.sink` never load in the MCP process (leo,
+    optional).
+  - **Mutation probes:** the six survivors die (S2 the rejected line never mutated, W2 the header
+    seam per environment, W7 the transaction-local bound pinned plus an integration probe, P2 no
+    top-level `OR` in a purge statement, G1 named-column inserts only, G2 restrictive expiry
+    policies), and W5/W6 now fail at a 5 s bound instead of hanging. 39 mutants in all (the six,
+    W5, W6, mutation 7, zara 5 and 29 of this round's own code): 39 killed, each file restored
+    byte-identical (sha256).
+  - **Moved on:** noah F3 (windows past span retention; business-level lines by the call rows'
+    own `created_at`) and F5 (`price_per_mtok` renamed to `usd_per_million_tokens`, with F1's
+    `attempts` and `retries`) to PR 4; H1's rule 5 before shesha starts: a maybe-billed row adds
+    `embedding_usd(billable attempts × token_estimate, price)` to the upper-bound line, the
+    billable attempts `attempts` when nothing was reported and `retries` otherwise. F6 (the
+    guard's `settled_micro_usd` at least the traced LLM cost) to PR 4 as a fixture test over
+    captured `guard` lines and the writer's `llm_calls` rows, vacuous today (fake provider, $0,
+    every turn hands off), and said so. F8 (`embedding_usd` into `embeddings/`) to PR 8a. Known
+    gap (noah, Q1/Q2): D4 (a)'s "per business" holds for spans, calls and drops only; turns and
+    ratings take the column default until the retention source is decided.
+  - **Open, for shesha:** F2 (c) the table (applied) or amend ADR 0020 §6 instead; leo's
+    `llm_calls` CHECKs (applied); open question 10 (noah recommends "no": 90 days suffices if M11
+    commits its aggregates within 90 days of a window's first turn and nobody purges across an
+    open M11 window); which PR carries the H1/H2 scaffolds (recommended: PR 4, as planned; they
+    sit untracked on `m9/ops-report`).
+  - **For the lead:** rebase onto `main` (636910b, #99 touched `test_leakage.py`,
+    `read_paths.py`, `test_canary_checks.py` and this plan) before `RUN_INTEGRATION=1`; then
+    `make mcp-test-integration`, and the database back to 0005.
+- **Lead's verification (2026-12-07):** `main` (4785031, #99 and #100) brought in with the
+  stash/fast-forward/pop recipe; `main.py` and `tests/conftest.py` conflicted additively (both
+  sides kept). Git merged the lifespan without a conflict but with two `yield`s (PR 7's cache
+  store and this PR's writer); rewritten by hand so the writer and sink start inside the cache
+  store's `try`, after `require_uncached`, and stop before the store closes. The first
+  `RUN_INTEGRATION=1` run found `trace_spans_attrs_values`' JSON path one `)` too long (0012 did
+  not upgrade); fixed, and checked in Postgres against a valid value, a space, an array, an
+  object and a 129-character string. PR 4's index proposals (diego 2 and 6) applied in 0012 with
+  their drops: `widget_turns (business_id, created_at)`, `tool_audit (business_id, trace_id)
+  WHERE phase = 'confirm'`, `pending_actions (business_id, confirm_trace_id) WHERE
+  confirm_trace_id IS NOT NULL`, and `trace_spans_business_started` partial on roots.
+- **Decided 2026-12-07 (shesha, PR 2's and PR 4's review questions, each as recommended):**
+  `trace_drops` is kept (F2 (c) (a)); retention comes from D4's defaults for every business
+  through `RetentionFor` until M10 (a deviation from D4 (a)'s "per business", recorded under
+  "Out of scope"); open question 10 is answered "no change" on noah's condition (below); leo's
+  `llm_calls` CHECKs are kept; the H1/H2 scaffolds ship in PR 4 with H1's rule 5 for maybe-billed
+  rows; a business's `admin` never sees the models answered or the catalog versions (open
+  question 11); the report's 30 s per statement, 300 s per run and 50,000 rows stay proposals,
+  not measurements.
 
 ## PR 3 — `m9/edge-spans` (diego; leo reviews the tool and confirm wrappers, zara the turn and guard spans, noah the tree) · M · after PR 2
 - Spans by wrapping (O4), each built only in `create_app` and only when `trace_store = on`:
@@ -1633,8 +1800,9 @@ decided item (none is decided yet).
    required. Decide it with M8 close-out step 7? **Answered: yes, decided with M8's close-out
    step 7.**
 10. **For noah, via shesha** (zara Z16): does M11's wrong-answer rate need any `widget_turns` or
-    `turn_feedback` row older than D4's 90 days? **Still open, for noah** (D4's defaults are
-    placeholders until answered).
+    `turn_feedback` row older than D4's 90 days? **Answered 2026-12-07 (shesha, as noah
+    recommends): no change, on the condition that M11 commits its aggregates within 90 days of a
+    window's first turn and nobody runs the purge across an open M11 window.**
 
 ## Decided 2026-12-01 (shesha)
 Every decision as recommended ("Accept all"). "Decisions for shesha" above keeps the options and
