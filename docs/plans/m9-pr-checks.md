@@ -967,6 +967,77 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 - **Tests:** the Z5 scenario from M8's plan fails today and passes after; no announcement is
   doubled; axe and keyboard as in M8.
 - **Window:** M8 modules only; may merge.
+- **The shape [proposal, diego, built 2026-12-01 for zara's review and shesha's yes]:**
+  - **API:** `QueuePageResponse.ahead_marks: list[{id, count ≥ 1, rank 0|1}]`, at most
+    `AHEAD_MAX` = `PAGE_MAX` = 100 [proposal]: the marks of exactly the rows `urgent_open` and
+    `unscreened_open` count (unresolved, not expired, urgent or unscreened below urgent), in the
+    queue's order, whatever the cursor and both filters. One new statement,
+    `staff.handoffs.AHEAD_MARKS`, with its own business clause and `expires_at > now()`, read
+    after both counts in the same `REPEATABLE READ READ ONLY` snapshot as the page, so the marks
+    are exactly the counted rows (up to 100). Ids and numbers only, of items no filter hides;
+    never text. Each mark's rank comes from `queue_rank` (a mark of rank 2 or 3 is a bug: raised).
+    About 6 KB at 100 marks on the 10 s poll. No migration, no new setting, no package.
+  - **Why a list and not one "newest" marker** (the M8 docstring's example): a single
+    `coalesce(raised_at, created_at)` marker misses a merge (S17 bumps `count` without a
+    timestamp), misses an unscreened arrival when an urgent one arrives in the same interval, and
+    can be skipped when two writers commit out of `now()` order. The (id, count) set read in one
+    snapshot has none of these gaps up to the cap; the dashboard already keys page 1 that way.
+  - **Dashboard:** a mark is keyed as a page-1 item is, (id, count). An unseen mark is news of its
+    rank's kind on any page (a Load more answer with one drops its page and reads page 1, as a
+    count rise does); keys are committed as seen only when their page is applied, so the news is
+    announced once by the page-1 read, up to the cap. When the news is known only by a mark that
+    the reloaded page 1 does not show, the alert adds how many and where: "An unscreened one is
+    past the first page: use Load more hand-offs to reach it." ("2 unscreened ones are …", "An
+    urgent one and an unscreened one are … reach them.") and the same is a visible note beside
+    "Load more hand-offs" (not live; it describes the button) until a page shows the item or its
+    mark leaves the marks [proposal: fixed words within `ANNOUNCEMENT_ALPHABET`; review round].
+  - **What remains (`known_gap`, review round):** past 100 marks (more than 100 urgent and
+    unscreened hand-offs not resolved) the rest are checked by the counts and page 1, as in M8:
+    beyond the cap a resolve and an arrival together are **missed** until a count moves, and an
+    item first counted beyond the cap is **announced a second time** when it enters the marks
+    (an older one resolved). Every unseen mark reloads from page 1, so with more than 50 such
+    hand-offs and customers writing often a member reading page 2 is taken back and a Load more
+    answer in flight is dropped (before PR 6b only page-1 merges did this). The sticky and change
+    markers stay M10's (D21 (a)).
+  - **Built (2026-12-01, worktree `m9/queue-marker`, not committed):** fixtures `queue:z5-before`,
+    `z5-after`, `z5-second-page` and `ahead_marks` on every queue page; the fixture guard checks
+    the marks against both counts, the page's items, the order and distinct ids (9 new red
+    proofs; `MIN_CASES` 94). The count red proof in `tests/canary/test_leakage.py` covers
+    `AHEAD_MARKS` (2 marks per business, 4 without the clause on the owner's connection) and
+    `tests/canary/test_staff_routes.py` gains the Z5 scenario against Postgres; both are
+    integration tests, run by the lead. The Z5 unit test and the Z5 browser test each failed on
+    the pre-change dashboard (the alert `""`) and pass after.
+  - **Review round (2026-12-01, zara and sofia read-only, noah's mutation pass: 21 mutants, 20
+    killed, W6 survived, W10 equivalent; then diego).** Applied, none rejected:
+    (1) sofia (major): Z5 was closed for screen readers only; a visible, non-live note beside
+    "Load more hand-offs" (`#vp-past-first-page`, its `aria-describedby`) now says the same,
+    kept across a filter change and until a page shows the item or its mark leaves the marks
+    (`QueueState.pastFirstPage`, (id, count) keys and ranks, never text) [shesha: in PR 6b, as
+    recommended, or M10]. (2) zara and sofia: the words counted and indefinite ("an urgent
+    one", "2 unscreened ones", never "the one", since other news of that kind may be on page 1)
+    and the button's own name, "Load more hand-offs" (WCAG 2.5.3) [shesha: the words].
+    (3) zara: the two gaps past the cap and the Load more held back under load are written as
+    known gaps in the controller, the README and above, not "never lost or doubled" [shesha:
+    accept, or raise `AHEAD_MAX`; keeping pages under load would reverse M8's reload policy].
+    (4) zara: the `ahead_marks` description uses `AHEAD_MAX`; the business-clause test scans
+    every `TextClause` in `staff.handoffs` with a positive control. (5) sofia: a second Z5
+    browser test drives the dropped Load more by keyboard (alert once, the page not added, focus
+    on the button, axe at both states, then reached with no second alert). (6) sofia: the
+    fixture guard refuses a mark of a resolved item on the page (red proof) and checks
+    `types.ts` `AHEAD_MAX` against the API's (red proof); the parser refuses more than
+    `AHEAD_MAX` marks or a hand-off marked twice. (7) noah: his two probes, reworded, kill W6.
+    Mutation probes after the fixes, each restored byte-identical (SHA-256): W6′ and W12′
+    killed; 19 new ones on the note (marks or shown ignored, either filter dropping it, the
+    two-page poll keeping it, the poll or Load more not adding it), the words ("the", "is" for
+    many, the button's name), the parser bounds (101, 99, an id twice), the guard (a resolved
+    mark, `AHEAD_MAX` drift, an empty statement scan) and the view (note not rendered, button
+    not described, keys committed before the drop in the browser) all killed; the status-filter
+    probe first survived and is killed by a test added for it.
+- **Decided 2026-12-07 (shesha, PR 6b's review questions, each as recommended):** Q-A (a) the
+  visible note beside "Load more hand-offs" stays in PR 6b, and a member's own reload does not
+  clear it; Q-B (a) the alert's words as built (counts per kind, "an … one", the exact button
+  name); Q-C (a) the cap of 100 marks and the dropped "Load more" answer under load stay recorded
+  `known_gap`s.
 
 ## PR 7 — `m9/cache-store` (diego; zara reviews isolation and health exclusion, leo the never-cache list, noah the harness pins, sofia compose and CI) · M · after D10, D11 · independent of PR 1–6
 - `vectapilot_api/cache/`: a `ResponseCache` store over redis-py mapping the gateway's key to

@@ -21,7 +21,11 @@ from vectapilot_api.intents.policy import Priority
 from vectapilot_api.intents.taxonomy import Intent
 from vectapilot_api.staff.actions import ActionState, ActionView
 from vectapilot_api.staff.handoffs import (
+    AHEAD_MAX,
     REPLY_MAX,
+    UNSCREENED_RANK,
+    URGENT_RANK,
+    AheadMark,
     DetailRow,
     QueueRow,
     StaffLabel,
@@ -101,10 +105,28 @@ class QueueItem(_Closed):
         )
 
 
+class AheadMarkItem(_Closed):
+    """One unresolved urgent or unscreened hand-off as the dashboard keys it (M9 PR 6b): ids and
+    numbers only, never text."""
+
+    id: UUID
+    count: int = Field(ge=1)
+    rank: int = Field(
+        ge=URGENT_RANK,
+        le=UNSCREENED_RANK,
+        description="0 urgent, 1 unscreened below urgent (the queue's rank)",
+    )
+
+    @classmethod
+    def of(cls, mark: AheadMark) -> "AheadMarkItem":
+        return cls(id=mark.id, count=mark.count, rank=mark.rank)
+
+
 class QueuePageResponse(_Closed):
-    """200 of `GET /v1/staff/handoffs`: one page, the cursor of the next (None: the last), and
-    the business's unresolved urgent items and unscreened items below urgent (paging can miss one
-    raised or created meanwhile)."""
+    """200 of `GET /v1/staff/handoffs`: one page, the cursor of the next (None: the last), the
+    business's unresolved urgent items and unscreened items below urgent (paging can miss one
+    raised or created meanwhile), and the marks of those items (M9 PR 6b: a resolve and an
+    arrival leave both counts equal)."""
 
     items: list[QueueItem]
     next_cursor: str | None
@@ -122,6 +144,15 @@ class QueuePageResponse(_Closed):
             " the safety screen may not have read (each reads 'treat as a possible emergency'),"
             " whatever the cursor and filters; an urgent one is counted in urgent_open only:"
             " reload from the first page when it rises"
+        ),
+    )
+    ahead_marks: list[AheadMarkItem] = Field(
+        max_length=AHEAD_MAX,
+        description=(
+            "the (id, count, rank) of every item urgent_open and unscreened_open count, in the"
+            f" queue's order, up to {AHEAD_MAX}, whatever the cursor and filters, read in the same"
+            " snapshot: a mark whose (id, count) was not seen is a new or updated urgent or"
+            " unscreened hand-off, wherever it is in the queue"
         ),
     )
 

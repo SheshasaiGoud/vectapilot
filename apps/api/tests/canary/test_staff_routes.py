@@ -28,6 +28,10 @@ by `tests.canary.widget.served_widgets`:
   beside it, and a raise out of rank 1 (to `safety`) lowers the count; S17 never overwrites an
   unscreened row with a screened one at equal priority (zara's and noah's reviews of
   `m8/staff-unscreened`); neither count takes an expired row, on either role's connection.
+- **The marks (M9 PR 6b, Z5):** with page 1 all urgent, an unscreened item beyond it resolved
+  while another arrives leaves both counts and page 1 as they were; `ahead_marks` shows the
+  arrival, holds exactly the counted rows in the queue's order under any filter, and only the
+  business's own.
 - **A stale resolve (zara's PR 3 review):** a resolve sent with the `count` read before S17
   raised the claimed row to an urgent `safety` row is 409 `handoff_changed` and changes nothing.
 - **The label rule both ways:** a decision row a turn made needs a label (422 without, 200 with),
@@ -860,6 +864,46 @@ async def test_an_unscreened_item_created_or_raised_behind_the_cursor_is_counted
         str(normal[2]),
     ]
     assert (whole["urgent_open"], whole["unscreened_open"]) == (1, 1)
+
+
+async def test_z5_a_resolve_and_an_arrival_beyond_page_1_change_the_marks_not_the_counts(
+    planted: tuple[Planted, Planted], app_engine: AsyncEngine
+) -> None:
+    # M9 PR 6b (M8's known limit Z5): page 1 is all urgent (the bait and one more, `limit=2`);
+    # an unscreened item beyond it is resolved while another arrives. Both counts and page 1 read
+    # the same before and after: only the marks show the new (id, count). They are exactly the
+    # rows the counts count, in the queue's order, whatever the filters, and b's never.
+    a, b = planted
+    urgent = await new_handoff(app_engine, a.business_id, priority="urgent", reason="safety")
+    gone = await new_handoff(app_engine, a.business_id, priority="high", reason="guard_error")
+    await new_handoff(app_engine, a.business_id, priority="normal", reason="customer_asked")
+    await new_handoff(app_engine, b.business_id, priority="high", reason="guard_error")
+    with served_widgets([a.business_id, b.business_id]) as client:
+        before = queue(client, staff(a), limit="2").json()
+        assert claim(client, staff(a), gone).status_code == 200
+        assert resolve(client, staff(a), gone, {}).status_code == 200  # a system row: no label
+        arrived = await new_handoff(
+            app_engine, a.business_id, priority="high", reason="guard_error"
+        )
+        after = queue(client, staff(a), limit="2").json()
+        filtered = queue(client, staff(a), limit="1", status="resolved", system="false").json()
+        theirs = queue(client, staff(b)).json()
+
+    page_one = [str(BAIT_HANDOFF_ID), str(urgent)]
+    assert [item["id"] for item in before["items"]] == page_one
+    assert [item["id"] for item in after["items"]] == page_one  # page 1 as it was
+    assert (before["urgent_open"], before["unscreened_open"]) == (2, 1)
+    assert (after["urgent_open"], after["unscreened_open"]) == (2, 1)  # the counts as they were
+    urgent_marks = [
+        {"id": str(BAIT_HANDOFF_ID), "count": 1, "rank": 0},
+        {"id": str(urgent), "count": 1, "rank": 0},
+    ]
+    assert before["ahead_marks"] == [*urgent_marks, {"id": str(gone), "count": 1, "rank": 1}]
+    assert after["ahead_marks"] == [*urgent_marks, {"id": str(arrived), "count": 1, "rank": 1}]
+    assert filtered["ahead_marks"] == after["ahead_marks"]  # whatever the cursor and filters
+    assert [mark["id"] for mark in theirs["ahead_marks"]] == [str(BAIT_HANDOFF_ID)] + [
+        item["id"] for item in theirs["items"] if item["reason"] == "guard_error"
+    ]  # b's own: the same bait id, and its own unscreened item
 
 
 async def test_s17_never_overwrites_an_unscreened_row_with_a_screened_one_at_equal_priority(

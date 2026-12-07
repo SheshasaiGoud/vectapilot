@@ -24,6 +24,7 @@ from tests.staff.rows import (
     action_row,
     detail_row,
     item_row,
+    mark_row,
     slot_row,
     state_row,
     unscreened_row,
@@ -38,6 +39,7 @@ from vectapilot_api.auth.http import UNKNOWN_KEY
 from vectapilot_api.auth.store import StaffRole, customer_ref_for
 from vectapilot_api.staff.actions import ACTIONS, SLOT
 from vectapilot_api.staff.handoffs import (
+    AHEAD_MARKS,
     CLAIM,
     DETAIL,
     GUARD_ERROR_NOTICE,
@@ -129,7 +131,15 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     normal = item_row(id=UUID(int=3))
     language = item_row(priority="high", reason="not_covered_language", id=UUID(int=4))
     database = served.script(
-        [staff_row()], [urgent, floor, normal, language], [urgent_row(2)], [unscreened_row(1)]
+        [staff_row()],
+        [urgent, floor, normal, language],
+        [urgent_row(2)],
+        [unscreened_row(1)],
+        [
+            mark_row(id=UUID(int=1), reason="guard_error"),
+            mark_row(id=UUID(int=2), reason="safety_floor_off"),
+            mark_row(id=UUID(int=4), priority="high", reason="not_covered_language"),
+        ],
     )
 
     response = served.client.get(QUEUE_PATH, headers=COOKIE)
@@ -138,7 +148,13 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     assert response.headers["cache-control"] == NO_STORE
     body = response.json()
     assert (body["next_cursor"], body["urgent_open"], body["unscreened_open"]) == (None, 2, 1)
-    assert set(body) == {"items", "next_cursor", "urgent_open", "unscreened_open"}
+    assert set(body) == {"items", "next_cursor", "urgent_open", "unscreened_open", "ahead_marks"}
+    # M9 PR 6b: ids and numbers of the counted items, in the queue's order; never text.
+    assert body["ahead_marks"] == [
+        {"id": str(UUID(int=1)), "count": 1, "rank": 0},
+        {"id": str(UUID(int=2)), "count": 1, "rank": 0},
+        {"id": str(UUID(int=4)), "count": 1, "rank": 1},
+    ]
     assert [set(item) for item in body["items"]] == [ITEM_KEYS] * 4
     first, second, third, fourth = body["items"]
     # Unscreened at any priority (zara): a possible emergency, never plain "system".
@@ -151,17 +167,22 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     assert (third["takes_label"], third["takes_reply"]) == (True, True)
     assert (first["takes_label"], first["takes_reply"]) == (False, False)
     assert database.opened == [BUSINESS, BUSINESS]  # the lookup, then the queue: the token's
-    # One snapshot for the page and both counts (shesha, 2026-11-30); the lookup is not one.
+    # One snapshot for the page, both counts and the marks (M9 PR 6b); the lookup is not one.
     assert database.snapshots == [False, True]
-    # One transaction: the page, then both counts (shesha, 2026-11-30: unscreened below urgent).
-    assert statements(served)[1:] == [QUEUE.text, URGENT_OPEN.text, UNSCREENED_OPEN.text]
+    # One transaction: the page, both counts (shesha, 2026-11-30), then the marks (M9 PR 6b).
+    assert statements(served)[1:] == [
+        QUEUE.text,
+        URGENT_OPEN.text,
+        UNSCREENED_OPEN.text,
+        AHEAD_MARKS.text,
+    ]
 
 
 def test_a_full_page_gives_the_next_cursor_and_the_filters_reach_the_query(
     served: Served,
 ) -> None:
     rows = [item_row(id=UUID(int=n), priority="high") for n in range(1, 4)]
-    database = served.script([staff_row()], rows, [urgent_row()], [unscreened_row()])
+    database = served.script([staff_row()], rows, [urgent_row()], [unscreened_row()], [])
     after = QueueCursor(1, CREATED, UUID(int=9)).encode()
 
     response = served.client.get(
@@ -263,10 +284,35 @@ def test_a_negative_count_is_no_queue_page(count: str) -> None:
         "next_cursor": None,
         "urgent_open": 0,
         "unscreened_open": 0,
+        "ahead_marks": [],
     }
     assert QueuePageResponse.model_validate(page).model_dump() == page
     with pytest.raises(ValidationError):
         QueuePageResponse.model_validate({**page, count: -1})
+
+
+@pytest.mark.parametrize(
+    "marks",
+    [
+        [{"id": str(UUID(int=n)), "count": 1, "rank": 0} for n in range(101)],
+        [{"id": str(HANDOFF_ID), "count": 1, "rank": 2}],
+        [{"id": str(HANDOFF_ID), "count": 0, "rank": 1}],
+        [{"id": str(HANDOFF_ID), "count": 1, "rank": 1, "reason": "guard_error"}],
+    ],
+    ids=["more than AHEAD_MAX", "rank 2", "count 0", "text in a mark"],
+)
+def test_marks_out_of_bounds_are_no_queue_page(marks: list[dict[str, object]]) -> None:
+    # M9 PR 6b: the bounds the dashboard's parser and the fixture guard rely on.
+    page: dict[str, object] = {
+        "items": [],
+        "next_cursor": None,
+        "urgent_open": 0,
+        "unscreened_open": 0,
+        "ahead_marks": marks[:100] if len(marks) > 100 else [],
+    }
+    QueuePageResponse.model_validate(page)
+    with pytest.raises(ValidationError):
+        QueuePageResponse.model_validate({**page, "ahead_marks": marks})
 
 
 # ── GET /v1/staff/handoffs/{id} ──────────────────────────────────────────────────────────────
@@ -642,7 +688,7 @@ def test_a_reviewer_on_every_admin_route_is_a_403_role_refused(served: Served) -
 
 @pytest.mark.parametrize("role", ["reviewer", "admin"])
 def test_a_reviewer_and_an_admin_may_work_the_queue(served: Served, role: str) -> None:
-    served.script([staff_row(role=role)], [], [urgent_row()], [unscreened_row()])
+    served.script([staff_row(role=role)], [], [urgent_row()], [unscreened_row()], [])
     response = served.client.get(QUEUE_PATH, headers=COOKIE)
     assert response.status_code == 200, response.text
 

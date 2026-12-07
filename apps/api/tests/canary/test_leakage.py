@@ -857,9 +857,16 @@ async def test_red_proof_a_review_statement_without_its_business_clause_is_caugh
     assert any(b.business_id in problem for problem in as_owner), as_owner
 
 
-COUNTS: Final = {"urgent_open": "URGENT_OPEN", "unscreened_open": "UNSCREENED_OPEN"}
+COUNTS: Final = {
+    "urgent_open": "URGENT_OPEN",
+    "unscreened_open": "UNSCREENED_OPEN",
+    "ahead_marks": "AHEAD_MARKS",
+}
 """Each count beside a queue page → its statement in `staff.handoffs`, each with its own business
-clause (shesha, 2026-11-30, for `UNSCREENED_OPEN`)."""
+clause (shesha, 2026-11-30, for `UNSCREENED_OPEN`; M9 PR 6b, for the marks: how many there are)."""
+OWN: Final = {"urgent_open": 1, "unscreened_open": 1, "ahead_marks": 2}
+"""Each count's positive control per business: its urgent bait, its planted unscreened item, and
+the marks of both."""
 
 
 @pytest.mark.parametrize("count", sorted(COUNTS))
@@ -888,10 +895,11 @@ async def test_red_proof_a_count_without_its_business_clause_counts_the_other_bu
     assert statement.count(STAFF_CLAUSE) == 1, f"{name}'s clause changed: update this proof"
     monkeypatch.setattr(staff_handoffs, name, text(statement.replace(STAFF_CLAUSE, "")))
 
-    assert scoped[0] == scoped[1] == 1  # the positive control: `a`'s one, as either role
-    assert await counted(fresh_engine) == scoped[0]  # RLS hides the missing clause...
-    assert await counted(owner_engine) == scoped[1] + 1  # ...the owner does not: `b`'s too
-    assert (await staff_open_counts(owner_engine, b.business_id))[count] == 2  # both, from b
+    own = OWN[count]
+    assert scoped[0] == scoped[1] == own  # the positive control: `a`'s own, as either role
+    assert await counted(fresh_engine) == own  # RLS hides the missing clause...
+    assert await counted(owner_engine) == 2 * own  # ...the owner does not: `b`'s too
+    assert (await staff_open_counts(owner_engine, b.business_id))[count] == 2 * own  # from b
 
 
 async def test_the_catalog_finds_the_review_table_with_forced_rls_and_its_keys_pair_the_business(
