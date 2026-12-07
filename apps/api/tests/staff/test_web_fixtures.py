@@ -20,7 +20,12 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   refuse, or a reply box on a row the widget never polls. A page's items are in the API's order
   (`queue_rank`: urgent, unscreened below urgent, high, normal; then `created_at`, then `id`); its
   `urgent_open` is at least its own unresolved urgent items and its `unscreened_open` at least its
-  own unresolved unscreened items below urgent; a cursor has the form the route gives.
+  own unresolved unscreened items below urgent; a cursor has the form the route gives. Its
+  `ahead_marks` (M9 PR 6b) are what one snapshot gives: rank 0 then rank 1, distinct ids,
+  exactly `urgent_open` of rank 0 and `unscreened_open` of rank 1 (up to `AHEAD_MAX`), none for
+  a resolved item on the page, and, while not cut, every unresolved item of rank 0 or 1 on the
+  page among them with its own `count` and rank, in the page's order. `AHEAD_MAX` in `types.ts`
+  is the API's.
 - **Decisions** (`staff.review`): a value exactly with `corrected`; a field's current decision is
   never `withdrawn` (a withdrawn field shows none).
 - **Error bodies**, mirrored here because the API builds them as plain JSON: `TypedError` is
@@ -103,7 +108,7 @@ ROUTES_TS: Final = WEB_DIR / "src" / "staff" / "api" / "routes.ts"
 # The fixtures this guard was written against (2026-11-30): a glob that finds fewer is a moved
 # folder or a deleted file, never a silent pass.
 MIN_FILES: Final = 10
-MIN_CASES: Final = 91
+MIN_CASES: Final = 94
 
 
 class _Closed(BaseModel):
@@ -287,6 +292,32 @@ def _check_page(case: Mapping[str, Any], method: str, path: str) -> None:
     if page.next_cursor is not None:
         assert re.fullmatch(staff_handoffs.CURSOR_PATTERN, page.next_cursor), "queue cursor form"
         staff_handoffs.QueueCursor.parse(page.next_cursor)
+    _check_marks(page)
+
+
+def _check_marks(page: QueuePageResponse) -> None:
+    """The marks one snapshot gives beside this page (module docstring)."""
+    marks = page.ahead_marks
+    ranks = [mark.rank for mark in marks]
+    assert ranks == sorted(ranks), "the marks are in the queue's order: rank 0, then rank 1"
+    assert len({mark.id for mark in marks}) == len(marks), "one mark per hand-off"
+    resolved = {item.id for item in page.items if item.status.value == "resolved"}
+    assert not resolved & {mark.id for mark in marks}, "a resolved item has no mark"
+    urgent = min(staff_handoffs.AHEAD_MAX, page.urgent_open)
+    unscreened = min(staff_handoffs.AHEAD_MAX - urgent, page.unscreened_open)
+    assert ranks.count(staff_handoffs.URGENT_RANK) == urgent, "a mark per urgent_open"
+    assert ranks.count(staff_handoffs.UNSCREENED_RANK) == unscreened, "a mark per unscreened_open"
+    if len(marks) == staff_handoffs.AHEAD_MAX:
+        return  # cut: the page may show items past the last mark
+    ahead = [
+        (item.id, item.count, staff_handoffs.queue_rank(item.priority, item.reason))
+        for item in page.items
+        if item.status.value != "resolved"
+        and staff_handoffs.queue_rank(item.priority, item.reason) <= staff_handoffs.UNSCREENED_RANK
+    ]
+    shown = {item_id for item_id, _, _ in ahead}
+    keyed = [(mark.id, mark.count, mark.rank) for mark in marks if mark.id in shown]
+    assert keyed == ahead, "each page item of rank 0 or 1 is marked, with its count, in order"
 
 
 def _check_item(case: Mapping[str, Any], method: str, path: str) -> None:
@@ -462,6 +493,15 @@ def _field(index: int, key: str, value: object) -> Callable[[dict[str, Any]], No
     return lambda body: body["fields"][index].__setitem__(key, value)
 
 
+def _mark_resolved(body: dict[str, Any]) -> None:
+    """A mark for the page's resolved item, with the count raised to match (sofia's PR 6b
+    review): every other check still holds, so only the resolved-item check can refuse it."""
+    resolved = body["items"][2]
+    assert resolved["status"] == "resolved"
+    body["ahead_marks"].append({"id": resolved["id"], "count": resolved["count"], "rank": 1})
+    body["unscreened_open"] += 1
+
+
 BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     (
         "urgent guard_error shown as plain system",
@@ -499,6 +539,50 @@ BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
         lambda body: body["items"].insert(0, body["items"].pop(1)),
     ),
     ("message text in a queue item", "queue:first-page", _first_item("message_masked", "hi")),
+    ("a page without ahead_marks", "queue:first-page", _drop("ahead_marks")),
+    (
+        "a page's unscreened item without its mark",
+        "queue:first-page",
+        lambda body: body["ahead_marks"].pop(1),
+    ),
+    (
+        "a mark with another count than its item",
+        "queue:first-page",
+        lambda body: body["ahead_marks"][0].__setitem__("count", 2),
+    ),
+    (
+        "a mark of rank 2",
+        "queue:first-page",
+        lambda body: body["ahead_marks"][1].__setitem__("rank", 2),
+    ),
+    (
+        "marks out of the queue's order",
+        "queue:z5-before",
+        lambda body: body["ahead_marks"].insert(0, body["ahead_marks"].pop(2)),
+    ),
+    (
+        "two marks of one hand-off",
+        "queue:z5-before",
+        lambda body: body["ahead_marks"].__setitem__(1, dict(body["ahead_marks"][0])),
+    ),
+    (
+        "a mark more than the counts",
+        "queue:z5-after",
+        lambda body: body["ahead_marks"].append(
+            {"id": "a1000000-0000-4000-8000-00000000000b", "count": 1, "rank": 1}
+        ),
+    ),
+    (
+        "a page item's marks in another order",
+        "queue:urgent-only",
+        lambda body: body["ahead_marks"].insert(0, body["ahead_marks"].pop(1)),
+    ),
+    ("a mark of a resolved item on the page", "queue:resolved", _mark_resolved),
+    (
+        "text in a mark",
+        "queue:z5-after",
+        lambda body: body["ahead_marks"][2].__setitem__("reason", "guard_error"),
+    ),
     ("detail without trace_id", "handoff-detail:urgent-open", _drop("trace_id")),
     (
         "detail: a reply without replied_at",
@@ -909,7 +993,7 @@ def ts_list(source: str, name: str) -> list[str]:
 
 def ts_int(source: str, name: str) -> int:
     found = re.search(rf"export const {name} = ([0-9_]+);", source)
-    assert found is not None, f"validate.ts has no `export const {name} = <number>;`"
+    assert found is not None, f"no `export const {name} = <number>;`"
     return int(found.group(1).replace("_", ""))
 
 
@@ -986,6 +1070,10 @@ def check_queue_rules(types_source: str, routes_source: str) -> None:
     assert ts_regex(routes_source, "QUEUE_CURSOR") == staff_handoffs.CURSOR_PATTERN, (
         "routes.ts QUEUE_CURSOR != staff.handoffs.CURSOR_PATTERN"
     )
+    assert ts_int(types_source, "AHEAD_MAX") == staff_handoffs.AHEAD_MAX, (
+        "types.ts AHEAD_MAX != staff.handoffs.AHEAD_MAX"
+    )
+    assert max_length(QueuePageResponse, "ahead_marks") == staff_handoffs.AHEAD_MAX
 
 
 def test_the_queue_rules_are_the_api_s() -> None:
@@ -995,6 +1083,7 @@ def test_the_queue_rules_are_the_api_s() -> None:
 QUEUE_RULES_BROKEN: Final[list[tuple[str, str, str, str]]] = [
     ("a missing unscreened reason", "types", '"not_covered_language"]', "]"),
     ("an extra unscreened reason", "types", '"guard_error", ', '"guard_error", "budget", '),
+    ("AHEAD_MAX raised", "limit", "AHEAD_MAX = 100;", "AHEAD_MAX = 101;"),
     (
         "the retired cursor form",
         "routes",
@@ -1025,6 +1114,9 @@ def test_the_guard_refuses_drifted_queue_rules(which: str, old: str, new: str) -
         line = types_source[start:line_end]
         assert line.count(old) == 1, old
         types_source = types_source[:start] + line.replace(old, new) + types_source[line_end:]
+    elif which == "limit":
+        assert types_source.count(old) == 1, old
+        types_source = types_source.replace(old, new)
     else:
         assert routes_source.count(old) == 1, old
         routes_source = routes_source.replace(old, new)

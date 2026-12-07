@@ -15,7 +15,9 @@ logout. Every response carries `Cache-Control: no-store` and every 422 echoes no
   neither shown as plain "system" (`urgent_notice`); keyset paging by an opaque `cursor` (one that
   parses as no cursor this queue gives, a retired one included, is the 422 `invalid_cursor`),
   with `urgent_open` and `unscreened_open` beside every page (paging can miss an item raised or
-  created meanwhile).
+  created meanwhile), and `ahead_marks`, the (id, count, rank) of every item those count, up to
+  100 (M9 PR 6b: one resolved while another arrived leaves both counts equal), all four read in
+  one snapshot.
 - **`GET /v1/staff/handoffs/{handoff_id}`**: one hand-off with its masked message, the guidance as
   sent, its label and reply, and its session's pending actions, read-only (`staff.actions`).
 - **`POST /v1/staff/handoffs/{handoff_id}/claim`** (no body): one atomic update from `open`; a
@@ -78,6 +80,7 @@ from vectapilot_api.staff.handoffs import (
     resolve_handoff,
 )
 from vectapilot_api.staff.models import (
+    AheadMarkItem,
     HandoffDetailResponse,
     QueueItem,
     QueuePageResponse,
@@ -194,8 +197,9 @@ class PostgresStaffQueue:
         after: QueueCursor | None,
         limit: int,
     ) -> QueuePage:
-        # One snapshot (REPEATABLE READ READ ONLY) for the page and both counts (shesha,
-        # 2026-11-30): a hand-off stored between them can no longer be announced twice or late.
+        # One snapshot (REPEATABLE READ READ ONLY) for the page, both counts (shesha, 2026-11-30)
+        # and the marks (M9 PR 6b): a hand-off stored between them can no longer be announced
+        # twice or late, and the marks are exactly the rows the counts count.
         async with self._database.business_transaction(business_id, snapshot=True) as connection:
             return await queue_page(
                 connection, business_id, status=status, system=system, after=after, limit=limit
@@ -303,6 +307,7 @@ async def list_handoffs(
             next_cursor=None if page.next_cursor is None else page.next_cursor.encode(),
             urgent_open=page.urgent_open,
             unscreened_open=page.unscreened_open,
+            ahead_marks=[AheadMarkItem.of(mark) for mark in page.ahead],
         )
     raise failure  # outside the `except`: nothing (and no message) is chained to it
 

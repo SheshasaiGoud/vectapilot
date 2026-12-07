@@ -22,11 +22,19 @@ export interface QueueCounts {
   unscreened: number;
 }
 
+/** How many hand-offs of each kind are news known only by their marks (M9 PR 6b): not on the
+ * first page that was shown, so the member needs Load more to reach them. */
+export interface BeyondCounts {
+  urgent: number;
+  unscreened: number;
+}
+
 /** What a page brought that the member has not been told: an urgent hand-off, an unscreened one
- * below urgent, or both. */
+ * below urgent, or both. `beyond`: of each kind, how many of them are past the first page. */
 export interface QueueNews {
   urgent: boolean;
   unscreened: boolean;
+  beyond?: BeyondCounts;
 }
 
 export const NO_NEWS: QueueNews = { urgent: false, unscreened: false };
@@ -77,13 +85,45 @@ const NEWS_WORDS = {
   both: "new or updated urgent hand-off, and new or updated unscreened hand-off: its safety check could not run",
 } as const;
 
+/** "an urgent one", "2 unscreened ones" (the alert, after the news words have named the kind),
+ * or "a new or updated urgent hand-off", "2 new or updated unscreened hand-offs" (the note). */
+function beyondPart(count: number, kind: "urgent" | "unscreened", form: "alert" | "note"): string {
+  if (form === "alert") return count === 1 ? `an ${kind} one` : `${count} ${kind} ones`;
+  return count === 1 ? `a new or updated ${kind} hand-off` : `${count} new or updated ${kind} hand-offs`;
+}
+
+/** M9 PR 6b: news the first page does not show (its mark only), how many of each kind, and where
+ * to find it, by the button's own name (WCAG 2.5.3: zara's review). An indefinite "an urgent
+ * one", never "the urgent one": other news of the same kind may be on the first page (zara's and
+ * sofia's reviews). null when there is none. The alert's form ends the announcement; the note's
+ * form is the visible line beside "Load more hand-offs" (sofia's review), so a sighted member
+ * learns it too. */
+export function beyondText(beyond: BeyondCounts, form: "alert" | "note"): string | null {
+  const parts: string[] = [];
+  if (beyond.urgent > 0) parts.push(beyondPart(beyond.urgent, "urgent", form));
+  if (beyond.unscreened > 0) parts.push(beyondPart(beyond.unscreened, "unscreened", form));
+  if (parts.length === 0) return null;
+  const subject = parts.join(" and ");
+  const one = beyond.urgent + beyond.unscreened === 1;
+  return (
+    `${subject.charAt(0).toUpperCase()}${subject.slice(1)} ${one ? "is" : "are"} past the first page: ` +
+    `use Load more hand-offs to reach ${one ? "it" : "them"}.`
+  );
+}
+
 /** `aria-live="assertive"`: a new urgent or unscreened hand-off arrived, another message was
  * merged into one, or an item was raised to either. `sequence` numbers the announcements of this page, so two news in a row are two
  * different texts: a live region whose text does not change is not read again (zara's PR 5
- * review). */
+ * review). News past the first page (M9 PR 6b, Z5) says how much and where, so a member who looks
+ * at page 1 and finds nothing new knows where it is. */
 export function alertAnnouncement(news: QueueNews, counts: QueueCounts, sequence: number): string {
   const what = news.urgent && news.unscreened ? NEWS_WORDS.both : news.urgent ? NEWS_WORDS.urgent : NEWS_WORDS.unscreened;
-  return `Urgent alert ${sequence}: ${what}. ${countsText(counts)}. The queue was reloaded from the first page.`;
+  const beyond = {
+    urgent: news.urgent ? (news.beyond?.urgent ?? 0) : 0,
+    unscreened: news.unscreened ? (news.beyond?.unscreened ?? 0) : 0,
+  };
+  const where = beyondText(beyond, "alert");
+  return `Urgent alert ${sequence}: ${what}. ${countsText(counts)}. The queue was reloaded from the first page.${where === null ? "" : ` ${where}`}`;
 }
 
 /** Fixed words, digits and punctuation only: what any announcement or title may contain. */

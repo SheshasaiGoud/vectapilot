@@ -79,6 +79,18 @@ def unscreened_row(unscreened_open: int = 0) -> SimpleNamespace:
     return SimpleNamespace(unscreened_open=unscreened_open)
 
 
+def mark_row(**changes: Any) -> SimpleNamespace:
+    """One `AHEAD_MARKS` row (`staff.handoffs`), read after both counts: an open urgent
+    `safety` item, `count` 1."""
+    row: dict[str, Any] = {
+        "id": HANDOFF_ID,
+        "handoff_count": 1,
+        "priority": "urgent",
+        "reason": "safety",
+    }
+    return SimpleNamespace(**(row | changes))
+
+
 def action_row(**changes: Any) -> SimpleNamespace:
     """A pending `create_ticket` action, as `staff.actions.ACTIONS` selects it."""
     row: dict[str, Any] = {

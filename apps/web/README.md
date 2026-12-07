@@ -109,10 +109,12 @@ use and 15 minutes by default (`staff_link_lifetime_seconds`). While a link may 
 ("try again", "no answer"), the page tells a member on a shared computer to finish or abandon the
 login (the pre-ship review).
 
-### What the dashboard announces, and its known limit
+### What the dashboard announces
 
-Every queue page carries `urgent_open` and `unscreened_open`; a rise of either, or an urgent or
-unscreened item on page 1 whose (id, count) was not seen, reloads page 1 and is said once in a
+Every queue page carries `urgent_open`, `unscreened_open` and `ahead_marks` (the id, count and
+rank of every urgent and unscreened hand-off not resolved, up to 100, read in one snapshot with
+the page: M9 PR 6b); a rise of either count, or an urgent or unscreened item on page 1 or a mark
+whose (id, count) was not seen, reloads page 1 and is said once in a
 screen-reader-only `aria-live="assertive"` region ("new or updated ..."). What is seen is a counts
 line outside the sections, drawn from the counts last read, and the title "(N urgent, M
 unscreened) Staff dashboard". While page 1 cannot be read, the title reads "(queue not
@@ -123,10 +125,21 @@ holds before the queue is first read: while the dashboard starts, or cannot read
 unscreened hand-offs cannot be shown or announced, and the dashboard tries again every 10 s by
 itself until it succeeds or the answer is 401 (the pre-ship review).
 
-**Known limit** (Z5): the (id, count) check sees page 1 only. When page 1 is all urgent items, an
-unscreened item beyond it that is resolved while another arrives leaves both counts and page 1
-unchanged, so it is neither announced nor offered as a reload until it reaches page 1 or a count
-moves. Closing it needs a marker from the API (an M9 candidate).
+**Z5, closed in M9 PR 6b up to 100 marks:** when page 1 is all urgent items, an unscreened item
+beyond it that is resolved while another arrives leaves both counts and page 1 unchanged; the new
+item's mark is announced, and the alert adds "An unscreened one is past the first page: use Load
+more hand-offs to reach it." (with counts when there are more: "2 unscreened ones are ..."). The
+same is seen, not only heard: a note beside "Load more hand-offs" ("A new or updated unscreened
+hand-off is past the first page: ..."), not a live region, that describes the button and stays
+until a page shows the item or its mark leaves the marks (resolved, or merged again).
+
+**Known gaps** (zara's and sofia's PR 6b reviews): past 100 marks (more than 100 urgent and
+unscreened hand-offs not resolved) the rest are checked by the counts and page 1 alone, as in M8,
+so beyond the cap a resolve and an arrival together are missed until a count moves, and an item
+first counted beyond the cap is announced a second time when it enters the marks. With more than
+50 urgent and unscreened hand-offs and customers writing often, every merge into any of them
+reloads from the first page, which takes a member reading page 2 back to page 1 and drops a Load
+more answer in flight (before PR 6b only merges on page 1 did this).
 
 ### The staff fixture guard
 

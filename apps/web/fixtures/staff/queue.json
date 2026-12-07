@@ -2,7 +2,7 @@
   "synthetic": true,
   "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
   "route": "GET /v1/staff/handoffs",
-  "api": "PR 3 (m8/staff-api) with its follow-up m8/staff-unscreened: vectapilot_api.staff.models.QueuePageResponse ({items, next_cursor, urgent_open, unscreened_open}; next_cursor v2.<rank 0-3>.<microseconds>.<id hex>, in queue_rank order: urgent, unscreened below urgent, high, normal, then created_at, then id); each QueueItem's system, urgent_notice, takes_label and takes_reply as staff.handoffs computes them",
+  "api": "PR 3 (m8/staff-api) with its follow-up m8/staff-unscreened: vectapilot_api.staff.models.QueuePageResponse ({items, next_cursor, urgent_open, unscreened_open, ahead_marks}; next_cursor v2.<rank 0-3>.<microseconds>.<id hex>, in queue_rank order: urgent, unscreened below urgent, high, normal, then created_at, then id); each QueueItem's system, urgent_notice, takes_label and takes_reply as staff.handoffs computes them; ahead_marks (M9 PR 6b): the {id, count, rank} of every item the two counts count, in queue_rank order, up to 100, whatever the cursor and filters",
   "cases": {
     "first-page": {
       "status": 200,
@@ -123,7 +123,19 @@
         ],
         "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 1,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "second-page": {
@@ -156,7 +168,19 @@
         ],
         "next_cursor": null,
         "urgent_open": 1,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "urgent-raised": {
@@ -300,7 +324,24 @@
         ],
         "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 2,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000006",
+            "count": 2,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "unscreened-raised": {
@@ -444,7 +485,24 @@
         ],
         "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 1,
-        "unscreened_open": 2
+        "unscreened_open": 2,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000009",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "both-raised": {
@@ -610,7 +668,29 @@
         ],
         "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 2,
-        "unscreened_open": 2
+        "unscreened_open": 2,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000006",
+            "count": 2,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000009",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "urgent-only": {
@@ -688,7 +768,24 @@
         ],
         "next_cursor": null,
         "urgent_open": 2,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000008",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "resolved": {
@@ -766,7 +863,19 @@
         ],
         "next_cursor": null,
         "urgent_open": 1,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "system-only": {
@@ -844,7 +953,19 @@
         ],
         "next_cursor": null,
         "urgent_open": 1,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "empty": {
@@ -854,7 +975,8 @@
         "items": [],
         "next_cursor": null,
         "urgent_open": 0,
-        "unscreened_open": 0
+        "unscreened_open": 0,
+        "ahead_marks": []
       }
     },
     "decision-resolved": {
@@ -954,7 +1076,19 @@
         ],
         "next_cursor": null,
         "urgent_open": 1,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     },
     "invalid-cursor": {
@@ -1041,7 +1175,211 @@
         ],
         "next_cursor": null,
         "urgent_open": 1,
-        "unscreened_open": 1
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 1
+          }
+        ]
+      }
+    },
+    "z5-before": {
+      "status": 200,
+      "model": "QueuePageResponse",
+      "note": "M8's known limit Z5 (M9 PR 6b): page 1 is all urgent (limit 2); the one unscreened item, the claimed Telugu one, is beyond it and only in the marks; one more page",
+      "body": {
+        "items": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000008",
+            "status": "open",
+            "priority": "urgent",
+            "reason": "safety_floor_off",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "Urgent: the automatic safety step did not clear this message",
+            "takes_label": false,
+            "takes_reply": false,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:35:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:35:00Z"
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "status": "open",
+            "priority": "urgent",
+            "reason": "guard_error",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "Safety check could not run: treat as a possible emergency",
+            "takes_label": false,
+            "takes_reply": false,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:50:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:50:00Z"
+          }
+        ],
+        "next_cursor": "v2.0.1795521000000000.a1000000000040008000000000000001",
+        "urgent_open": 2,
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000008",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ]
+      }
+    },
+    "z5-after": {
+      "status": 200,
+      "model": "QueuePageResponse",
+      "note": "Z5: the Telugu item was resolved while a new high guard_error arrived beyond page 1: page 1 and both counts read as in z5-before; only the marks show the new (id, count)",
+      "body": {
+        "items": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000008",
+            "status": "open",
+            "priority": "urgent",
+            "reason": "safety_floor_off",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "Urgent: the automatic safety step did not clear this message",
+            "takes_label": false,
+            "takes_reply": false,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:35:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:35:00Z"
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "status": "open",
+            "priority": "urgent",
+            "reason": "guard_error",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "Safety check could not run: treat as a possible emergency",
+            "takes_label": false,
+            "takes_reply": false,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:50:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:50:00Z"
+          }
+        ],
+        "next_cursor": "v2.0.1795521000000000.a1000000000040008000000000000001",
+        "urgent_open": 2,
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000008",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-00000000000a",
+            "count": 1,
+            "rank": 1
+          }
+        ]
+      }
+    },
+    "z5-second-page": {
+      "status": 200,
+      "model": "QueuePageResponse",
+      "note": "Z5: the page after z5-after's page 1: the new unscreened item, reached by Load more",
+      "body": {
+        "items": [
+          {
+            "id": "a1000000-0000-4000-8000-00000000000a",
+            "status": "open",
+            "priority": "high",
+            "reason": "guard_error",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "Safety check could not run: treat as a possible emergency",
+            "takes_label": false,
+            "takes_reply": true,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T12:05:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:58:00Z"
+          }
+        ],
+        "next_cursor": null,
+        "urgent_open": 2,
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000008",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-00000000000a",
+            "count": 1,
+            "rank": 1
+          }
+        ]
       }
     }
   }

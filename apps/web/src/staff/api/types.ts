@@ -71,6 +71,19 @@ export function queueRank(item: Pick<QueueItem, "priority" | "reason">): 0 | 1 |
   return item.priority === "high" ? 2 : 3;
 }
 
+/** The most marks a page carries (`staff.handoffs.AHEAD_MAX`, the max_length of
+ * `QueuePageResponse.ahead_marks`; the staff fixture guard checks they are equal). */
+export const AHEAD_MAX = 100;
+
+/** One urgent or unscreened hand-off not resolved, as the API marks it beside every page (M9 PR
+ * 6b, `staff.models.AheadMarkItem`): its id, its count (a merge or a raise changes it) and its
+ * rank (0 urgent, 1 unscreened below urgent). Ids and numbers only, never text. */
+export interface AheadMark {
+  id: string;
+  count: number;
+  rank: 0 | 1;
+}
+
 export interface QueuePage {
   items: QueueItem[];
   nextCursor: string | null;
@@ -80,6 +93,9 @@ export interface QueuePage {
   /** The business's hand-offs below urgent with an unscreened reason, not resolved and not
    * expired, whatever the cursor and filters; never one `urgentOpen` counts (m8/staff-unscreened). */
   unscreenedOpen: number;
+  /** The marks of every item the two counts count, in the queue's order, up to `AHEAD_MAX`, whatever the
+   * cursor and filters, read in the same snapshot (M9 PR 6b: closes M8's known limit Z5). */
+  aheadMarks: AheadMark[];
 }
 
 export const ACTION_STATES = ["pending", "expired", "executed", "failed"] as const;

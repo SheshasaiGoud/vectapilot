@@ -14,7 +14,7 @@
 
 import type { ReviewFilter, StatusFilter, SystemFilter } from "../api/routes.ts";
 import type { CurrentDecision, FieldStatus, Level, Priority, QueueItem, StaffMe } from "../api/types.ts";
-import { countsLine, countsText, queueProblem, startProblem } from "./announce.ts";
+import { beyondText, countsLine, countsText, queueProblem, startProblem } from "./announce.ts";
 import { POLL_INTERVAL_MS } from "./controller.ts";
 import type { DashboardState, ExtractionState, FieldDraft } from "./state.ts";
 import { emptyDraft } from "./state.ts";
@@ -127,6 +127,10 @@ export interface QueueView {
   openEnabled: boolean;
   error: string | null;
   stale: boolean;
+  /** News announced as past the first page and not shown yet (M9 PR 6b, sofia's review): a
+   * visible note beside "Load more hand-offs", not a live region (the alert said it), in the
+   * alert's fixed words and counts. null when there is none. */
+  pastFirstPage: string | null;
   empty: boolean;
 }
 
@@ -495,6 +499,13 @@ export function deriveView(state: DashboardState): DashboardView {
       openEnabled: state.detail?.busy == null,
       error: queue.error,
       stale: queue.stale,
+      pastFirstPage: beyondText(
+        {
+          urgent: queue.pastFirstPage.filter((mark) => mark.rank === 0).length,
+          unscreened: queue.pastFirstPage.filter((mark) => mark.rank === 1).length,
+        },
+        "note",
+      ),
       empty: queue.loaded && queue.items.length === 0,
     },
     queueStatus: {

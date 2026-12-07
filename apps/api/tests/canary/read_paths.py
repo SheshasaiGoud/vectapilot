@@ -1061,13 +1061,19 @@ async def plant_unscreened_handoff(engine: AsyncEngine, business_id: str) -> UUI
 
 
 async def staff_open_counts(engine: AsyncEngine, business_id: str) -> dict[str, int]:
-    """The two counts beside `business_id`'s first queue page (`urgent_open`, `unscreened_open`),
-    read by `staff.handoffs.queue_page` as on the route. Numbers, not text, so the canary check
-    cannot see them leak: `test_leakage`'s count red proofs compare them across the two roles
-    instead. Not a `ReadPath`: its output could name no business."""
+    """The two counts beside `business_id`'s first queue page (`urgent_open`, `unscreened_open`)
+    and how many marks it carries (`ahead_marks`, M9 PR 6b), read by `staff.handoffs.queue_page`
+    as on the route. Numbers and ids, not text (the bait hand-off id is the same in both
+    businesses), so the canary check cannot see them leak: `test_leakage`'s count red proofs
+    compare them across the two roles instead. Not a `ReadPath`: its output could name no
+    business."""
     async with business_transaction(engine, business_id) as connection:
         page = await queue_page(connection, business_id)
-    return {"urgent_open": page.urgent_open, "unscreened_open": page.unscreened_open}
+    return {
+        "urgent_open": page.urgent_open,
+        "unscreened_open": page.unscreened_open,
+        "ahead_marks": len(page.ahead),
+    }
 
 
 STAFF_PATHS: Final[Mapping[str, SearchLegPath]] = {
@@ -1280,7 +1286,8 @@ PR 2's hand-off status read (`HANDOFF_PATHS`) runs its clause here the same way,
 queue statements (`STAFF_PATHS`: the queue with its two counts, the detail, the actions view, the
 claim with its state read, and the resolve); `k` caps the queue's page, the others touch at most
 one row per business. The counts (`urgent_open`, `unscreened_open`) are numbers the canary check
-cannot read: their clauses have their own red proofs (`staff_open_counts`).
+cannot read, and so are the marks (`ahead_marks`, M9 PR 6b: ids shared by both businesses' bait):
+their clauses have their own red proofs (`staff_open_counts`).
 M8 PR 3b's review statements (`REVIEW_PATHS`: the review list, the detail's two reads, the decision
 with its state read) run their clauses here too; `k` caps the list's page."""
 

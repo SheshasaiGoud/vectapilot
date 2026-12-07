@@ -270,10 +270,21 @@ function Queue({ queue, actions }: { queue: QueueView; actions: StaffActions }) 
           ))}
         </ul>
       )}
+      {queue.pastFirstPage !== null && (
+        // M9 PR 6b (sofia's review): what the assertive alert said about news past the first
+        // page, seen too; not a live region, and it describes the button it names.
+        <p id="vp-past-first-page" className={`mt-3 ${NOTE}`}>
+          {queue.pastFirstPage}
+        </p>
+      )}
       {queue.showLoadMore && (
         // Kept while its page loads (aria-disabled), so keyboard focus stays on it.
         <div className="mt-3">
-          <Button onClick={actions.loadMore} enabled={queue.canLoadMore}>
+          <Button
+            onClick={actions.loadMore}
+            enabled={queue.canLoadMore}
+            describedBy={queue.pastFirstPage !== null ? "vp-past-first-page" : undefined}
+          >
             Load more hand-offs
           </Button>
         </div>

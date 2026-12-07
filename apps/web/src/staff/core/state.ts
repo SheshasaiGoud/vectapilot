@@ -42,8 +42,19 @@ export interface QueueState {
   unrefreshed: { reason: string; seq: number } | null;
   /** A refresh saw changes while more than one page is shown: offer a reload from page 1. */
   stale: boolean;
+  /** The (id, count) keys and ranks of news announced as past the first page (M9 PR 6b, sofia's
+   * review): shown as a visible note beside "Load more hand-offs" until an applied page shows
+   * the item, or its mark leaves the marks (resolved, merged again, or pushed past the cap). Kept
+   * across a filter change, like the counts: no filter hides such an item. */
+  pastFirstPage: PastMark[];
   /** The first page has been read at least once. */
   loaded: boolean;
+}
+
+/** One mark announced as past the first page: its (id, count) key and its rank. */
+export interface PastMark {
+  key: string;
+  rank: 0 | 1;
 }
 
 export interface DetailState {
@@ -145,6 +156,7 @@ export function emptyQueue(status: StatusFilter = "working", system: SystemFilte
     error: null,
     unrefreshed: null,
     stale: false,
+    pastFirstPage: [],
     loaded: false,
   };
 }

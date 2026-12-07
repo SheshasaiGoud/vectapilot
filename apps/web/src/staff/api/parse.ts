@@ -9,6 +9,7 @@
 import { QUEUE_CURSOR_PATTERN, REVIEW_CURSOR_PATTERN, UUID_PATTERN } from "./routes.ts";
 import {
   ACTION_STATES,
+  AHEAD_MAX,
   DECISIONS,
   DOCUMENT_STATUSES,
   FIELD_STATUSES,
@@ -21,6 +22,7 @@ import {
 } from "./types.ts";
 import type {
   ActionItem,
+  AheadMark,
   CurrentDecision,
   ExtractionDetail,
   HandoffDetail,
@@ -164,6 +166,22 @@ function readCursor(value: unknown, pattern: RegExp): string | null {
   return typeof value === "string" && pattern.test(value) ? value : fail();
 }
 
+/** One mark (M9 PR 6b): a rank other than 0 or 1 makes the page unreadable, as an unknown
+ * priority does (its announcement would have no words). */
+function readMark(value: unknown): AheadMark {
+  const body = obj(value);
+  const rank = body.rank === 0 || body.rank === 1 ? body.rank : fail();
+  return { id: uuid(body.id), count: int(body.count, 1), rank };
+}
+
+/** The marks as the API bounds them (sofia's PR 6b review): at most `AHEAD_MAX`, one per
+ * hand-off. More, or an id twice, is a contract drift: the page is unreadable, never wrong news. */
+function readMarks(value: unknown): AheadMark[] {
+  const marks = list(value, readMark);
+  if (marks.length > AHEAD_MAX || new Set(marks.map((mark) => mark.id)).size !== marks.length) fail();
+  return marks;
+}
+
 function readQueuePage(value: unknown): QueuePage {
   const body = obj(value);
   return {
@@ -171,6 +189,7 @@ function readQueuePage(value: unknown): QueuePage {
     nextCursor: readCursor(body.next_cursor, QUEUE_CURSOR_PATTERN),
     urgentOpen: int(body.urgent_open),
     unscreenedOpen: int(body.unscreened_open),
+    aheadMarks: readMarks(body.ahead_marks),
   };
 }
 
