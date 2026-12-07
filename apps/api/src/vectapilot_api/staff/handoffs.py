@@ -29,6 +29,17 @@ it), and a screened message never overwrites an unscreened one at the same prior
 priority still raises an unscreened row whatever its class (a normal `not_covered_language`, then
 a high decision): its unread message is then replaced (open for shesha: a sticky marker needs a
 migration).
+- **The marks** (`AHEAD_MARKS`, M9 PR 6b, closing M8's known limit Z5): every page also carries
+  `ahead`, the (id, `count`, rank) of each of the business's unresolved items of rank 0 or 1 (the
+  same rows `urgent_open` and `unscreened_open` count), in the queue's order, up to `AHEAD_MAX`,
+  by its own statement with its own business clause, in the same snapshot as the page and both
+  counts. The counts alone cannot tell "one resolved while another arrived" from "nothing
+  happened" (both stay equal), and the page shows only the items that reach it: with page 1 all
+  urgent, an unscreened item beyond it could be resolved while another arrived and nobody was
+  told. The dashboard keys the marks as it keys page 1's items, (id, `count`), so such an arrival
+  (or a merge or a raise into rank 0 or 1) is a mark it has not seen. Ids and numbers only, of
+  items no filter hides; never text. Past `AHEAD_MAX` marks (more than 100 unresolved urgent and
+  unscreened items) the rest are still counted, as before PR 6b.
 - **System hand-offs** (`SYSTEM_REASONS`): S17's two system classes (`ReasonClass.SYSTEM` and
   `UNSCREENED`), the system fell back and nobody decided. One classification: it is derived from
   `handoffs.store.reason_class`, and a test pins it equal to
@@ -139,6 +150,9 @@ WORKING_STATUSES: Final = (HandoffStatus.OPEN, HandoffStatus.CLAIMED)
 PAGE_MAX: Final = 100
 PAGE_DEFAULT: Final = 50
 """Items per page [proposal]: a bound on one read, not a limit on the queue."""
+AHEAD_MAX: Final = PAGE_MAX
+"""The most marks a page carries (module docstring) [proposal, M9 PR 6b]: one page's bound, about
+6 KB of ids and numbers on a 10 s poll; the counts still count the rest."""
 REPLY_MAX: Final = 2_000
 """Migration 0009's `REPLY_MAX`."""
 EPOCH: Final = datetime(1970, 1, 1, tzinfo=UTC)
@@ -279,6 +293,16 @@ class DetailRow:
 
 
 @dataclass(frozen=True)
+class AheadMark:
+    """One unresolved item of rank 0 or 1 as the dashboard keys it (module docstring): its id, its
+    `count` (a merge or a raise changes it) and its rank (which announcement it belongs to)."""
+
+    id: UUID
+    count: int
+    rank: int
+
+
+@dataclass(frozen=True)
 class QueuePage:
     rows: tuple[QueueRow, ...]
     next_cursor: QueueCursor | None
@@ -288,6 +312,9 @@ class QueuePage:
     unscreened_open: int
     """The business's unresolved unscreened items below urgent, whatever the cursor and filters
     (module docstring): never one counted in `urgent_open`."""
+    ahead: tuple[AheadMark, ...]
+    """The marks of the items those two count, in the queue's order, up to `AHEAD_MAX`, whatever
+    the cursor and filters (module docstring)."""
 
 
 class Refusal(StrEnum):
@@ -419,6 +446,14 @@ UNSCREENED_OPEN: Final = text(
 )
 """The business's unresolved unscreened items below urgent, beside every page (module
 docstring), by its own statement with its own business clause."""
+AHEAD_MARKS: Final = text(
+    "SELECT id, count AS handoff_count, priority, reason FROM handoffs"  # noqa: S608 (constants only)
+    " WHERE business_id = :business_id AND expires_at > now()"
+    f" AND ({URGENT_OPEN_SQL} OR {UNSCREENED_OPEN_SQL})"
+    f" ORDER BY {RANK_SQL}, created_at, id LIMIT :limit"
+)
+"""The marks beside every page (module docstring): exactly the rows the two counts count, in the
+queue's order, by its own statement with its own business clause."""
 DETAIL: Final = text(
     f"SELECT {ITEM_COLUMNS}, session_id, trace_id, message_masked, guidance_shown,"  # noqa: S608
     f" resolved_by, staff_label, reply, replied_at FROM handoffs WHERE {_MINE}"
@@ -480,7 +515,10 @@ async def queue_page(
     after: QueueCursor | None = None,
     limit: int = PAGE_DEFAULT,
 ) -> QueuePage:
-    """One page of `business_id`'s queue (module docstring), and where the next one starts."""
+    """One page of `business_id`'s queue (module docstring), where the next one starts, both
+    counts and the marks. One snapshot (the caller's `business_transaction(..., snapshot=True)`)
+    makes the four reads agree: the marks are then exactly the rows the counts count (up to
+    `AHEAD_MAX`)."""
     if not 1 <= limit <= PAGE_MAX:
         raise ValueError(f"a queue page holds 1 to {PAGE_MAX} items")
     statuses = WORKING_STATUSES if status is None else (status,)
@@ -501,6 +539,9 @@ async def queue_page(
     # After the page, in the same transaction: never older than the page they are shown beside.
     urgent = (await connection.execute(URGENT_OPEN, {"business_id": business_id})).one()
     unscreened = (await connection.execute(UNSCREENED_OPEN, {"business_id": business_id})).one()
+    marks = (
+        await connection.execute(AHEAD_MARKS, {"business_id": business_id, "limit": AHEAD_MAX})
+    ).all()
     found = tuple(queue_row(row) for row in rows[:limit])
     more = len(rows) > limit
     return QueuePage(
@@ -508,7 +549,16 @@ async def queue_page(
         found[-1].cursor if more and found else None,
         urgent.urgent_open,
         unscreened.unscreened_open,
+        tuple(ahead_mark(row) for row in marks),
     )
+
+
+def ahead_mark(row: Any) -> AheadMark:
+    """One `AHEAD_MARKS` row; its rank by `queue_rank` (the one rule), never 2 or 3 (its WHERE)."""
+    rank = queue_rank(Priority(row.priority), HandoffReason(row.reason))
+    if rank > UNSCREENED_RANK:
+        raise ValueError("a mark is an item of rank 0 or 1")
+    return AheadMark(id=row.id, count=row.handoff_count, rank=rank)
 
 
 async def handoff_detail(

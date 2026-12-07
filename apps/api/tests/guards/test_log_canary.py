@@ -688,7 +688,7 @@ def staff_queue(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch)
     def send(client: TestClient) -> httpx2.Response:
         return client.get("/v1/staff/handoffs", params=params, headers=STAFF_COOKIE_HEADER)
 
-    counts = ([urgent_row()], [unscreened_row()])
+    counts: tuple[list[Any], ...] = ([urgent_row()], [unscreened_row()], [])  # no marks
     return staff_route(kind, settings, [staff_item_row()], send, (200, 422), counts)
 
 

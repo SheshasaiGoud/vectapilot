@@ -2,7 +2,8 @@
  * The staff dashboard's hand-off queue and detail in a real browser (M8 PR 5; D8 (a)): every
  * state in both projects (360×800 and 1280×800, reduced motion), keyboard only, axe per state
  * with the plan's pass rule, the API stubbed in the browser (`support/stack.ts`): $0, closed, and
- * any request no stub answers fails the test.
+ * any request no stub answers fails the test. M9 PR 6b adds Z5: an arrival known only by its
+ * mark (`ahead_marks`) is announced and reached by Load more.
  */
 
 import { BASE_TITLE } from "../src/staff/core/announce.ts";
@@ -13,6 +14,12 @@ import { CLAIM, DETAIL, EXTRACTIONS, H, ME_ROUTE, QUEUE, RESOLVE, Staff, expectS
 const GUARD_ERROR_NOTICE = "Safety check could not run: treat as a possible emergency";
 const LANGUAGE_NOTICE = "The safety check could not read this language: treat as a possible emergency";
 const CURSOR = "v2.3.1795520520000000.a1000000000040008000000000000005";
+const Z5_CURSOR = "v2.0.1795521000000000.a1000000000040008000000000000001";
+const Z5_NEW = "a1000000-0000-4000-8000-00000000000a";
+const Z5_ALERT =
+  "Urgent alert 1: new or updated unscreened hand-off: its safety check could not run. 2 urgent not resolved, 1 unscreened not resolved. " +
+  "The queue was reloaded from the first page. An unscreened one is past the first page: use Load more hand-offs to reach it.";
+const Z5_NOTE = "A new or updated unscreened hand-off is past the first page: use Load more hand-offs to reach it.";
 const FILTER_NOTE =
   "Urgent and unscreened hand-offs (the safety check could not run on the message) are shown whatever the filters say, until they are resolved.";
 
@@ -139,6 +146,59 @@ test.describe("staff dashboard: the queue", () => {
     await expect(page).toHaveTitle(`(1 urgent, 1 unscreened) ${BASE_TITLE}`);
     await expect(page.locator("#vp-queue-counts")).toHaveText("1 urgent not resolved, 1 unscreened not resolved.");
     await expectStaffChecks(page, "unscreened fall");
+  });
+
+  test("Z5 (M9 PR 6b): one resolved beyond an all-urgent page 1 while another arrived: announced by its mark, reached by Load more", async ({ page, stack }) => {
+    const s = new Staff(page, stack);
+    stack.on(`${QUEUE}?cursor=${Z5_CURSOR}`, staffFixture("queue", "z5-second-page"));
+    // Load (page 1 all urgent, the Telugu item beyond it), then every poll: it was resolved and a
+    // new high guard_error arrived beyond page 1. Page 1 and both counts read the same.
+    await s.open({ queue: [staffFixture("queue", "z5-before"), staffFixture("queue", "z5-after")] });
+    await s.ready();
+    await expect(s.item(H(8))).toBeVisible();
+    await expect(s.urgentLive).toHaveText("");
+    await page.clock.runFor(10_000);
+    await expect(s.urgentLive).toHaveText(Z5_ALERT);
+    await expect(page).toHaveTitle(`(2 urgent, 1 unscreened) ${BASE_TITLE}`);
+    await expect(s.item(Z5_NEW)).toHaveCount(0); // past the first page, as the alert says
+    // Seen too, not only heard (sofia's review): a note beside the button it names, not live.
+    const note = page.locator("#vp-past-first-page");
+    await expect(note).toHaveText(Z5_NOTE);
+    await expect(note).not.toHaveAttribute("aria-live");
+    await expect(s.button("Load more hand-offs")).toHaveAttribute("aria-describedby", "vp-past-first-page");
+    expect(await page.title()).toMatch(/^[A-Za-z0-9 (),]+$/); // S18: fixed words and counts only
+    await expectStaffChecks(page, "z5 mark announced");
+    await s.press(s.button("Load more hand-offs"));
+    await expect(s.item(Z5_NEW)).toBeVisible();
+    await expect(s.item(Z5_NEW)).toContainText(GUARD_ERROR_NOTICE);
+    await expect(note).toHaveCount(0); // the page that shows it ends the note
+    await page.clock.runFor(10_000);
+    await expect(s.urgentLive).toHaveText(Z5_ALERT); // the same marks again: never announced twice
+    await expect(s.item(Z5_NEW)).toBeVisible(); // and the pages shown are kept
+    await expectStaffChecks(page, "z5 reached by load more");
+  });
+
+  test("Z5 by Load more (M9 PR 6b, sofia's review): its answer with an unseen mark is dropped, page 1 is read again and announces it once", async ({ page, stack }) => {
+    const s = new Staff(page, stack);
+    stack.on(`${QUEUE}?cursor=${Z5_CURSOR}`, staffFixture("queue", "z5-second-page"));
+    // Load z5-before; the next page already holds the new mark; page 1 read again is z5-after.
+    await s.open({ queue: [staffFixture("queue", "z5-before"), staffFixture("queue", "z5-after")] });
+    await s.ready();
+    await expect(s.urgentLive).toHaveText("");
+    const more = s.button("Load more hand-offs");
+    await s.press(more);
+    await expect(s.urgentLive).toHaveText(Z5_ALERT);
+    await expect(s.item(Z5_NEW)).toHaveCount(0); // the dropped page was not added
+    await expect(page.locator("#vp-past-first-page")).toHaveText(Z5_NOTE);
+    // Focus stays on the button it pressed (still there: page 1 has a next page), never the page.
+    await expect(more).toBeFocused();
+    await expectStaffChecks(page, "z5 load more dropped");
+    await s.press(more);
+    await expect(s.item(Z5_NEW)).toBeVisible();
+    await expect(page.locator("#vp-past-first-page")).toHaveCount(0);
+    await expect(s.urgentLive).toHaveText(Z5_ALERT); // no second alert
+    await expect(page.locator("#vp-queue-heading")).toBeFocused(); // the last page: as M8's Load more
+    await expectStaffChecks(page, "z5 reached after the drop");
   });
 
   test("the queue cannot be read: the alert names it, nothing is shown in part", async ({ page, stack }) => {

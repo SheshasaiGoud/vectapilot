@@ -22,6 +22,7 @@ from tests.staff.rows import (
     OTHER_STAFF_ID,
     detail_row,
     item_row,
+    mark_row,
     state_row,
     unscreened_row,
     urgent_row,
@@ -32,6 +33,7 @@ from vectapilot_api.intents.policy import Priority
 from vectapilot_api.staff import actions as staff_actions
 from vectapilot_api.staff import handoffs
 from vectapilot_api.staff.handoffs import (
+    AHEAD_MARKS,
     CLAIM,
     DETAIL,
     GUARD_ERROR_NOTICE,
@@ -44,6 +46,7 @@ from vectapilot_api.staff.handoffs import (
     UNSCREENED_REASONS,
     URGENT_OPEN,
     URGENT_SYSTEM_NOTICE,
+    AheadMark,
     QueueCursor,
     Refusal,
     RowState,
@@ -178,6 +181,45 @@ def test_the_unscreened_count_takes_unresolved_unscreened_items_below_urgent_onl
     ) == handoffs.UNSCREENED_OPEN_SQL
     for parameter in (":statuses", ":system", ":after_", ":limit"):
         assert parameter not in UNSCREENED_OPEN.text
+
+
+def test_the_marks_are_exactly_the_counted_rows_in_the_queues_order() -> None:
+    # M9 PR 6b (Z5): the rows `URGENT_OPEN` and `UNSCREENED_OPEN` count, by the same fragments,
+    # in `QUEUE`'s order, ignoring the cursor and both filters, with their own business clause;
+    # ids and numbers only (no text column), bounded by `AHEAD_MAX`.
+    assert AHEAD_MARKS.text == (
+        "SELECT id, count AS handoff_count, priority, reason FROM handoffs"  # noqa: S608 (constants only)
+        " WHERE business_id = :business_id AND expires_at > now()"
+        f" AND ({handoffs.URGENT_OPEN_SQL} OR {handoffs.UNSCREENED_OPEN_SQL})"
+        f" ORDER BY {handoffs.RANK_SQL}, created_at, id LIMIT :limit"
+    )
+    for parameter in (":statuses", ":system", ":after_"):
+        assert parameter not in AHEAD_MARKS.text
+    for column in ("message_masked", "guidance_shown", "reply", "trace_id", "session_id"):
+        assert column not in AHEAD_MARKS.text
+    assert handoffs.AHEAD_MAX == handoffs.PAGE_MAX  # [proposal] one page's bound
+
+
+@pytest.mark.parametrize(
+    ("priority", "reason", "rank"),
+    [
+        ("urgent", "safety", 0),
+        ("urgent", "guard_error", 0),
+        ("high", "guard_error", 1),
+        ("normal", "not_covered_language", 1),
+        ("high", "guards_not_configured", 1),
+    ],
+)
+def test_a_marks_rank_is_queue_rank(priority: str, reason: str, rank: int) -> None:
+    row = mark_row(priority=priority, reason=reason, handoff_count=3)
+    assert handoffs.ahead_mark(row) == AheadMark(HANDOFF_ID, 3, rank)
+
+
+@pytest.mark.parametrize(("priority", "reason"), [("high", "safety"), ("normal", "routed")])
+def test_a_mark_of_rank_2_or_3_is_a_bug(priority: str, reason: str) -> None:
+    # The WHERE never returns one; a statement that drifted must not pass a high item as "ahead".
+    with pytest.raises(ValueError):
+        handoffs.ahead_mark(mark_row(priority=priority, reason=reason))
 
 
 @pytest.mark.parametrize(
@@ -491,23 +533,47 @@ def mine(statement: TextClause) -> None:
     assert "expires_at > now()" in statement.text
 
 
-@pytest.mark.parametrize(
-    "statement", [QUEUE, URGENT_OPEN, UNSCREENED_OPEN, DETAIL, HANDOFF_STATE, CLAIM, RESOLVE]
-)
-def test_every_statement_names_the_business_and_the_expiry(statement: TextClause) -> None:
-    mine(statement)
+STATEMENTS: dict[str, TextClause] = {
+    name: value for name, value in vars(handoffs).items() if isinstance(value, TextClause)
+}
+"""Every statement `staff.handoffs` defines, found by a scan (zara's PR 6b review), so a new read
+without its business clause cannot be left out of the list below."""
+
+
+def test_the_scan_finds_every_statement() -> None:
+    # The positive control: the scan found the module's statements, these among them.
+    named = {
+        QUEUE,
+        URGENT_OPEN,
+        UNSCREENED_OPEN,
+        AHEAD_MARKS,
+        DETAIL,
+        HANDOFF_STATE,
+        CLAIM,
+        RESOLVE,
+    }
+    assert len(STATEMENTS) >= len(named)
+    assert named <= set(STATEMENTS.values())
+
+
+@pytest.mark.parametrize("name", sorted(STATEMENTS))
+def test_every_statement_names_the_business_and_the_expiry(name: str) -> None:
+    mine(STATEMENTS[name])
 
 
 async def test_the_queue_asks_for_one_row_more_and_returns_the_next_cursor() -> None:
     rows = [item_row(id=UUID(int=n), priority="urgent") for n in range(1, 4)]
-    connection = ScriptedConnection([rows, [urgent_row(3)], [unscreened_row(4)]])
+    marks = [mark_row(id=UUID(int=1)), mark_row(id=UUID(int=9), handoff_count=2)]
+    connection = ScriptedConnection([rows, [urgent_row(3)], [unscreened_row(4)], marks])
 
     page = await queue_page(as_connection(connection), BUSINESS, limit=2)
 
-    [(statement, params), counted, unscreened] = connection.executed
+    [(statement, params), counted, unscreened, marked] = connection.executed
     assert counted == (URGENT_OPEN.text, {"business_id": BUSINESS})  # after the page
     assert unscreened == (UNSCREENED_OPEN.text, {"business_id": BUSINESS})  # its own clause
+    assert marked == (AHEAD_MARKS.text, {"business_id": BUSINESS, "limit": handoffs.AHEAD_MAX})
     assert (page.urgent_open, page.unscreened_open) == (3, 4)
+    assert page.ahead == (AheadMark(UUID(int=1), 1, 0), AheadMark(UUID(int=9), 2, 0))
     assert statement == QUEUE.text
     assert params == {
         "business_id": BUSINESS,
@@ -525,7 +591,7 @@ async def test_the_queue_asks_for_one_row_more_and_returns_the_next_cursor() -> 
 async def test_the_last_page_has_no_cursor_and_filters_pass_through() -> None:
     after = QueueCursor(3, CREATED, HANDOFF_ID)
     connection = ScriptedConnection(
-        [[item_row(priority="high")], [urgent_row()], [unscreened_row()]]
+        [[item_row(priority="high")], [urgent_row()], [unscreened_row()], []]
     )
 
     page = await queue_page(
@@ -688,7 +754,7 @@ async def test_a_page_s_cursor_carries_its_last_row_s_rank(
     priority: str, reason: str, rank: int
 ) -> None:
     rows = [item_row(id=UUID(int=n), priority=priority, reason=reason) for n in (1, 2)]
-    connection = ScriptedConnection([rows, [urgent_row()], [unscreened_row()]])
+    connection = ScriptedConnection([rows, [urgent_row()], [unscreened_row()], []])
 
     page = await queue_page(as_connection(connection), BUSINESS, limit=1)
 

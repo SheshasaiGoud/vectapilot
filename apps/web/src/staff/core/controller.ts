@@ -10,9 +10,11 @@
  *   itself, and a page it cannot read is not shown in part (`api/parse.ts`).
  * - **Urgent first, out loud** (zara's PR 3 review, S18): every page carries `urgent_open` and
  *   `unscreened_open`, the business's urgent and unscreened-below-urgent hand-offs not resolved,
- *   whatever the cursor and filters. When either rises, or the first page holds an item of rank
- *   0 or 1 whose (id, count) the dashboard has not seen (one resolved while another arrived, or a
- *   row raised), the queue is reloaded from its first page and one numbered
+ *   whatever the cursor and filters, and `ahead_marks` (M9 PR 6b), the (id, count, rank) of each
+ *   of them, read in the same snapshot. When either count rises, or a mark or an item of rank 0
+ *   or 1 on the first page has an (id, count) the dashboard has not seen (one resolved while
+ *   another arrived, a merge, or a row raised), wherever it is in the queue, the queue is
+ *   reloaded from its first page and one numbered
  *   `aria-live="assertive"` announcement says which; the tab's title counts both. Both carry
  *   fixed words and counts only (`announce.ts`). The assertive region is screen-reader only; what
  *   is seen is a counts line drawn from the counts last read, outside the sections (zara's Z3).
@@ -23,12 +25,26 @@
  *   or unscreened hand-offs cannot be announced until it is read: once when polls start failing,
  *   again only on a member's own reload. The counts are kept, so a rise during the outage is
  *   announced on the first good read.
- * - **Known limit** (zara's Z5): an item of rank 0 or 1 is checked by (id, count) on the first
- *   page only. When page 1 is all urgent items, an unscreened item beyond it that is resolved
- *   while another arrives leaves both counts and page 1 as they were, so it is neither announced
- *   nor offered as a reload until it reaches page 1 or a count moves. Closing it needs a marker
- *   from the API (for example the newest rank 0 or 1 item's id and count on every page): an M9
- *   candidate.
+ * - **Z5, closed by the marks up to 100** (M9 PR 6b): when page 1 is all urgent items, an
+ *   unscreened item beyond it that is resolved while another arrives leaves both counts and page
+ *   1 as they were; the new item's mark is what is announced, with how many are "past the first
+ *   page: use Load more hand-offs to reach it" when the reloaded first page does not show them.
+ *   The same words are a visible note beside "Load more hand-offs" (not a live region) until an
+ *   applied page shows the item or its mark leaves the marks (sofia's review), so a sighted
+ *   member is told too. A Load more answer with a mark not seen is dropped and page 1 read again
+ *   (as a count rise), and a mark is counted as seen only once its page is applied, so that news
+ *   is announced once, up to 100 marks.
+ * - **Known gaps of the marks** (zara's and sofia's PR 6b reviews; each errs towards saying
+ *   more, except the first): past 100 marks (more than 100 urgent and unscreened hand-offs not
+ *   resolved) the rest are checked by the counts and page 1 alone, as in M8, so beyond the cap
+ *   (1) a resolve and an arrival together are missed until a count moves or the item enters the
+ *   marks, and (2) an item first counted beyond the cap is announced a second time when it
+ *   enters the marks (an older one resolved). (3) Each unseen mark reloads from the first page:
+ *   with more than 50 urgent and unscreened hand-offs and customers writing often, every merge
+ *   into any of them takes a member reading page 2 back to page 1 and drops a Load more answer in
+ *   flight, so the alert's own "use Load more" can be undone again and again (before PR 6b only
+ *   merges on page 1 did this). Keeping the pages and marking them stale instead is shesha's
+ *   call (it would reverse M8's reload policy).
  * - **A dashboard that cannot start is said too** (the pre-ship review): while `GET /v1/staff/me`
  *   fails, the title reads "(queue not loaded)" (as while it starts), the alert says that urgent
  *   or unscreened hand-offs cannot be shown or announced, and the read is tried again on the poll
@@ -75,7 +91,7 @@ import {
   queueQueryOf,
   signedOutState,
 } from "./state.ts";
-import type { DashboardState, DetailState, ExtractionState, FieldDraft, QueueState, Section } from "./state.ts";
+import type { DashboardState, DetailState, ExtractionState, FieldDraft, PastMark, QueueState, Section } from "./state.ts";
 import { correctionProblems, replyProblems } from "./validate.ts";
 import { plural } from "./words.ts";
 
@@ -149,9 +165,36 @@ function pageCounts(page: QueuePage): QueueCounts {
   return { urgent: page.urgentOpen, unscreened: page.unscreenedOpen };
 }
 
-/** An item "ahead" (rank 0 or 1) as it was seen: a raise or a merge changes its `count`. */
-function seenKey(item: QueueItem): string {
+/** An item "ahead" (rank 0 or 1), or its mark, as it was seen: a raise or a merge changes its
+ * `count`. */
+function seenKey(item: { id: string; count: number }): string {
   return `${item.id}:${item.count}`;
+}
+
+/** What a page brings (`#news`), the (id, count) keys it shows, committed as seen only when the
+ * page is applied (`#commitSeen`), and the news among them that the first page does not show. */
+interface PageNews {
+  news: QueueNews;
+  seen: string[];
+  beyond: PastMark[];
+}
+
+/** The visible note's marks once a page is applied (sofia's PR 6b review): those announced past
+ * the first page before and now, while the page's marks still hold their (id, count) and no item
+ * shown does. */
+function keepPastFirstPage(
+  before: readonly PastMark[],
+  added: readonly PastMark[],
+  page: QueuePage,
+  items: readonly QueueItem[],
+): PastMark[] {
+  const marked = new Set(page.aheadMarks.map(seenKey));
+  const shown = new Set(items.filter((item) => item.status !== "resolved").map(seenKey));
+  const kept = new Map<string, PastMark>();
+  for (const mark of [...before, ...added]) {
+    if (marked.has(mark.key) && !shown.has(mark.key)) kept.set(mark.key, mark);
+  }
+  return [...kept.values()];
 }
 
 function sameItems(a: readonly QueueItem[], b: readonly QueueItem[]): boolean {
@@ -183,8 +226,9 @@ export class DashboardController {
   #startRetry: unknown = null;
   /** Numbers each read of who is signed in: an older answer never replaces a newer one. */
   #meSeq = 0;
-  /** Items of rank 0 or 1 seen, by (id, count), so a new one on the first page is announced even
-   * when no count rose (one resolved while another arrived, or a row raised: m8/staff-unscreened). */
+  /** Items of rank 0 or 1 seen, by (id, count), on a page or as a mark (M9 PR 6b), so a new one
+   * is announced even when no count rose (one resolved while another arrived, or a row raised:
+   * m8/staff-unscreened), wherever it is in the queue. */
   #seenAhead = new Set<string>();
   /** Numbers the queue problems said (zara's Z1): a new number is said again. */
   #problemSeq = 0;
@@ -370,15 +414,15 @@ export class DashboardController {
 
   setStatusFilter(status: StatusFilter): void {
     if (this.#state.phase !== "ready" || this.#state.queue.status === status) return;
-    const { urgentOpen, unscreenedOpen, unrefreshed } = this.#state.queue;
-    this.#patch({ queue: { ...emptyQueue(status, this.#state.queue.system), urgentOpen, unscreenedOpen, unrefreshed } });
+    const { urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } = this.#state.queue;
+    this.#patch({ queue: { ...emptyQueue(status, this.#state.queue.system), urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } });
     void this.#loadQueue("first");
   }
 
   setSystemFilter(system: SystemFilter): void {
     if (this.#state.phase !== "ready" || this.#state.queue.system === system) return;
-    const { urgentOpen, unscreenedOpen, unrefreshed } = this.#state.queue;
-    this.#patch({ queue: { ...emptyQueue(this.#state.queue.status, system), urgentOpen, unscreenedOpen, unrefreshed } });
+    const { urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } = this.#state.queue;
+    this.#patch({ queue: { ...emptyQueue(this.#state.queue.status, system), urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } });
     void this.#loadQueue("first");
   }
 
@@ -424,14 +468,16 @@ export class DashboardController {
       }
       return false;
     }
-    const news = this.#news(countsOf(now), page, which === "first");
+    const { news, seen, beyond } = this.#news(countsOf(now), page, which === "first");
     const risen = news.urgent || news.unscreened;
     if (risen && which === "more") {
       // The new urgent or unscreened item sorts ahead of this page, towards page 1 (zara's PR 5
-      // review): drop it and read the first page again, which finds the rise and announces it.
+      // review), or is known by its mark only (M9 PR 6b): drop this page, keep its keys unseen,
+      // and read the first page again, which finds the news and announces it once.
       this.#patch({ queue: { ...now, loading: null } });
       return this.#loadQueue("first", { quiet });
     }
+    this.#commitSeen(seen);
     const items = which === "more" ? [...now.items, ...page.items] : page.items;
     this.#patch({
       queue: {
@@ -445,6 +491,7 @@ export class DashboardController {
         error: null,
         unrefreshed: which === "first" ? null : now.unrefreshed,
         stale: false,
+        pastFirstPage: keepPastFirstPage(now.pastFirstPage, beyond, page, items),
         loaded: true,
       },
       announcements: this.#alertNews(news, countsOf(now), pageCounts(page)),
@@ -475,19 +522,38 @@ export class DashboardController {
     return announcements;
   }
 
-  /** What this page brings: a count that rose, or (on a first page) an item of rank 0 or 1 whose
-   * (id, count) was not seen before, each by its kind (urgent, or unscreened below urgent). The
-   * first read of the queue sets the baseline and announces nothing. A resolved item is never
-   * news (the Resolved filter shows them: mutation review M17). */
-  #news(before: QueueCounts | null, page: QueuePage, firstPage: boolean): QueueNews {
-    const ahead = page.items.filter((item) => item.status !== "resolved" && queueRank(item) <= 1);
-    const unseen = firstPage ? ahead.filter((item) => !this.#seenAhead.has(seenKey(item))) : [];
-    for (const item of ahead) this.#seenAhead.add(seenKey(item));
-    if (before === null) return NO_NEWS;
+  /** What this page brings: a count that rose, or an (id, count) not seen before, each by its
+   * kind (urgent, or unscreened below urgent): an item of rank 0 or 1 on a first page, or any of
+   * the page's marks (M9 PR 6b: page-independent, so on a Load more answer too). The first read of
+   * the queue sets the baseline and announces nothing. A resolved item is never news (the
+   * Resolved filter shows them: mutation review M17); the marks hold none. Nothing is marked seen
+   * here: the caller commits `seen` when it applies the page. */
+  #news(before: QueueCounts | null, page: QueuePage, firstPage: boolean): PageNews {
+    const ahead = page.items.flatMap((item): PastMark[] => {
+      const rank = queueRank(item);
+      return item.status !== "resolved" && (rank === 0 || rank === 1) ? [{ key: seenKey(item), rank }] : [];
+    });
+    const marks = page.aheadMarks.map((mark) => ({ key: seenKey(mark), rank: mark.rank }));
+    const seen = [...ahead, ...marks].map((entry) => entry.key);
+    if (before === null) return { news: NO_NEWS, seen, beyond: [] };
+    const shown = new Set(firstPage ? ahead.map((entry) => entry.key) : []);
+    const unseen = [...(firstPage ? ahead : []), ...marks].filter((entry) => !this.#seenAhead.has(entry.key));
+    // Page items are all `shown`, and the parser refuses a hand-off marked twice: one entry each.
+    const beyond = unseen.filter((entry) => !shown.has(entry.key));
+    const pastOf = (rank: 0 | 1) => beyond.filter((entry) => entry.rank === rank).length;
     return {
-      urgent: page.urgentOpen > before.urgent || unseen.some((item) => queueRank(item) === 0),
-      unscreened: page.unscreenedOpen > before.unscreened || unseen.some((item) => queueRank(item) === 1),
+      news: {
+        urgent: page.urgentOpen > before.urgent || unseen.some((entry) => entry.rank === 0),
+        unscreened: page.unscreenedOpen > before.unscreened || unseen.some((entry) => entry.rank === 1),
+        beyond: { urgent: pastOf(0), unscreened: pastOf(1) },
+      },
+      seen,
+      beyond,
     };
+  }
+
+  #commitSeen(seen: readonly string[]): void {
+    for (const key of seen) this.#seenAhead.add(key);
   }
 
   /** A refresh saw the open hand-off with another count, priority, status or claim. */
@@ -532,22 +598,26 @@ export class DashboardController {
       // No counts yet: the first load failed, so this poll is the first good read. It sets the
       // baseline (no news, as a first load) and says the counts as a first load does (Z4).
       const firstRead = countsOf(now) === null;
-      const news = this.#news(countsOf(now), page, true);
+      const { news, seen, beyond } = this.#news(countsOf(now), page, true);
+      this.#commitSeen(seen); // a poll's page is applied or its news announced: either way, seen
       this.#markChanged(page.items);
       const announcements = this.#alertNews(news, countsOf(now), pageCounts(page));
       const counts = { urgentOpen: page.urgentOpen, unscreenedOpen: page.unscreenedOpen };
       if (news.urgent || news.unscreened) {
         // Reload from the first page (zara's PR 3 review), whatever was shown.
+        const fresh = this.#state.queue;
+        const past = keepPastFirstPage(fresh.pastFirstPage, beyond, page, page.items);
         this.#patch({
-          queue: { ...this.#state.queue, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, error: null, unrefreshed: null, stale: false, loaded: true },
+          queue: { ...fresh, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, error: null, unrefreshed: null, stale: false, pastFirstPage: past, loaded: true },
           announcements,
         });
         return;
       }
       const latest = this.#state.queue;
       if (latest.pages <= 1) {
+        const past = keepPastFirstPage(latest.pastFirstPage, beyond, page, page.items);
         this.#patch({
-          queue: { ...latest, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, error: null, unrefreshed: null, stale: false, loaded: true },
+          queue: { ...latest, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, error: null, unrefreshed: null, stale: false, pastFirstPage: past, loaded: true },
           announcements,
         });
         if (firstRead) this.#sayLoaded(page.items.length, pageCounts(page));
@@ -558,7 +628,9 @@ export class DashboardController {
         !sameItems(firstPage, page.items) ||
         page.urgentOpen !== latest.urgentOpen ||
         page.unscreenedOpen !== latest.unscreenedOpen;
-      this.#patch({ queue: { ...latest, ...counts, error: null, unrefreshed: null, stale: latest.stale || changed }, announcements });
+      // The pages shown are kept: the note keeps only marks still marked and not among them.
+      const past = keepPastFirstPage(latest.pastFirstPage, beyond, page, latest.items);
+      this.#patch({ queue: { ...latest, ...counts, error: null, unrefreshed: null, stale: latest.stale || changed, pastFirstPage: past }, announcements });
     } finally {
       this.#pollInFlight = false;
     }

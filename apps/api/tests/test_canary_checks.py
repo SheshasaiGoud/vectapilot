@@ -82,7 +82,14 @@ from tests.canary.sessions import BAIT_HANDOFF_ID, BAIT_WIDGET_SESSION_ID
 from tests.canary.write_paths import WRITE_NEEDS_HAND_WRITE, WRITE_PATHS
 from tests.conftest import make_settings
 from tests.retrieval.standins import FakeDatabase, StandInFuse, hit
-from tests.staff.rows import action_row, detail_row, extraction_row, field_row, review_row
+from tests.staff.rows import (
+    action_row,
+    detail_row,
+    extraction_row,
+    field_row,
+    mark_row,
+    review_row,
+)
 from vectapilot_api.auth.store import CUSTOMER_SESSION, STAFF_SESSION, customer_ref_for
 from vectapilot_api.config import Settings
 from vectapilot_api.db import Database
@@ -95,7 +102,13 @@ from vectapilot_api.main import create_app
 from vectapilot_api.retrieval.types import SearchHit, TextQuery, VectorQuery
 from vectapilot_api.staff.actions import ACTIONS
 from vectapilot_api.staff.extractions import EXTRACTION, FIELDS, REVIEW_LIST
-from vectapilot_api.staff.handoffs import DETAIL, QUEUE, UNSCREENED_OPEN, URGENT_OPEN
+from vectapilot_api.staff.handoffs import (
+    AHEAD_MARKS,
+    DETAIL,
+    QUEUE,
+    UNSCREENED_OPEN,
+    URGENT_OPEN,
+)
 
 PRINTED: Final = "(business_id = NULLIF(current_setting('app.business_id'::text, true), ''::text))"
 """How Postgres prints ADR 0009's policy back (`pg_get_expr`): parenthesised, NULLIF upper-case."""
@@ -1099,6 +1112,8 @@ class StaffReads:
                     return ScriptedResult([SimpleNamespace(urgent_open=1)])
                 if statement.text == UNSCREENED_OPEN.text:  # a count too (shesha, 2026-11-30)
                     return ScriptedResult([SimpleNamespace(unscreened_open=0)])
+                if statement.text == AHEAD_MARKS.text:  # ids and numbers (M9 PR 6b)
+                    return ScriptedResult([mark_row(id=BAIT_HANDOFF_ID)])
                 assert statement.text == ACTIONS.text, statement.text
                 return ScriptedResult([action_row(business_id=planted.business_id)])
 

@@ -16,7 +16,13 @@ import { SYSTEM_TAG } from "../core/view.ts";
 import { E1, FakeApi, H, Held, ME, ROUTE, act, allStrings, body, fixture, openDashboard, settle } from "./harness.ts";
 import type { Dashboard } from "./harness.ts";
 
-type Page = { items: Record<string, unknown>[]; urgent_open: number; unscreened_open: number; next_cursor: string | null };
+type Page = {
+  items: Record<string, unknown>[];
+  urgent_open: number;
+  unscreened_open: number;
+  next_cursor: string | null;
+  ahead_marks: { id: string; count: number; rank: number }[];
+};
 
 function page(name: string, change: (page: Page) => void = () => {}) {
   const value = body<Page>("queue", name);
@@ -594,6 +600,9 @@ describe("unscreened news (m8/staff-unscreened)", () => {
         p.items.splice(0, 1); // the same urgent item as before, so only the unscreened count is new
         p.urgent_open = 1;
         p.unscreened_open = 2;
+        // The marks as one snapshot gives them (M9 PR 6b): H(8) gone, the new unscreened one beyond.
+        p.ahead_marks.splice(0, 1);
+        p.ahead_marks.push({ id: "a1000000-0000-4000-8000-00000000000b", count: 1, rank: 1 });
       }));
       await act(() => change(d));
       assert.match(d.state().announcements.urgent, new RegExp(`^Urgent alert 1: ${UNSCREENED_NEWS}\\.`));
