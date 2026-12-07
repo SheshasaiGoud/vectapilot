@@ -86,6 +86,11 @@ From the repository root (`make` lists everything):
 - `python -m vectapilot_api.trace purge --business <id> [--dry-run]` — M9 owner purge of expired
   spans, calls, drops, turns and ratings (owner role; local, test and ci only; by hand, weekly;
   never `tool_audit`; never across an open M11 window)
+- `python -m vectapilot_api.opsreport report --business <id> --since <ISO 8601 with offset>
+  [--until …]` — M9 latency and cost report for one business, window `[since, until)`, read as
+  the app role under RLS in one snapshot (an owner URL is refused); `summary.md` + `summary.json`
+  into the git-ignored `evals/reports/tmp/opsreport/`; 30 s per statement, 300 s per read,
+  50,000 rows per table (proposals, not measurements); exit 0 written · 1 refused · 2 bad args
 - `make mcp-check` · `make mcp-test-integration` (stack up, migrations at head) · `make mcp-lock`
   (re-lock `packages/mcp_server`; run it in any PR that changes `apps/api`'s dependencies)
 - `make llm-demo` — the M1 measurement CLI as a dry run (fake provider, $0) into the git-ignored
