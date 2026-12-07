@@ -1053,6 +1053,155 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 - **Tests:** determinism (same input, same bytes); the p95 rules; lower bounds; a cross-business
   fixture proves the report reads one business.
 - **Window:** no fenced path; may merge.
+- **Review round (2026-12-07; diego-backend the SQL, zara-safety the isolation, kenji-ml a
+  20-mutant pass, 17 killed and 3 survived; applied by noah):**
+  - **Index-friendly reads** (diego 1, measured with EXPLAIN on Postgres 18 on temp tables): the
+    cost and turn reads were `created in the window OR trace_id IN (window roots)`, which read the
+    business's whole history (118 560 of 120 000 rows filtered for a 1-day window). They are now
+    two `UNION ALL` arms, created-in-window and window-trace-but-not-created-in-window, so each row
+    is read once; never plain `UNION` (it would merge two equal $0 cache-hit rows). A unit test
+    pins each statement's exact text.
+  - **A bounded read** (diego 3): `read_report_rows` and `read_rows_in_transaction` (named
+    `read_rows` until the merge-gate round) take `statement_timeout_ms`
+    and set it with `set_config('statement_timeout', ..., true)` right after the business, for
+    that transaction only (D19 (b) untouched); the CLI wraps the read in `asyncio.timeout`
+    (`READ_TIMEOUT_S`). 30 s per statement and 300 s in all are configuration [proposal], not
+    measurements. `DEFAULT_ROW_CAP` is 50 000, down from 200 000 [proposal] (diego 4).
+    **Decided 2026-12-07 (shesha):** all three stay proposals, not measurements.
+  - **Labels** (diego 5): rows whose trace is not one of the window's are "naming none of the
+    window's traces (in flight at its start, expired or dropped)", not "expired or dropped". The
+    cost field is renamed `rows_without_window_trace`. The window label says per-business lines go
+    by write time (the database's clock) and traces by the app's start time.
+  - **Order** (diego 7): a test feeds every table reversed and expects the same bytes.
+  - **Isolation, defence in depth** (zara 2): `CONFIRMED_TRACES` selects `business_id`
+    (`ConfirmedTraceRow`), and `_check_business` covers `pending_actions`. Each table's own check
+    has a case (a lone turn row, a drop and a confirmed action of another business), and the
+    message names that table. The unit test also requires each FROM's WHERE to start with the
+    business clause and forbids SQL comments (zara 1's first failure scenario).
+  - **Output hygiene** (zara 3): `llm_calls`' operation, alias, catalog version and model (no shape
+    CHECK in 0002) print only in `OPAQUE`'s shape (`traffic.opaque`), else `unknown`. A test
+    plants `x | y\nsome text` and finds it in neither file.
+  - **No cost rows unless asked** (zara 4; **decided 2026-12-07 by shesha as recommended**, open
+    question 11: a business's `admin` never sees the models answered or the catalog versions):
+    `read_report_rows(..., include_cost=...)` is keyword-only with no default, and without it
+    neither cost statement is sent. The header names models and catalog versions only when cost is
+    reported. For PR 6, see "From PR 4's review round" there.
+  - **Mutation probes** (kenji 1–3): M06 (`any` to `all` in the answered subset), M09 (sessions
+    not sorted in `latency.py`) and M16 (the "LLM only" row printing the total) are each killed by
+    a probe test. The header's confidence now comes from `DEFAULT_CONFIDENCE` (kenji 4; same
+    bytes). A second pass of 17 probes on this round's code (business checks, both arms, the
+    timeout, `include_cost`, the labels, the backstop) killed all 17.
+  - **Merge gate, after the rebase onto PR 2** (zara 1, important; diego 1's test): an
+    integration module run by the lead with 0012 at head. (a) A's report never holds B's rows
+    when both have rows in the window. (b) An expired row is hidden. (c) An owner or superuser
+    connection is refused with `UnsafeDatabaseRole`. (d) A red proof for each of the 7 statements
+    (the `extraction/purge.py` pattern): as the owner, the statement without its business clause
+    returns B's rows, and with it returns none. Plus diego's three `llm_calls` rows (time arm only,
+    trace arm only, both), each read exactly once.
+    **Written (noah, 2026-12-07, after #101):** `tests/opsreport/test_reader_db.py`, 26 tests.
+    Two fictional businesses are registered by the owner, seeded identically **on the same trace
+    ids** (the canary suite's shared bait, so a lost clause meets the other business's rows) and
+    removed afterwards. (a) Each business's read as the app role holds only its own rows, in every
+    one of the 7 tables (none empty: the positive control), exactly the window's, and the report
+    built from the real driver's rows names no other business; without cost, neither cost table is
+    read. (b) One expired row per expiring table the reader reads (spans at 15 days, calls, turns
+    and drops at 91) is in the owner's read of a 100-day window and in none of the app role's.
+    (c) `read_report_rows` on the owner's connection is `UnsafeDatabaseRole`, with and without
+    cost. (d) 16 red proofs: each statement's outer business clauses removed one at a time (10:
+    one per arm) and all at once with the subquery's (6; `DROPS` has one clause), through the real
+    `read_rows_in_transaction` on the owner's connection; each first reads intact and must get
+    A's rows only and some (the positive control), then must get B's, and `collect_traffic` must
+    refuse them naming the table. A pin test keeps the cases in step with `reader.STATEMENTS` and each statement's
+    clause count. diego 1: the time-arm, trace-arm and both rows read once each and the row
+    matching neither not at all, for `llm_calls`, `embedding_calls` and `widget_turns` (plus an
+    untraced `llm_calls` row, read by the time arm alone).
+    **Result:** `RUN_INTEGRATION=1 VECTAPILOT_ENVIRONMENT=ci uv run pytest
+    tests/opsreport/test_reader_db.py`: 26 passed (local Postgres 18.6, 0012 at head, `main`
+    d341546 plus this branch's uncommitted work). Mutation check on `reader.py`, 8 probes, 8
+    killed (outer clause gone from `SPANS` 17 failed and from `CONFIRM_AUDITS` 17; the second
+    arm's `NOT (created ...)` gone 6; the second arm gone 10; the role check bypassed 2; the drops'
+    overlap wrong 4; any audit phase 2; the roots' `parent_span_id IS NULL` gone 3), `reader.py`
+    restored byte-identical (sha256). The last probe was first killed only by the pin test; a
+    seeded child span that starts in the window under a root that started before it now kills it
+    through (a) as well.
+  - **To PR 2 — applied in #101** (diego 2 and 6): `widget_turns (business_id, created_at)`;
+    `tool_audit (business_id, trace_id) WHERE phase = 'confirm'`; `pending_actions (business_id,
+    confirm_trace_id) WHERE confirm_trace_id IS NOT NULL`; `trace_spans_business_started` partial,
+    `WHERE parent_span_id IS NULL` (0012's `ALTER_TABLES` and `CREATE_TABLES`, with their drops).
+  - **Plan shapes with 0012 at head** (noah, 2026-12-07; shapes, not timings): one business
+    seeded with 6,000 roots over 30 days (2 children each), 12,000 `llm_calls`, 6,000 each of
+    `embedding_calls`, `widget_turns`, `tool_audit` and `pending_actions`, 300 drops, `ANALYZE`d;
+    `EXPLAIN (COSTS OFF)` of each of the 7 statements for a 1-day window, as the app role inside
+    `business_transaction` (RLS and the expiry policy applied), then removed. With
+    `enable_seqscan = off`, every window-roots subquery uses `trace_spans_business_started`
+    (the partial index proved from `parent_span_id IS NULL`), the time arms
+    `llm_calls_business_created`, `embedding_calls_business_created` and
+    `widget_turns_business_created`, the trace arms a nested loop into
+    `llm_calls_business_trace`, `embedding_calls_business_trace` and
+    `widget_turns_business_id_trace_id_key`, `DROPS` `trace_drops_business_last`,
+    `CONFIRM_AUDITS` `tool_audit_business_confirm_trace` (proved from `phase = 'confirm'`) and
+    `CONFIRMED_TRACES` `pending_actions_business_confirm_trace` (its `IS NOT NULL` proved from the
+    semi-join's strict `=`, so no extra predicate is needed). With hash and merge joins also off,
+    `SPANS` reads `trace_spans_pkey`, `CONFIRM_AUDITS` and `CONFIRMED_TRACES` their partial indexes
+    by `(business_id, trace_id)` per window root (the last index-only). With the planner's
+    defaults on this one-business table, the trace arms and these two use a hash semi-join over a
+    scan of the business's rows (they are nearly the whole table here), so plans on real volumes
+    are for PR 9's measured run. No predicate changed.
+  - **Moved on from PR 2, checked (noah, 2026-12-07):** F3, the per-business lines by the call
+    rows' own `created_at` (`cost.py`, unit tests, and the time arm in (a) above); F5,
+    `usd_per_million_tokens`, `attempts` and `retries` read by those names, compared with 0012
+    by `test_pr2_alignment.py`, which no longer skips now that 0012 and `trace.rows` are on main;
+    F6, `test_guard_settles_traced_cost.py`, a fixture test that says it is vacuous today (fake
+    provider, every turn hands off before the model); H1's rule 5, `billable_attempts` (`attempts`
+    when nothing was reported, else `retries`) in `rows.py`, the H1 stub's contract, the guide
+    (§2.4) and the strict-xfail contract tests, and `maybe_billed` compared with `trace.rows` on a
+    grid of every outcome.
+  - **Merge-gate review round (2026-12-07; diego-backend the SQL, zara-safety the isolation, a
+    27-mutant pass with 26 killed and 1 survivor; applied by noah):**
+    - **zara F1 (blocking): the reader is a canary read path.** `"ops report reader"` is in
+      `READ_PATHS` and `OWNER_CONNECTION_PATHS` (`tests/canary/read_paths.py`, pinned in
+      `tests/test_canary_checks.py`): all seven statements in one snapshot, cost included, every
+      row in full as sorted JSON per table (a summary without `business_id` could hide a leak);
+      it ignores `k` (the reader refuses past its cap, never cuts). The plant gains a
+      `tool_audit` confirm row and an executed `pending_actions` row on the shared bait trace
+      (`test_leakage.OWNER_PLANT`, `APP_PLANT`), so every table has the other business's row on
+      that trace or in the window. A canary red proof removes every clause of the seven
+      statements: under RLS nothing leaks, as the owner all seven labels show the other
+      business. The hard gate's own count (`scripts/canary_gate.py`) now covers the reader, so
+      the builder's open question 2 needs no gate change. zara's OR-shape scenario (an arm
+      rewritten as `... AND created OR trace_id IN (...)`) is killed by the canary suite on its
+      own, as well as by the merge gate and the unit text pin.
+    - **zara F2:** `reader.read_rows` is now `read_rows_in_transaction` (it checks no role); a
+      unit test fails if any module under `src/` other than `reader.py` names it.
+    - **zara F3:** (a) builds the report as the CLI does (`costs=conversation_costs`,
+      `interval=session_latency_interval`) and checks that no trace, span or session id, the
+      other business or the actions' customer appears in either file.
+    - **zara F4:** the reader's docstring no longer says the alignment test waits for 0012.
+    - **diego 1 and the mutation pass's window gaps:** drops crossing `since`, crossing `until`,
+      covering the window and ending at `since` are read, one starting at `until` is not (each
+      drop told apart by its `count`); a root and an untraced call row at exactly `since` are
+      read, at exactly `until` are not; two identical `llm_calls` rows are both read (`UNION
+      ALL`).
+    - **diego 2 and the mutation pass's bound gaps:** a cap one below `llm_calls`' window count
+      is `RowCapExceeded` naming `llm_calls`, exactly at it the read is whole; inside the
+      reader's transaction the isolation is `repeatable read`, read-only is `on` and
+      `statement_timeout` is `30s`, and the same pooled connection is back to the role's own
+      timeout afterwards.
+    - **diego 3:** (c) matches `row-level security would not apply`.
+    - **diego 4:** the red-proof cases moved to `tests/opsreport/red_proofs.py` (no integration
+      mark); their pin, and a check that each case removes exactly the clauses it names, run in
+      `test_reader.py` with every unit run.
+    - **diego 5 (confirmed by noah):** the turn-row denominator is the rows read by both arms, so
+      "k of m" is a share of one population (every row read names a window trace or not). The
+      label now says so ("of those read (created in the window or of its traces)"); it is not
+      "turns stored in the window", which would need `created_at` on turn rows.
+    - **M20 (the survivor):** a unit test reads exactly `row_cap` rows in full, and the merge
+      gate's cap test does it on Postgres.
+    - **Merge gate now:** `tests/opsreport/test_reader_db.py`, 29 tests (was 26; the pin moved
+      out). **Re-run of the mutants (15, one at a time, `reader.py` restored byte-identical,
+      sha256 7248b705…):** M10, M12, M13 (both bounds), M16, M18, M19, M20, M22, M27, diego's four
+      drop predicates and zara's OR shape: all 15 killed by the merge gate on data and by the unit
+      tests; the OR shape also by the canary suite.
 
 ## H1 and H2 — `[HAND-WRITE]` (D16)
 - **H1 · `conversation_costs` (shesha, time-box 2 h):** turn rows and cost rows in, one
@@ -1122,6 +1271,12 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
     keyboard only, with M8's patterns; fixtures validated against the response model; counts
     beside every rate; "fixture data" on screenshots. Whether `web e2e` becomes required is
     decided with M8's close-out step 7 (question 9; sofia 6).
+- **From PR 4's review round** (diego 3 and 4, zara 4): the route calls
+  `read_report_rows(..., include_cost=False, row_cap=<its own>, statement_timeout_ms=<its own>)`,
+  so it never selects a cost row and needs no second snapshot or role check. It runs the row
+  parsing and `build_report` in `asyncio.to_thread`, or keeps its cap small and measured. It
+  calls `build_report` without `costs`, so the header names no model and no catalog version. A
+  test checks that the route's JSON has no `cost` key, no `usd` and no `catalog`.
 - **Starts** after PR 4's response model is fixed; size S–M; stays first in the cut order
   (sofia 16).
 - **Window:** M8 modules only; may merge.
@@ -1776,7 +1931,7 @@ decided item (none is decided yet).
 - **P9 Disk gate:** stop and ask shesha under 10 GiB free (a threshold, not a measurement).
 - **P10 Metrics windows:** 24 h, 7 d and "up to the retention"; a row cap.
 
-### Open questions (ask, don't invent; answered 2026-12-01 except 1 and 10)
+### Open questions (ask, don't invent; answered 2026-12-01 except 1, 10 and 11; 10 and 11 answered 2026-12-07)
 1. **Q4b:** which countries, and so which regions an exporter may use (blocks D15 and any hosted
    tracker). **Deferred to M10 with the exporter (D15 (b)); still open.**
 2. **Capacity:** sofia can take PR 6 in M9 under her conditions. Is the workload acceptable to
@@ -1803,6 +1958,10 @@ decided item (none is decided yet).
     `turn_feedback` row older than D4's 90 days? **Answered 2026-12-07 (shesha, as noah
     recommends): no change, on the condition that M11 commits its aggregates within 90 days of a
     window's first turn and nobody runs the purge across an open M11 window.**
+11. **Model names for a business's `admin`** (zara 4, PR 4's review round, 2026-12-07): may the
+    metrics page show which models answered and the catalog versions? D20 (a) lists only latency,
+    hand-off, abstention and turn counts. **Answered 2026-12-07 (shesha, as recommended): no.** The
+    header names them only beside cost, which the route never reads.
 
 ## Decided 2026-12-01 (shesha)
 Every decision as recommended ("Accept all"). "Decisions for shesha" above keeps the options and

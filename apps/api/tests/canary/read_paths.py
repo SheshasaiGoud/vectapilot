@@ -19,7 +19,8 @@ app with the business's own widget session, and M8 PR 3a's staff queue (`staff.h
 `staff.actions`: the queue, the detail, the actions view, the claim and the resolve) and its two
 GET routes through the real app with the business's own staff session, and M8 PR 3b's extraction
 review (`staff.extractions`: the review list, the detail and a decision with its state read) and
-its two GET routes. Add yours here, with no other change.
+its two GET routes, and M9 PR 4's ops report reader (`opsreport.reader`, all seven statements in
+one snapshot, over the trace bait). Add yours here, with no other change.
 
 **The business clause itself (M3 PR 3, ADR 0009 amendment).** Every path above runs as the app
 role, under RLS, so it would pass with a search whose SQL forgot `c.business_id = :business_id`:
@@ -84,6 +85,7 @@ import logging
 import secrets
 from collections.abc import Awaitable, Callable, Iterable, Iterator, Mapping
 from contextlib import AbstractAsyncContextManager, contextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime, timedelta
 from typing import Any, Final, Protocol
 from uuid import NAMESPACE_URL, UUID, uuid5
@@ -138,6 +140,8 @@ from vectapilot_api.guards.types import GUARD_RECORD, Check, Folded, RouteSlug, 
 from vectapilot_api.handoffs.store import NewHandoff, Origin, handoff_state, store_handoff
 from vectapilot_api.intents.policy import BusinessType, Priority
 from vectapilot_api.main import create_app
+from vectapilot_api.opsreport import reader as ops_reader
+from vectapilot_api.opsreport.rows import ReportRows, ReportWindow
 from vectapilot_api.retrieval.fusion import RRF_K, rrf_fuse
 from vectapilot_api.retrieval.router import TRACE_HEADER
 from vectapilot_api.retrieval.search import fused_search
@@ -1229,6 +1233,73 @@ async def staff_extraction_through_the_route(engine: AsyncEngine, me: Planted) -
     return {"GET /v1/staff/extractions/{id}": _response(response)}
 
 
+# ── M9 PR 4: the ops report's reader (`opsreport.reader`) ─────────────────────────────────────
+# Every statement names its business itself, so it runs on the owner's connection too. Both
+# businesses hold the same root span on the same trace id (`test_leakage.BAIT_SPAN_ID`,
+# `sessions.BAIT_TRACE_ID`), and on it an `llm_calls` row (its operation the business's canary), an
+# `embedding_calls` row, the widget turn, a confirm audit and a confirmed action, plus a drop and
+# an untraced embedding call written now: every table the reader reads has the other business's
+# row on the very trace or in the very window `me` asks for (zara F1).
+
+REPORT_TABLES: Final = (
+    ("trace_spans", "spans"),
+    ("llm_calls", "llm_calls"),
+    ("embedding_calls", "embedding_calls"),
+    ("widget_turns", "turns"),
+    ("tool_audit", "confirm_audits"),
+    ("pending_actions", "confirmed_traces"),
+    ("trace_drops", "drops"),
+)
+"""Each table the reader reads → its `ReportRows` field: one label each."""
+
+
+def report_window() -> ReportWindow:
+    """The last day, to a minute past now: the plant's rows, written at `now()`, all fall in it."""
+    now = datetime.now(UTC)
+    return ReportWindow(since=now - timedelta(days=1), until=now + timedelta(minutes=1))
+
+
+def shown_rows(rows: ReportRows) -> dict[str, str]:
+    """Every row the reader returned, in full (its `business_id` included), as sorted JSON per
+    table: a summary that dropped `business_id` would pass the leak check while the reader leaked
+    (zara F1). The rows hold no text: `llm_calls`' operation is the canary that shows the other
+    business's cost rows by name."""
+    return {
+        f"ops report reader:{table}": "\n".join(
+            sorted(
+                json.dumps(asdict(row), default=str, sort_keys=True) for row in getattr(rows, field)
+            )
+        )
+        for table, field in REPORT_TABLES
+    }
+
+
+async def ops_report_reader_with_cost(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`opsreport.reader`'s seven statements as `me`, in one snapshot, cost included (the owner
+    CLI's read), for the last day: each table's rows (`shown_rows`). `me`'s root span, its
+    `llm_calls` row (its operation `me`'s canary), embedding calls, turn, confirm audit, confirmed
+    action and drop are the positive control. Through `read_rows_in_transaction`, the reader's
+    half without the role check, so it also runs on the owner's connection, where only each
+    statement's own clauses keep the other business out (`read_report_rows` refuses that role:
+    tests/opsreport/test_reader_db.py (c)).
+
+    `k` is ignored: the reader refuses a table past its cap and never cuts one (`RowCapExceeded`),
+    so `k = 1` would test the refusal, not the clause; its statements have no ranking for a
+    business filter applied after a LIMIT to hide behind."""
+    async with business_transaction(engine, me.business_id, snapshot=True) as connection:
+        rows = await ops_reader.read_rows_in_transaction(
+            connection,
+            me.business_id,
+            report_window(),
+            include_cost=True,
+            row_cap=ops_reader.DEFAULT_ROW_CAP,
+            statement_timeout_ms=ops_reader.DEFAULT_STATEMENT_TIMEOUT_MS,
+        )
+    return shown_rows(rows)
+
+
 READ_PATHS: Final[dict[str, ReadPath]] = {
     "sql": sql_on_every_business_table,
     "vector_search": vector_search_as_staff,
@@ -1253,6 +1324,7 @@ READ_PATHS: Final[dict[str, ReadPath]] = {
     **REVIEW_PATHS,
     "GET /v1/staff/extractions": staff_reviews_through_the_route,
     "GET /v1/staff/extractions/{id}": staff_extraction_through_the_route,
+    "ops report reader": ops_report_reader_with_cost,
 }
 
 OWNER_CONNECTION_PATHS: Final[Mapping[str, SearchLegPath]] = {
@@ -1265,6 +1337,7 @@ OWNER_CONNECTION_PATHS: Final[Mapping[str, SearchLegPath]] = {
     **HANDOFF_PATHS,
     **STAFF_PATHS,
     **REVIEW_PATHS,
+    "ops report reader": ops_report_reader_with_cost,
 }
 """Read paths that also run on the owner's connection, where RLS never applies: each search leg's
 own `WHERE c.business_id = :business_id` is then the only thing between `me` and the other
@@ -1289,7 +1362,9 @@ one row per business. The counts (`urgent_open`, `unscreened_open`) are numbers 
 cannot read, and so are the marks (`ahead_marks`, M9 PR 6b: ids shared by both businesses' bait):
 their clauses have their own red proofs (`staff_open_counts`).
 M8 PR 3b's review statements (`REVIEW_PATHS`: the review list, the detail's two reads, the decision
-with its state read) run their clauses here too; `k` caps the list's page."""
+with its state read) run their clauses here too; `k` caps the list's page. M9 PR 4's ops report
+reader runs its seven statements' clauses here (zara F1: the subqueries' too); it ignores `k`
+(its docstring)."""
 
 HYBRID: Final = frozenset({"vector_search", "text_search", "rrf_fuse"})
 """What every hybrid read path runs (M3 PR 4): both legs and the fusion."""
