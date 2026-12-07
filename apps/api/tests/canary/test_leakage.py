@@ -2248,19 +2248,30 @@ async def test_red_proof_a_unique_key_without_business_id(owner_engine: AsyncEng
     assert len(problems) == 1 and "canary_probe_key" in problems[0], problems
 
 
+BUSINESS_ID_NOT_NULL: Final = text(
+    "SELECT attnotnull FROM pg_catalog.pg_attribute"
+    " WHERE attrelid = 'documents'::regclass AND attname = 'business_id'"
+)
+
+
 async def test_red_proof_a_partial_unique_key_without_business_id(
     owner_engine: AsyncEngine,
 ) -> None:
-    # Migration 0004's index with business_id forgotten: a predicate does not make it safe.
+    # Migration 0004's index with business_id forgotten: a predicate does not make it safe, not
+    # even one that names business_id. `business_id IS NULL` matches no row (the column is NOT
+    # NULL, 0002), so the index builds on any database: a local one where two eval businesses
+    # each hold an approved `faq` made the plain `status = 'approved'` probe fail to build.
     async with rolled_back(owner_engine) as connection:
+        # The premise first: if it ever breaks, this says so, not a duplicate key.
+        assert await connection.scalar(BUSINESS_ID_NOT_NULL), "documents.business_id is nullable"
         await connection.exec_driver_sql(
             "CREATE UNIQUE INDEX canary_probe_partial_key ON documents (source_id)"
-            " WHERE status = 'approved'"
+            " WHERE status = 'approved' AND business_id IS NULL"
         )
         problems = checks.key_problems(await load_key_indexes(connection))
 
     assert len(problems) == 1 and "canary_probe_partial_key" in problems[0], problems
-    assert "WHERE (status = 'approved'::text)" in problems[0], problems
+    assert "WHERE ((status = 'approved'::text) AND (business_id IS NULL))" in problems[0], problems
 
 
 async def test_red_proof_an_open_extra_policy(owner_engine: AsyncEngine) -> None:
