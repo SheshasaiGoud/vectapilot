@@ -30,7 +30,7 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
 from tests.auth.probes import CUSTOMER_PROBE, REVIEWER_PROBE, probe_app
-from tests.canary.checks import Planted
+from tests.canary.checks import Planted, new_canary
 from tests.canary.sessions import (
     BAIT_STAFF_ID,
     OWNER_SESSION_PLANT,
@@ -79,7 +79,7 @@ async def app_engine() -> AsyncIterator[AsyncEngine]:
 
 
 async def plant(owner: AsyncEngine, app: AsyncEngine, letter: str) -> Planted:
-    planted = Planted(f"canary-{letter}-{secrets.token_hex(4)}", f"canary-{secrets.token_hex(8)}")
+    planted = Planted(f"canary-{letter}-{secrets.token_hex(4)}", new_canary())
     params = {
         "b": planted.business_id,
         "canary": planted.canary,

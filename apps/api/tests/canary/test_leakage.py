@@ -45,7 +45,7 @@ from tests.canary.catalog import (
     load_relations,
     load_role_facts,
 )
-from tests.canary.checks import Planted
+from tests.canary.checks import Planted, new_canary
 from tests.canary.read_paths import (
     BAIT,
     BAIT_BOOKING_ID,
@@ -353,7 +353,7 @@ def configured_embedding() -> EmbeddingSpec:
 
 
 async def plant(owner: AsyncEngine, app: AsyncEngine, letter: str) -> Planted:
-    planted = Planted(f"canary-{letter}-{secrets.token_hex(4)}", f"canary-{secrets.token_hex(8)}")
+    planted = Planted(f"canary-{letter}-{secrets.token_hex(4)}", new_canary())
     spec = configured_embedding()
     booked, free = bait_slots(planted.business_id)
     params = {
