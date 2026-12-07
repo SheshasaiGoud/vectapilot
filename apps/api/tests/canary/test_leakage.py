@@ -82,6 +82,8 @@ from tests.canary.sessions import (
 from tests.canary.write_paths import WRITE_PATHS, served_with_tools, write_path_params
 from tests.canary.write_paths import confirm as confirm_through_the_api
 from tests.conftest import integration
+from tests.opsreport.red_proofs import FIELDS as REPORT_STATEMENTS
+from tests.opsreport.red_proofs import statement_text, without_clause
 from tests.retrieval.standins import hit
 from vectapilot_api import db
 from vectapilot_api.actions import confirm as confirm_module
@@ -103,6 +105,7 @@ from vectapilot_api.kb import store as kb_store
 from vectapilot_api.kb.store import ONE_APPROVED_INDEX, PostgresKbStore, vector_literal
 from vectapilot_api.kb.types import ContentKind, NewChunk, NewDocument
 from vectapilot_api.main import create_app
+from vectapilot_api.opsreport import reader as ops_reader
 from vectapilot_api.retrieval import vector as retrieval_vector
 from vectapilot_api.retrieval.types import MAX_K, SearchHit, TextQuery, VectorQuery
 from vectapilot_api.staff import actions as staff_actions
@@ -238,6 +241,17 @@ OWNER_PLANT: Final = (
         " CAST(:canary AS text)), :widget_customer_ref, repeat('d', 64), 'pending',"
         " now() + interval '15 minutes')"
     ),
+    # M9 PR 4 (zara F1): an action confirmed on the shared bait trace (`sessions.BAIT_TRACE_ID`),
+    # so the ops report reader's `CONFIRMED_TRACES` has the other business's row on the very trace
+    # it asks for. Only the owner may insert the confirm columns (0006's column grants). Its own
+    # customer, so no tool or staff read path sees it.
+    text(
+        "INSERT INTO pending_actions (business_id, tool, arguments, customer_ref,"
+        " confirm_token_sha256, status, expires_at, confirmed_at, confirm_trace_id, finished_at,"
+        " result)"
+        " VALUES (:b, 'book', '{}', 'cust-bait-confirmed', repeat('c', 64), 'executed',"
+        " now() + interval '15 minutes', now(), :trace_id, now(), '{}')"
+    ),
     # M6 PR 3: the extraction bait (read_paths.BAIT_EXTRACTION_ID), the same id in every business,
     # its one field's value and span the business's canary. Only the owner may choose an id.
     text(
@@ -264,6 +278,12 @@ APP_PLANT: Final = (
         "INSERT INTO tool_audit (business_id, tool, kind, phase, outcome, duration_ms, action_id)"
         " SELECT :b, 'book', 'write', 'propose', 'proposed', 1, id FROM pending_actions"
         " WHERE business_id = :b"
+    ),
+    # M9 PR 4 (zara F1): the confirm's audit on the shared bait trace, as the confirm route writes
+    # it (the app role's column grant), for the ops report reader's `CONFIRM_AUDITS`.
+    text(
+        "INSERT INTO tool_audit (business_id, tool, kind, phase, outcome, duration_ms, trace_id)"
+        " VALUES (:b, 'book', 'write', 'confirm', 'executed', 1, :trace_id)"
     ),
     # M6 PR 3: an extraction and its field as the route stores them, through the app role's
     # column grants (migration 0007): the database draws the id and sets both times.
@@ -971,6 +991,37 @@ async def test_red_proof_a_review_statement_without_its_business_clause_is_caugh
         return
     as_owner = checks.canary_leaks(await OWNER_CONNECTION_PATHS[target.path](owner_engine, a), a, b)
     assert any(b.business_id in problem for problem in as_owner), as_owner
+
+
+# M9 PR 4 (zara F1): the ops report reader's business clauses. Every table it reads has both
+# businesses' rows on the shared bait trace or in the window, so with its clauses gone the owner's
+# read shows the other business in every one of its labels; under RLS it still shows none. One
+# clause at a time is tests/opsreport/test_reader_db.py's (d), 16 cases with their own seed.
+
+
+async def test_red_proof_the_ops_report_reader_without_its_business_clauses_leaks_as_the_owner(
+    owner_engine: AsyncEngine,
+    fresh_engine: AsyncEngine,
+    planted: tuple[Planted, Planted],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    a, b = planted
+    path = "ops report reader"
+    for name in REPORT_STATEMENTS:
+        broken = without_clause(statement_text(name), None)
+        assert "business_id = :business_id" not in broken, name
+        monkeypatch.setattr(ops_reader, name, text(broken))
+
+    under_rls = checks.canary_leaks(await READ_PATHS[path](fresh_engine, a), a, b)
+    as_owner = await OWNER_CONNECTION_PATHS[path](owner_engine, a)
+    leaked = {
+        label
+        for label, shown in as_owner.items()
+        if b.business_id in shown and a.business_id in shown
+    }
+
+    assert under_rls == []  # RLS hides the missing clauses...
+    assert leaked == set(as_owner) and len(leaked) == len(REPORT_STATEMENTS)  # ...the owner not
 
 
 COUNTS: Final = {

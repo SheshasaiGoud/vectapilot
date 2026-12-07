@@ -15,7 +15,8 @@
   `actions/confirm.py` and the migrations, fails, whatever the statement's form (`SET col =`,
   `SET (a, b) = (...)`, an INSERT's column list). One reader is allowed (M5 PR 6): the tool-call
   eval's counts (`tooleval/writes.py`) read both columns to count unconfirmed writes from outside
-  the code they check, and every mention there must be a single SELECT with no writing word.
+  the code they check, and every mention there must be a single SELECT with no writing word. The
+  staff actions view (M8) and the ops report's reader (M9 PR 4) are readers under the same rule.
 - **Two routes under `/v1/agent`, and only the confirm writes:** PR 4 adds `POST /v1/agent`,
   which only proposes (its service stores a pending action through the store `main.py` hands it,
   and imports neither `tools.execute` nor `actions.pending`).
@@ -254,6 +255,9 @@ unconfirmed writes from outside the code it checks. It may read them, never set 
 STAFF_READER: Final = SRC / "staff" / "actions.py"
 """The staff actions view (M8 PR 3a): it reads `confirmed_at` to show when the customer confirmed
 (leo's list), on the app role. It may read it, never set it (ADR 0016 W2, ADR 0019)."""
+OPS_READER: Final = SRC / "opsreport" / "reader.py"
+"""The ops report's reader (M9 PR 4, leo 8): it reads `confirm_trace_id`, as the app role, to
+reconcile widget confirm requests with confirmed actions. It may read it, never set it."""
 WRITING_SQL: Final = re.compile(
     r"\b(insert|update|delete|merge|set|alter|truncate|grant|copy|call|do)\b", re.IGNORECASE
 )
@@ -272,10 +276,12 @@ def test_only_the_confirm_service_names_confirmed_at_in_sql() -> None:
         if path.parent.name != "versions" and sql_mentions(path.read_text("utf-8"))
     ]
 
-    assert setters == [CONFIRM_SERVICE, STAFF_READER, EVAL_READER]
+    assert setters == [CONFIRM_SERVICE, OPS_READER, STAFF_READER, EVAL_READER]
 
 
-@pytest.mark.parametrize("reader", [EVAL_READER, STAFF_READER], ids=["eval", "staff"])
+@pytest.mark.parametrize(
+    "reader", [EVAL_READER, STAFF_READER, OPS_READER], ids=["eval", "staff", "opsreport"]
+)
 def test_the_readers_only_read_the_confirm_columns(reader: Path) -> None:
     mentions = sql_mentions(reader.read_text("utf-8"))
 

@@ -417,6 +417,7 @@ def test_every_search_leg_also_runs_on_the_owners_connection() -> None:
     # M8 PR 2 added the hand-off status read (`handoffs.store`).
     # M8 PR 3a added the staff queue's statements (`staff.handoffs`, `staff.actions`).
     # M8 PR 3b added extraction review's statements (`staff.extractions`).
+    # M9 PR 4 added the ops report's reader (`opsreport.reader`, zara F1).
     legs = {name for name in READ_PATHS if name != "sql" and not API_ROUTE.match(name)}
     assert (
         legs
@@ -431,6 +432,7 @@ def test_every_search_leg_also_runs_on_the_owners_connection() -> None:
             *HANDOFF_PATHS,
             *STAFF_PATHS,
             *REVIEW_PATHS,
+            "ops report reader",
         }
     )
     assert set(TOOL_PATHS) == {
