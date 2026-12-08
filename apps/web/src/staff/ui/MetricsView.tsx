@@ -256,7 +256,7 @@ export function MetricsView({ view, actions }: { view: MetricsPageView; actions:
               {METRICS_WORDS.noTarget}
             </p>
             <div className="mt-4 flex flex-wrap items-end gap-3">
-              <div className="flex flex-col">
+              <div className="flex min-w-0 max-w-full flex-col">
                 <label htmlFor="vp-window" className="text-sm font-semibold">
                   {METRICS_WORDS.windowLabel}
                 </label>
@@ -264,7 +264,7 @@ export function MetricsView({ view, actions }: { view: MetricsPageView; actions:
                   id="vp-window"
                   value={view.window}
                   onChange={(event) => actions.setWindow(event.target.value as MetricsWindow)}
-                  className="mt-1 min-h-11 rounded-md border border-gray-600 bg-white px-3 py-2 text-sm"
+                  className="mt-1 min-h-11 max-w-full rounded-md border border-gray-600 bg-white px-3 py-2 text-sm"
                 >
                   {view.windows.map((option) => (
                     <option key={option.value} value={option.value}>

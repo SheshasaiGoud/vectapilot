@@ -209,7 +209,7 @@ export const METRICS_TITLE = "Staff metrics";
 export const METRICS_WINDOW_WORDS: Readonly<Record<MetricsWindow, string>> = {
   "24h": "Last 24 hours",
   "7d": "Last 7 days",
-  retention: "Everything kept (the trace retention period)",
+  retention: "Trace retention period",
 };
 
 /** The window as a caption says it: "last 24 hours", or the retention period with its length

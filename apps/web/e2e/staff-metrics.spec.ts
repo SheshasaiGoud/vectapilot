@@ -120,7 +120,7 @@ test.describe("staff metrics", () => {
     );
     await expectStaffChecks(page, "metrics 7 days, lower bound");
     await tabTo(page, select);
-    await typeAhead(page, "Every");
+    await typeAhead(page, "Trace");
     await expect(select).toHaveValue("retention");
     await expect(page.locator("table caption").first()).toContainText("trace retention period (14 days)");
     await expect(page.locator("#vp-lower-bound")).toHaveCount(0);

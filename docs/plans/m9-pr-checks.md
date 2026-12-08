@@ -1579,6 +1579,13 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
     `timedelta` with the `CAST(... AS interval)` kept); then `tests/canary`, `tests/staff` and
     `tests/test_canary_checks.py` on Postgres: 2,219 passed, 2 xfailed, and the canary gate counts
     359 (the 3 route tests and the `GET /v1/staff/metrics` read path included).
+  - **CI's first `web e2e` (not required) on #106:** 7 phone tests failed with a 10 px sideways
+    scroll. The window `<select>` takes the width of its longest option, and CI's Linux fonts are
+    wider than macOS's, so at 360 px it overflowed (a WCAG 1.4.10 reflow defect, not a flake).
+    Fixed with shesha's yes: the option reads "Trace retention period" (the caption still gives
+    the days), and the select may shrink (`max-w-full`, its column `min-w-0`). The e2e type-ahead
+    now types "Trace". Reproduced locally first with a forced wide font: the overflow failures
+    before the fix, 22 of 22 metrics e2e after it, then the full e2e at 456 passed.
 
 ## PR 6b — `m9/queue-marker` (diego the API, sofia the UI; zara reviews) · S · only under D21 (a)
 - An API marker that closes M8's known limit Z5: an unscreened hand-off beyond page 1 that
