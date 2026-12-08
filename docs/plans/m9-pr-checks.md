@@ -170,7 +170,9 @@ and refused for health types). Each keeps its conditions below for the milestone
   - **Not chunk or source ids** (zara Z5, ananya B1): beside `session_id` for up to 90 days they
     say which clinic document a customer's health question hit. Chunk ids stay in the harness's
     `results.jsonl`. The `answer` span reads only `outcome`, `reason`, `model_called`, the counts
-    `hits`, `evidence` and `cited`, and `top_score`/`min_score` as floats from an `AnswerRun`.
+    `hits`, `evidence` and `cited`, and `top_score` as a float from an `AnswerRun`; `min_score`
+    (the threshold, configuration rather than the return value) comes from the `rag_answer` child
+    span, never the `answer` span [amended 2026-12-07 (shesha; noah, leo, zara)].
   - **The `guard` child span** keeps `action`, `decided_by`, `durations_ms` and `error_type` only:
     not `findings` counts or `invisible`, which reveal red-flag and PII categories (zara Z5).
   - **`tool_call`:** `tool`, `kind`, `phase`, `outcome`, `audited` and `action_id` (not a
@@ -258,7 +260,9 @@ and refused for health types). Each keeps its conditions below for the milestone
     suppresses an exception, and passes `progress` through as the same object. The service's
     `propagate` types (`GuardWithheld`, `GuardRefused`, `CapReached`) map to `refused`, not
     `error`. A wrapper inside `AgentService`'s own `asyncio.timeout` sees its expiry as
-    `cancelled`, so timeouts and hand-off reasons are read from `agent_turn` only.
+    `cancelled`, so timeouts and hand-off reasons are never read from a wrapper's span: a report
+    reads them from the row, then the `turn` span, then `agent_turn` [amended 2026-12-08
+    (shesha; diego, noah), PR 3 round 2].
   No span code goes inside a measured service (`AnswerService`, `KbService`, the retrieval
   search, `AgentService`, the extraction service, the tool executor), a fenced file (O6) or a
   `[HAND-WRITE]` module (`run_turn`, `route_message`, `vector_search`, `text_search`,
@@ -986,7 +990,9 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   not measurements.
 
 ## PR 3 — `m9/edge-spans` (diego; leo reviews the tool and confirm wrappers, zara the turn and guard spans, noah the tree) · M · after PR 2
-- Spans by wrapping (O4), each built only in `create_app` and only when `trace_store = on`:
+- Spans by wrapping (O4): the four wrappers built only in `create_app` and only when
+  `trace_store = on`; the inline spans run at every setting, into the buffer the no-op sink
+  discards at the default (PR 1's design; reworded after leo's and zara's review of PR 3):
   - `session.lookup` in `get_customer_session` and the staff session dependency (the session's
     `sessions.id` and business into the buffer; nothing of the staff member);
   - `turn` around `bounded_turn` in `widget/messages.py` (the guard and the agent inside it);
@@ -1019,6 +1025,188 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   else dropped); the canary adds `token_sha256(TOKEN)`, `STAFF_ID` and the staff session id
   under every key.
 - **Window:** touches only M8 modules and `create_app`'s wiring; may merge.
+- **Built (2026-12-07, diego; for leo's, zara's and noah's review).** Branch `m9/edge-spans` from
+  `main` at d341546. No migration (0012's names and keys already cover every span and attribute
+  here; a test runs the writer's rows through its CHECK mirror), no new setting, no package.
+  - **The wrappers** (`trace/edges.py`): `TracedRouter`, `TracedAnswers`, `TracedLoop` and
+    `TracedProposalStore`, typed against `IntentRouter`, `AnswerSource`, `TurnLoop` and
+    `ProposalStore`, each with `.inner`; one `unwrap()`; the closed set `TRACE_WRAPPERS`;
+    `traced(Collaborators, refused=…, artifact=…, loaded=…)`. Every argument forwarded as the same
+    object (`progress` included), the return value returned as the same object, exceptions and
+    cancels unchanged through `span()`; the `propagate` types end a span `refused`. Attributes
+    only from closed fields of the return value (plus `proposal.tool`), read under a guard so a
+    wrapper never raises its own exception (an unexpected type sets nothing and is counted:
+    `SpanHandle.reject`, new). `action_id` only from a `PendingAction` or a `ConfirmResponse`;
+    `router_artifact` only when the recorded sha256 equals the loaded model's (compared at
+    construction; otherwise left out and counted on every span).
+  - **The wiring** (`main.py`): `collaborators(store, answers, propagate)` returns them as given,
+    or with `trace_store = "on"` wrapped once per branch and shared by both guarded services;
+    `agent_service(served, parts, propagate=…)`; `loop=run_turn` is passed explicitly (the
+    default it already was), so at the default every service holds exactly the objects it held.
+    `app.state.pending_actions` and `app.state.answer_service` are never reassigned.
+  - **Inline spans in M8 code:** `session.lookup` in `get_customer_session` and `StaffAccess`
+    (status only: `refused` when no session matched); `turn` around `bounded_turn` (kind, a
+    hand-off's reason, priority and intent with status `handoff`; a 429 `refused` with its
+    status; the outer bound `timeout`) and `turn.store` outside the store's bound (an expiry is
+    `timeout`) in `widget/messages.py`; `confirm` around `service.confirm(...)` alone in
+    `widget/confirm.py` (`action_id`, `tool`, `outcome` from the result). The inline spans run
+    at the default too, into the buffer the no-op sink drops (PR 1's design); they change no
+    response (tests below). `session_id` on every widget root comes from the buffer (PR 1 and
+    2), also for a turn whose store failed (a test).
+  - **Tests:** `tests/trace/test_edges.py` (79: forwarding by identity, nothing from arguments,
+    exceptions, `TimeoutError` and cancels unchanged, the four `propagate` types `refused`, the
+    source rules, unexpected return values, the readers; through `AgentService`: a router
+    timeout before and after scoring and a router error after scoring give the same response with
+    the wrappers as without, the harness cap propagates as `refused`, a withheld ticket gives
+    the same `guard_output` response); `tests/trace/test_edge_app.py` (30: no wrapper at the
+    default, guarded and not; trace-on variants of M7's three G13 tests and the red-team pipeline
+    comparison through `unwrap()`, extra layers only `TRACE_WRAPPERS`; `app.state.answer_service`
+    and `pending_actions` type and identity; the router wrapper shared and carrying the loaded
+    artifact; the span tree of a widget turn for a red-flag hand-off, an answer, a reply, a
+    `confirmation_required` and a confirm request, plus a refused confirm, a failed and a hung
+    store; `/v1/agent` and widget responses equal with tracing off and on, four messages each;
+    the writer's rows for each turn kind fit 0012's names and `attrs` CHECK mirror;
+    `test_answer_runner.py:220-224`'s trace-on variant; no harness names a wrapper);
+    `tests/trace/test_canary.py` (one root, only each route's own edge spans, and
+    `token_sha256(TOKEN)`, `STAFF_ID` (dashed and hex) and, on staff routes, the staff session id
+    checked under every attribute key of every span; the session routes' edge spans as a
+    positive control). M7's G13 tests and `test_answer_runner.py` are byte-unchanged. The
+    router is a stand-in, the loop a scripted one in `run_turn`'s place: neither is a hand-write.
+  - **Integration, written and only collected here:** `tests/trace/test_edge_store_db.py` (the
+    five fixture turns' traces through `open_trace_store` as the app role: 0012's real CHECKs
+    accept every edge span, the tree reads back, the session on the root only, b sees none of
+    a's spans). Its fixture and rows were checked without a database.
+  - **Trace-on runs, unit level, once** (a scratch pytest plugin: `trace_store = "on"` in every
+    `make_settings`, the record sink installed for the session, a buffer open around every test,
+    traces to memory): `tests/parity`, `tests/redteam/test_cases.py` and
+    `tests/redteam/test_answer_runner.py`, 316 passed, 8 skipped, 113 xfailed both ways; all 437
+    per-test outcomes and JUnit properties equal; `parity_gate.py`'s output byte-identical (413
+    traces and 252 in-process records seen, so the run was not vacuous). The parity routes run
+    the harness pipeline (no wrapper), as designed.
+  - **[proposal]s, for review:** (1) a refused confirm (`ActionNotFound`, every refusal by W6)
+    ends the `confirm` span `refused`, not `error` (leo); (2) the `answer` span has no
+    `min_score`: it is the threshold from configuration, not the return value, and its
+    `rag_answer` child span carries it (O1 names it for the answer span; noah); (3) the router
+    span carries the decision's route `priority` too (a closed field of the return value); (4)
+    `session.lookup` is `refused` when no session matched, though such a request has no trace id
+    and stores nothing today; (5) the `turn` span carries the 429's `http_status`.
+  - **Open, for shesha:** none of PR 3's own; the 0012 fence held (no migration needed).
+- **Review round 1 (2026-12-07; leo-agents, zara-safety, noah-evals read-only; a mutation run;
+  applied by diego).** Still no migration, setting or package; 0012 and the O6 fence untouched.
+  - **Tree state first (zara 2):** the mutation driver had died mid-run and left its mutant E3
+    (`refused=(*self._refused, CancelledError)` on the loop span) in `trace/edges.py`; reverted
+    to the baseline bytes (sha256 checked against the run's baseline) before any other change.
+  - **The `turn` span is the reconciliation source for a turn without a row (noah F1-F3):** one
+    span around both branches of `post_message` (`guards_not_configured` too); `turn_timeout`'s
+    hand-off is built inside it, so an outer-bound timeout keeps kind, reason and priority with
+    status `timeout` (`turn_attrs(..., timed_out=)`). Documented in `edges.py`: a report reads
+    kind, reason, priority and intent from the row, then this span, then `agent_turn`. Tests:
+    noah's probe as an app-level tree test (bound 0.2 s, a hung proposal store, a failing hand-off
+    store), and every guard hand-off path (red flag, `guard_error`, `guards_not_configured`)
+    carries them with no `agent_turn`. PR 4's side (a `timeout` turn span is `timed_out`) is noah's.
+  - **The confirm span (leo 1):** `ConfirmFailed` and `OutcomeUnknown` end it `error` with their
+    `error_type`, the 503 the same with tracing off and on; a cancel through the route function
+    re-raises `CancelledError`, the task ends cancelled, the span `cancelled`.
+  - **The canary through the wrappers (zara 1):** `tests/trace/test_canary.py` now sends G10's
+    canary through all four wrappers (`/v1/widget/messages` and `/v1/agent`, a proposal and an
+    answer), with `STAFF_ID` (dashed and hex), `token_sha256(TOKEN)` and the canary's mark planted
+    in the proposal's arguments and summary: nothing in the trace, its rows or stderr, nothing
+    under any key; positive control that `router_artifact` and `proposal.store`'s `action_id` are
+    set from their sources. Kept as a test, zara's mutation check: an `_action_attrs` that sets
+    `STAFF_ID`, and a `traced(...)` miswired with another SHA-256, are each named by both checks.
+  - **`router_artifact` (leo 2, zara 3):** `create_app` passes `loaded=router_artifact` (one
+    source, no repeated expression); the docstrings say the comparison only guards a later
+    miswiring of `artifact=`, since both come from `load_router_model`'s hash of the file.
+  - **Tracing never costs the urgent hand-off (zara 5):** the red-flag hand-off the store receives
+    is equal with tracing off and on, also with the buffer at its cap (every `reserve()` False).
+  - **Docstrings:** the router span's `intent` is what the router returned, never the decision
+    followed (leo 4); the confirm span's `outcome` cannot tell a W5 replay, so the confirm cell
+    reads the `tool_call` record (noah F5). `TraceWrapper` (unused) removed (leo 3).
+  - **Integration (noah F4):** `test_edge_store_db.py` also checks each span's own row,
+    `parent_span_id`, `seq`, `start_offset_ms`, `duration_ms` and `approximate = false`.
+    Collected only here; the lead runs it.
+  - **Mutation run (44 mutants over `edges.py`, `context.py`, `main.py`, `auth/dependencies.py`,
+    `widget/messages.py` and `widget/confirm.py`, one at a time, files restored and sha256
+    checked after each):** 38 killed first time, 6 survived and 5 of them now killed: E12 (`cited`
+    from `evidence`: a run whose three counts differ), M5 (`refused=()` in `create_app`: every
+    wrapper's `refused` is the service's `propagate`, guarded and not), A1 and A2 (no session not
+    marked `refused`) and A4 (the customer lookup's span inside its bound): the dependency called
+    inside an opened buffer, since such a request has no trace. E3 (a cancel listed as
+    `refused`) is an equivalent mutant (`exception_status` checks a cancel first); that order is
+    now pinned by a test. New mutants for this round (the timed-out turn, `guards_not_configured`'s
+    span, the confirm span widened to every `Exception` or swallowing a cancel) are all killed.
+  - **Open, for shesha:** whether O1's `answer` line (above) should say `min_score` comes from the
+    `rag_answer` child span (proposal (2); noah, leo and zara agree). Recommended: yes, as a
+    one-line amendment by maya; this round leaves O1's text as decided. → Decided yes on
+    2026-12-07 (round 2 below).
+- **Round 2 (2026-12-07; decided by shesha; applied by noah, the ops report's owner).** No
+  migration, setting or package; 0012 and the O6 fence untouched; no `[HAND-WRITE]` body touched
+  (`opsreport/conversation.py` H1 and `opsreport/interval.py` H2 stay stubs).
+  - **PR 4's reading of the `turn` span lands with PR 3** (`opsreport/traffic.py`): a turn's kind
+    and reason come from its `widget_turns` row, then the `turn` span (new `KindSource` `"turn"`),
+    then `agent_turn`, then `unknown`; a span decides only with a response kind (`TURN_KINDS`),
+    its reason only on a hand-off and only in the code shape. A `turn` span the bound ended
+    (`timeout` without `error_type`, review below) makes the turn timed out (`Turn.bound_expired`)
+    even when no row and no `agent_turn` says `turn_timeout` (an outer-bound expiry records
+    `agent_turn` kind `error`). The span's `priority` and `intent` are not read (no priority cell;
+    the intent stays `agent_turn`'s); the one new key read is `error_type` (review below, in 0012's
+    `ATTR_KEYS`). `report.py` labels every source in the order tried
+    (`KIND_SOURCE_LABELS`) and says what counts as timed out.
+  - **`trace/edges.py`'s docstrings reconciled:** the module no longer says timeouts and hand-off
+    reasons come from `agent_turn` only; it and `turn_attrs` state the order above, now true.
+  - **O1 amended:** the `answer` span's `min_score` comes from the `rag_answer` child span.
+  - **Tests:** `tests/opsreport/test_edge_traffic.py` feeds `collect_traffic` and `build_report`
+    the rows of PR 3's real app-level trees (test_edge_app.py's `widget_turn`, the real writer
+    into memory, the reader's own `span_row` and `turn_row`): a red-flag hand-off with a failed
+    store (`turn`, never `unknown`), the 0.2 s bound with a hung proposal store (a timed-out
+    `turn_timeout` hand-off, the latency cell's timeout counted), and normal turns with a row
+    (still `row`, and the row wins where it and the span disagree); red proofs without the span;
+    the three trees give the same bytes in any row order. Hand-written rows in
+    `test_traffic.py` cover shapes the app never writes (no or a foreign kind, an off-shape
+    reason, a stray reason, each span status); `test_pr2_alignment.py` checks the `turn` name and
+    `timeout` status against 0012 and `trace.types`; `test_report.py` pins the labels.
+  - **Mutation check (3 mutants on `_turn`, file restored by sha256):** no `turn` source, no
+    `timeout` status, the span before the row: each killed by the app-level tests.
+  - **Open, for shesha:** O4's "Span exit and statuses" line (leo 7) still ends "so timeouts and
+    hand-off reasons are read from `agent_turn` only". Its point (never from a wrapper's status)
+    holds, but the words now contradict this round. Proposal: "...so they are never read from a
+    wrapper's span: a report reads them from the row, then the `turn` span, then `agent_turn`".
+    Not applied: only O1's amendment was decided. → Decided yes on 2026-12-08 (shesha); applied
+    to O4 above.
+- **Round 2 review (2026-12-07; diego-backend read-only, a 25-mutant pass over `traffic.py` and
+  `report.py`: 18 killed, 7 survived; applied by noah).** No migration, setting or package; no
+  `[HAND-WRITE]` body touched.
+  - **diego 1 (applied, as defence):** a `TimeoutError` that is not the bound's
+    (`bounded_turn` re-raises it) ends the `turn` span `timeout` too, with `error_type`; only the
+    bound's own mark leaves `timeout` without one. `bound_expired` now also needs `error_type`
+    absent, and `error_type` is in `ATTRS_READ`. Probe: today such a request stores no trace at
+    all (the exception leaves `TraceRoot` before the outer error middleware sends the 500, so no
+    `X-Trace-Id`: `untraced`, `app_error`, a log line only), so diego's over-count could not
+    happen yet; `test_edge_traffic.py` pins that, `test_traffic.py` pins the rule on fixture rows.
+    Residual: an exception class whose name fails `ClassName` (non-ASCII, over 100 characters)
+    would lose `error_type` and still read as the bound. Docstrings and the markdown row say "a
+    `turn` span the bound ended: `timeout`, no `error_type`".
+  - **diego 2 and 3 (applied):** the synthetic row/span conflict and the attribute-less `timeout`
+    case are marked synthetic in their tests; `kind_source`'s docstring says the `turn` span is
+    the source for any turn whose row was not stored.
+  - **diego 4:** decided 2026-12-08 (shesha): O4's wording amended as proposed.
+  - **Decided 2026-12-08 (shesha, each as recommended):**
+    - O4's leo-7 line amended (above).
+    - The `ClassName` residual is accepted and documented: ordinary class names always keep
+      `error_type`, and today a stray `TimeoutError` stores no trace; no `reason == turn_timeout`
+      requirement (it would drop the "attributes lost, still timed out" case).
+    - Widget turns that crash before a response (`app_error`, `untraced`: a `trace_untraced` log
+      line only) stay invisible to the ops report in PR 3. **Follow-up (M9 PR 9 close-out or
+      M10):** decide whether untraced app errors are counted per business (for example in
+      `trace_drops`), which would touch PR 2's write path and 0012's successor, not 0012.
+  - **Survivors, each now killed (re-applied one at a time, files restored, sha256 checked):**
+    R04 (the report's `timeouts` cell from the reason alone: the attribute-less bound tree now
+    asserts the cell, the latency cell and the markdown row), M08 (the span's reason over the
+    row's), M13 (a `turn` span ended `error` claiming the kind), M15 and M16 (reads by
+    `.get(key, default)` or `attrs[key]` outside `ATTRS_READ`: the scan now matches every read by
+    key), M17 (the span's `intent` read), M20 (the last `turn` span read, not the first by
+    `seq`). Three new mutants on diego 1's rule (`error_type` ignored, inverted, or dropped from
+    `ATTRS_READ`) are killed too.
 
 ## PR 4 — `m9/ops-report` (noah; diego reviews the SQL, zara the isolation) · M · starts after PR 1 on fixtures, merges after PR 2 · D5–D8, D16
 - Pure aggregation functions plus one reader that runs as the app role inside

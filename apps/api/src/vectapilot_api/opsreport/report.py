@@ -38,7 +38,13 @@ from vectapilot_api.opsreport.latency import (
     latency_section,
 )
 from vectapilot_api.opsreport.rows import DROP_UNITS, ReportRows, ReportWindow
-from vectapilot_api.opsreport.traffic import UNKNOWN, Traffic, collect_traffic, opaque
+from vectapilot_api.opsreport.traffic import (
+    UNKNOWN,
+    KindSource,
+    Traffic,
+    collect_traffic,
+    opaque,
+)
 
 SYNTHETIC_LABEL: Final = (
     "synthetic: the pilot businesses are fictional (business-context §6); every number here"
@@ -76,6 +82,13 @@ INTERVAL_LABEL: Final = (
     "the interval is a seeded percentile bootstrap that resamples sessions (D8 (a)); it"
     " undercovers at small n, and a zero-width one is called degenerate, not a 95 % interval"
 )
+KIND_SOURCE_LABELS: Final[Mapping[KindSource, str]] = {
+    "row": "the `widget_turns` row",
+    "turn": "the route's `turn` span",
+    "agent_turn": "the `agent_turn` record",
+    "none": "no source (kind `unknown`)",
+}
+"""Every `traffic.KindSource`, in the order a turn's kind is looked for (a test pins both)."""
 LABELS: Final = (
     SYNTHETIC_LABEL,
     SERVER_SIDE_LABEL,
@@ -142,9 +155,14 @@ class TrafficCounts(_Closed):
     """`error` (an app error after the response started) is counted apart from `refused`."""
     turns_by_kind: dict[str, int]
     kind_source: dict[str, int]
-    """Where each turn's kind came from: its `widget_turns` row, its `agent_turn`, or neither."""
+    """Where each turn's kind and reason came from, tried in this order: `row` (its `widget_turns`
+    row), `turn` (the widget route's inline `turn` span, PR 3: any turn whose row was not stored,
+    and the only source for a guard's hand-off and for an outer-bound timeout's reason),
+    `agent_turn`, or `none` (`KIND_SOURCE_LABELS`)."""
     handoffs_by_reason: dict[str, int]
     timeouts: int
+    """Turns whose reason is `turn_timeout` or whose `turn` span the outer bound ended (status
+    `timeout` without `error_type`; a stray `TimeoutError` is never counted here)."""
     agent_turns: tuple[Count, ...]
     """`agent_turn` records by (kind, reason), every route."""
     router_timeouts: int
@@ -340,9 +358,18 @@ def _md_traffic(traffic: TrafficCounts) -> str:
     rows = [
         ("Turns served", f"{traffic.turns} ({traffic.sessions} sessions)"),
         ("Turns by kind", _map(traffic.turns_by_kind)),
-        ("Where each turn's kind came from", _map(traffic.kind_source)),
+        (
+            "Where each turn's kind came from (first found: "
+            + "; ".join(f"`{source}` {label}" for source, label in KIND_SOURCE_LABELS.items())
+            + ")",
+            _map(traffic.kind_source),
+        ),
         ("Hand-off turns by reason", _map(traffic.handoffs_by_reason)),
-        ("Timed-out turns (`turn_timeout`)", str(traffic.timeouts)),
+        (
+            "Timed-out turns (`turn_timeout`, or a `turn` span the bound ended: `timeout`, no"
+            " `error_type`)",
+            str(traffic.timeouts),
+        ),
         ("Router timeouts (`agent_turn`)", str(traffic.router_timeouts)),
         ("Turns without a `widget_turns` row", _share(traffic.turns_without_row)),
         (

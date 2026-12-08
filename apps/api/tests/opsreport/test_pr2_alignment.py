@@ -7,8 +7,8 @@ without importing PR 2's code, so its names are written out here and in `opsrepo
   `id`, `created_at`, `expires_at`), and the report's closed lists are 0012's (drop reasons, call
   outcomes, span names, statuses, attribute keys, KB operations, the span retention default).
 - **Against PR 2's code** (`test_the_mirrors_match_pr2s_code`): `MAYBE_BILLED_OUTCOMES`, the
-  maybe-billed rule on a grid of rows, the drop units, the retention, and `agent_turn`'s missing
-  kind on an error.
+  maybe-billed rule on a grid of rows, the drop units, the retention, `agent_turn`'s missing
+  kind on an error, and the `turn` span's name and `timeout` status (PR 3's reading, 2026-12-07).
 
 **Both run** since PR 2 merged (#101, 0012 and `vectapilot_api.trace.rows` on main): a drift fails
 here before any report reads a wrong column. They no longer skip when either is missing (a moved
@@ -41,7 +41,9 @@ from vectapilot_api.opsreport.traffic import (
     ATTRS_READ,
     ERROR_KIND,
     RAG_ANSWER,
+    TIMEOUT_STATUS,
     TOOL_CALL,
+    TURN_SPAN,
 )
 from vectapilot_api.trace import rows as trace_rows
 from vectapilot_api.trace import types as trace_types
@@ -104,10 +106,12 @@ def migration_differences(migration: ModuleType) -> list[str]:
         found.append("trace_spans.retention_days: PR 4's default differs from 0012's")
     if ROOT_SPAN != migration.ROOT:
         found.append("trace_spans.name: PR 4's root differs from 0012's")
-    if not {AGENT_TURN, RAG_ANSWER, TOOL_CALL} <= set(migration.SPAN_NAMES):
+    if not {AGENT_TURN, RAG_ANSWER, TOOL_CALL, TURN_SPAN} <= set(migration.SPAN_NAMES):
         found.append("trace_spans.name: a span PR 4 reads that 0012 does not allow")
     if ERROR_KIND not in migration.STATUSES:
         found.append("trace_spans.status: PR 4's error status is not 0012's")
+    if TIMEOUT_STATUS not in migration.STATUSES:
+        found.append("trace_spans.status: PR 4's timeout status is not 0012's")
     unknown_keys = sorted(ATTRS_READ - set(migration.ATTR_KEYS))
     found += [f"trace_spans.attrs.{key}: read by PR 4, not in 0012" for key in unknown_keys]
     if set(migration.KB_OPERATIONS) != KB_OPERATIONS:
@@ -160,6 +164,9 @@ def code_differences(trace_rows: ModuleType, trace_types: ModuleType) -> list[st
         found.append("DROP_UNITS differ from trace.types.STORED_DROP_UNITS")
     if SPAN_RETENTION_DAYS != trace_rows.SPAN_RETENTION_DAYS:
         found.append("SPAN_RETENTION_DAYS differs from trace.rows")
+    names = (str(trace_types.SpanName.TURN), str(trace_types.SpanStatus.TIMEOUT))
+    if names != (TURN_SPAN, TIMEOUT_STATUS):
+        found.append("TURN_SPAN or TIMEOUT_STATUS differs from trace.types")
     error_turn = trace_rows.record_attrs(trace_types.RecordKind.AGENT_TURN, {"kind": ERROR_KIND})
     if error_turn.get("kind") is not None:
         found.append("an error agent_turn keeps its kind in trace.rows: traffic's rule is wrong")
@@ -193,8 +200,8 @@ def faithful_migration(**changes: object) -> ModuleType:
         "CALL_OUTCOMES": tuple(sorted(CALL_OUTCOMES)),
         "SPAN_RETENTION_DAYS": SPAN_RETENTION_DAYS,
         "ROOT": ROOT_SPAN,
-        "SPAN_NAMES": (ROOT_SPAN, AGENT_TURN, RAG_ANSWER, TOOL_CALL),
-        "STATUSES": ("ok", ERROR_KIND),
+        "SPAN_NAMES": (ROOT_SPAN, TURN_SPAN, AGENT_TURN, RAG_ANSWER, TOOL_CALL),
+        "STATUSES": ("ok", ERROR_KIND, TIMEOUT_STATUS),
         "ATTR_KEYS": tuple(sorted(ATTRS_READ)),
         "KB_OPERATIONS": tuple(sorted(KB_OPERATIONS)),
     } | changes
@@ -242,10 +249,21 @@ def test_a_faithful_migration_shows_no_difference() -> None:
         ),
         ({"ROOT": "request"}, "trace_spans.name: PR 4's root differs from 0012's"),
         (
-            {"SPAN_NAMES": (ROOT_SPAN, AGENT_TURN, TOOL_CALL)},
+            {"SPAN_NAMES": (ROOT_SPAN, TURN_SPAN, AGENT_TURN, TOOL_CALL)},
             "trace_spans.name: a span PR 4 reads that 0012 does not allow",
         ),
-        ({"STATUSES": ("ok",)}, "trace_spans.status: PR 4's error status is not 0012's"),
+        (
+            {"SPAN_NAMES": (ROOT_SPAN, AGENT_TURN, RAG_ANSWER, TOOL_CALL)},
+            "trace_spans.name: a span PR 4 reads that 0012 does not allow",
+        ),
+        (
+            {"STATUSES": ("ok", TIMEOUT_STATUS)},
+            "trace_spans.status: PR 4's error status is not 0012's",
+        ),
+        (
+            {"STATUSES": ("ok", ERROR_KIND)},
+            "trace_spans.status: PR 4's timeout status is not 0012's",
+        ),
         (
             {"ATTR_KEYS": without(tuple(sorted(ATTRS_READ)), "routing")},
             "trace_spans.attrs.routing: read by PR 4, not in 0012",
@@ -262,6 +280,10 @@ def test_each_kind_of_drift_from_0012_is_named(changes: dict[str, object], expec
 
 class Kind:
     AGENT_TURN = "agent_turn"
+
+
+class Status:
+    TIMEOUT = "timeout"
 
 
 def faithful_code(**changes: object) -> tuple[ModuleType, ModuleType]:
@@ -288,6 +310,8 @@ def faithful_code(**changes: object) -> tuple[ModuleType, ModuleType]:
     rows.record_attrs = record_attrs  # type: ignore[attr-defined]
     types.STORED_DROP_UNITS = changes.get("units", DROP_UNITS)  # type: ignore[attr-defined]
     types.RecordKind = Kind  # type: ignore[attr-defined]
+    types.SpanName = SimpleNamespace(TURN=changes.get("turn", TURN_SPAN))  # type: ignore[attr-defined]
+    types.SpanStatus = Status  # type: ignore[attr-defined]
     return rows, types
 
 
@@ -315,6 +339,7 @@ def test_faithful_code_shows_no_difference() -> None:
             ["DROP_UNITS differ from trace.types.STORED_DROP_UNITS"],
         ),
         ({"retention": 30}, ["SPAN_RETENTION_DAYS differs from trace.rows"]),
+        ({"turn": "widget_turn"}, ["TURN_SPAN or TIMEOUT_STATUS differs from trace.types"]),
         (
             {"keeps_error_kind": True},
             ["an error agent_turn keeps its kind in trace.rows: traffic's rule is wrong"],

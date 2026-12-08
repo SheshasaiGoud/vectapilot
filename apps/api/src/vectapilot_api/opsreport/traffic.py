@@ -7,13 +7,25 @@ final message handed to the server; server-side only). A **confirm request** (th
 route) is not a turn: it has its own cell, reconciled against `tool_audit` and
 `pending_actions.confirm_trace_id` (leo 8). Every other route is counted by its template only.
 
-**What a turn was** comes from two places, in this order: M8's `widget_turns` row (the response's
-kind, a hand-off's reason, an answer's outcome, the session's channel and UI language), then the
-`agent_turn` span (kind and reason; an `agent_turn` whose span status is `error` stores no kind, so
-its kind is `error`, PR 2's `trace.rows.record_attrs`). Without either the kind is `unknown`. An
-answer turn's outcome, abstain reason and `model_called` come from its `rag_answer` span, else the
-row's outcome. The router's `decided_by`, `routing`, `router_timeout` and the intent come from
-`agent_turn` only, as timeouts and hand-off reasons do: never from a wrapper's status (leo 7).
+**What a turn was** comes from three places, in this order (PR 3's `trace.edges.turn_attrs`;
+noah F1-F3, decided by shesha 2026-12-07): M8's `widget_turns` row (the response's kind, a
+hand-off's reason, an answer's outcome, the session's channel and UI language), then the route's
+inline `turn` span (the response's kind and a hand-off's reason: the only source for a guard's
+hand-off, which has no `agent_turn`, and for an outer-bound timeout, whose `agent_turn` says only
+`error`), then the `agent_turn` span (kind and reason; an `agent_turn` whose span status is `error`
+stores no kind, so its kind is `error`, PR 2's `trace.rows.record_attrs`). A span decides only
+when its kind is one of `TURN_KINDS` (or, for `agent_turn`, `error`); otherwise the next source
+does. Without any the kind is `unknown`. A turn is **timed out** when its reason is
+`turn_timeout` or the outer bound ended its `turn` span, whatever the other sources say: status
+`timeout` *without* `error_type`. Only the bound's own expiry marks `timeout` with no exception; a
+stray `TimeoutError` that leaves the span (`widget.messages.bounded_turn` re-raises one that is not
+its bound's) also ends it `timeout`, with `error_type`, and is not the bound (diego 1, review of
+PR 3 round 2; today `TraceRoot` stores no trace for it: the exception leaves before a response,
+so it is `untraced`). The `turn` span's `priority` and `intent` are not read: the report has no
+priority cell, and the intent stays the router's (below). An answer turn's outcome, abstain
+reason and `model_called` come from its `rag_answer` span, else the row's outcome. The router's
+`decided_by`, `routing`, `router_timeout` and the intent come from `agent_turn` only: never from
+a wrapper's status (leo 7).
 
 **Span order** within a trace is `seq` (the order spans reached the request's buffer, 0012): a
 record span's start is derived (`approximate`), so the wall clock never orders spans.
@@ -52,6 +64,11 @@ TIMEOUT_REASON: Final = "turn_timeout"
 RATE_LIMITED: Final = 429
 CODE: Final = re.compile(r"^[a-z][a-z0-9_]{1,39}$")
 """Migration 0006's `CODE`: a value read from `attrs` is used only in this shape."""
+TURN_SPAN: Final = "turn"
+"""`trace.types.SpanName.TURN`: the widget route's inline span around the turn (PR 3)."""
+TIMEOUT_STATUS: Final = "timeout"
+"""`trace.types.SpanStatus.TIMEOUT`: on a `turn` span without `error_type`, the outer bound ended
+the turn (`trace.edges.turn_attrs` marks it); with one, an exception ended it (module docstring)."""
 AGENT_TURN: Final = "agent_turn"
 RAG_ANSWER: Final = "rag_answer"
 TOOL_CALL: Final = "tool_call"
@@ -75,12 +92,14 @@ ATTRS_READ: Final = frozenset(
         "model_called",
         "min_score",
         "phase",
+        "error_type",
     }
 )
 """Every span attribute the report reads (a test finds each `.get("...")` here; another compares
 the set with 0012's `ATTR_KEYS` once 0012 is on main)."""
 
-KindSource = Literal["row", "agent_turn", "none"]
+KindSource = Literal["row", "turn", "agent_turn", "none"]
+"""Where a turn's kind and reason came from, in the order they are tried (module docstring)."""
 
 
 class ReportInputError(ValueError):
@@ -111,10 +130,14 @@ class Turn:
     ui_language: str
     has_row: bool
     complete: bool
+    bound_expired: bool
+    """Its `turn` span ended `timeout` without `error_type`: the outer bound ended the turn (PR 3;
+    a stray `TimeoutError` is not the bound, module docstring)."""
 
     @property
     def timed_out(self) -> bool:
-        return self.reason == TIMEOUT_REASON
+        """`turn_timeout` from any source, or a `turn` span the bound ended (module docstring)."""
+        return self.reason == TIMEOUT_REASON or self.bound_expired
 
     @property
     def answered(self) -> bool:
@@ -292,13 +315,20 @@ def _first(spans: Sequence[SpanRow], name: str) -> SpanRow | None:
 
 
 def _turn(root: SpanRow, spans: Sequence[SpanRow], row: TurnRow | None, complete: bool) -> Turn:
+    edge = _first(spans, TURN_SPAN)
     agent = _first(spans, AGENT_TURN)
     answer = _first(spans, RAG_ANSWER)
+    edge_attrs: Mapping[str, object] = {} if edge is None else edge.attrs
     agent_attrs: Mapping[str, object] = {} if agent is None else agent.attrs
     answer_attrs: Mapping[str, object] = {} if answer is None else answer.attrs
+    edge_kind = _code(edge_attrs.get("kind"))
     kind_from: KindSource
     if row is not None:
         kind, reason, kind_from = row.kind, row.reason, "row"
+    elif edge_kind in TURN_KINDS:
+        # `trace.edges.turn_attrs` sets a reason on a hand-off only, as the row has one (0009).
+        kind, kind_from = edge_kind, "turn"
+        reason = _optional_code(edge_attrs.get("reason")) if kind == "handoff" else None
     elif agent is not None and _agent_kind(agent) in (*TURN_KINDS, ERROR_KIND):
         kind, kind_from = _agent_kind(agent), "agent_turn"
         reason = _optional_code(agent_attrs.get("reason"))
@@ -327,6 +357,9 @@ def _turn(root: SpanRow, spans: Sequence[SpanRow], row: TurnRow | None, complete
         ui_language=UNKNOWN if row is None else row.ui_language,
         has_row=row is not None,
         complete=complete,
+        bound_expired=edge is not None
+        and edge.status == TIMEOUT_STATUS
+        and edge.attrs.get("error_type") is None,
     )
 
 

@@ -325,6 +325,13 @@ class SpanHandle:
         else:
             self._counts.drop(TraceDrop.ATTR_REJECTED)
 
+    def reject(self) -> None:
+        """Count one attribute left out by its source rule, not by the allow-list (PR 3, zara 2):
+        an `action_id` that is not a `PendingAction`'s or a confirm result's, a `router_artifact`
+        that is not the loaded artifact's, or a return value of an unexpected type."""
+        if self._counts is not None:
+            self._counts.drop(TraceDrop.ATTR_REJECTED)
+
 
 NOOP_HANDLE: Final = SpanHandle(None)
 
