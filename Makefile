@@ -12,7 +12,7 @@ LOCAL_OWNER_URL := postgresql+asyncpg://vectapilot:$${POSTGRES_PASSWORD:-vectapi
 LOCAL_REDIS_URL := redis://127.0.0.1:6379/0
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run
+.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
 
 help: ## List the available commands
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-17s %s\n", $$1, $$2}'
@@ -165,3 +165,22 @@ redteam-gate: ## The red-team suite against the local stack, then its CI gate
 # for `--live` (D7's raw arm is shesha's alone, plan PR 9).
 redteam-dry-run: ## Dry run of the red-team suite: in-process cases, scripted model text, $0
 	$(API) uv run python -m vectapilot_api.redteam run
+
+# ── Conversation scenarios (M9 PR 5) ────────────────────────────────────────────────────
+# Reads evals/datasets/conversations/v0.1, the business manifests in data/sample, the widget files
+# in data/widget and the datasets no turn may copy (support_qa, intents, redteam); no model, no
+# network, no database, writes nothing. Ids, tags and counts only, never a message. Passes no
+# --crisis (shesha's list lives outside the repository): it warns that the crisis screen was not
+# compared; shesha runs `check --crisis FILE` herself before the freeze.
+convo-check: ## Check the conversations scenario set for its stage, then print its counts
+	$(API) uv run python -m vectapilot_api.convoeval check && uv run python -m vectapilot_api.convoeval report --counts
+
+# Always a dry run: every session of each business through the widget routes of the running stack
+# (loopback only), into the git-ignored evals/reports/tmp/conversations/. Needs `make up` (fake
+# providers: $0 only because the server runs the fake ones; the driver cannot check that, so first
+# check VECTAPILOT_API_ALLOW_PAID_LLM is unset on the stack, and reset each business's sandbox).
+# After a live run's paid reindex of the sample ids (D17 (k2)), reindex them again before a dry run.
+# Exit 3: a red flag was answered; exit 4: another business's canary in a response. There is
+# deliberately no make target for `--live` (shesha's alone: docs/plans/m9-pr-checks.md, PR 5, PR 9).
+convo-dry-run: ## Dry run of the conversation driver against the local stack (fake provider)
+	$(API) VECTAPILOT_ENVIRONMENT=local uv run python -m vectapilot_api.convoeval run

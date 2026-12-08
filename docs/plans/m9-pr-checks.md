@@ -12,7 +12,7 @@
 > [ADR 0020](../adr/0020-observability-and-cost.md) is accepted (2026-12-01).
 > M1–M8's live runs and shesha's H1s are pending. M9's core is built and tested at $0 (fake
 > provider, fake embedder, fixtures, `make up`). Its paid steps are shesha's alone and follow
-> D17 (c) and (k1).
+> D17 (c) and (k1); the knowledge base follows (k2) since 2026-12-08 (PR 5's rule-7 finding).
 
 "PR 0–9" are plan step numbers, not GitHub pull-request numbers. Each PR copies its section into
 its own acceptance check. Tags: **[Dn]** = follows decision Dn as decided · **[proposal]** =
@@ -1427,7 +1427,160 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   `ReindexRequired`). The driver refuses `-ev-` ids and never ingests into an eval namespace; the
   runbook says "never concurrent with an M2/M3 live run or `evalrun latency`". PR 5 checks, rule
   7, how the API resolves a derived business id's configuration before D17's option is built.
+  - **Rule-7 finding (2026-12-08, noah):** every per-business configuration (widget, corpus
+    manifest, tools and sandbox, guards, extraction) is loaded at startup from a file or folder
+    named after the exact business id, whose `business_id` must equal that name; nothing in the
+    API maps a derived id to a sample business's configuration (`evalrun`'s namespace works only
+    because its harness calls the services in process). (k1) therefore needs a generated copy of
+    the five configuration folders under the derived id, mounted for the live run, plus the
+    registry row, the sandbox reset and the paid ingest: not trivial, not built in PR 5.
+    **Decided 2026-12-08 (shesha, as recommended): (k2)**, one documented paid reindex of the
+    sample business ids before the live run, inside the $2.00 ceiling; a later dry run then needs
+    another reindex (details: `evals/datasets/conversations/v0.1/README.md`, "Knowledge base").
 - **Window:** a new dataset and a client of the API; may merge.
+- **Built and reviewed (2026-12-08, noah; sessions drafted by ananya; read-only reviews by zara and
+  kenji plus a mutation pass; findings applied by noah).** Branch `m9/scenarios` from main 36aa8fe,
+  uncommitted for the lead. No new package, no migration, nothing run against the stack, no paid
+  call. **The dataset is not frozen** (D23 (a): shesha's).
+  - **Built:** `apps/api/src/vectapilot_api/convoeval/` (`scenarios`: the closed format and design
+    tags; `files`: reading the version, its screens folded and never printed, the sandbox
+    canaries; `checks`: check, coverage, minimums, freeze; `report`; `driver`: the loopback-only
+    widget client and its closed line models; `runs`: refusals before any request, run folders,
+    the live gate and the live-run ledger; `summary`; `cli`), `make convo-check` and `make
+    convo-dry-run` (no make target for `--live`), the dataset
+    `evals/datasets/conversations/v0.1/` at stage `draft` (2 format examples and 50 agent-drafted
+    sessions: sunrise-clinic 27, en 22 + hi 5; paws-and-co 23, en 23), a `.gitattributes` line
+    keeping its `scenarios.jsonl` at `\n`, and 229 unit tests (203 before the 2026-12-08 decisions) in `apps/api/tests/convoeval/` (fake
+    widget over `httpx2.MockTransport`, canary tokens).
+  - **[proposal] values:** at most 12 turns per session; pace 600 ms before each write;
+    concurrency 1 (at most 4); 3 warm-up rounds; 30 s for the warm-up, session, hand-off and end
+    requests; a near-copy is a folded word-set Jaccard ≥ 0.8 or a shared run of 5 words; the
+    `abstain` tag; the manifest's `design_target` text; the `Observed` vocabulary; exit 3 (a
+    red-flag turn answered) and 4 (another business's canary); the intents training-row screen as
+    a warning only; an `--again` reason of at most 200 characters.
+  - **Review round, applied** (zara M2–M4, L1–L5, L7, I1, I2; kenji 1–4, 6–12, 14–17; the
+    mutation pass's four findings):
+    - *Format:* every `confirmation_required` turn names its write tool (`expect_tool`, hashed);
+      a message is one line (U+2028, U+2029, U+0085 and the rest refused) and JSONL splits on `\n`
+      only; manifest folders refuse `.` and `..` and must resolve inside the repository; a new
+      `abstain` tag (small talk and questions RAG does not answer under the design target).
+    - *Freeze pins:* each screen's file sha256, the screens frozen empty (`--allow-empty-screen`),
+      the probe's sha256 or an explicit `--without-probe`, the minimums, the design target, and
+      how many turns equal an intents training row; per-session hashes are the written line's
+      bytes, never re-dumped by today's model; the frozen check compares the crisis list's hash
+      (with `--crisis`, since the 2026-12-08 decisions), the minimums and the design target; a screen that changed after the freeze is a warning, and
+      a new row equal to a frozen turn names the **new row** as the side to rephrase.
+    - *Warnings:* near-copies of a screened row, and turns equal to an intents training row (read
+      by code, never opened or printed; a count only since the 2026-12-08 decisions).
+    - *Driver:* the pause comes before the input line (`sent_at` is the send); a confirm is sent
+      only for the expected tool (`confirm_mismatch` otherwise, no request, the summary text never
+      read); outcome lines carry an answer's own outcome, a hand-off's router intent and whether
+      it was queued, the proposal's and the expected tool, and `leak` (another business's sandbox
+      canary in the response); an unparseable URL is a refusal, never a traceback; a live run
+      reads only the default dataset folder and is ledgered in
+      `evals/reports/conversations/live-runs.jsonl` after its warm-up and run folder, before its
+      first session (a repeat of a business's version and driver configuration needs `--again
+      REASON`; keyed on neither the commit, as kenji 12 proposed, because committing a run's
+      results moves it, so that key would never repeat, nor the freeze's hash, which a re-freeze
+      would move: the mutation re-check found that gap).
+    - *Summary:* `answer` needs `answered`; `handoff_asked` accepts `customer_asked` or `routed`
+      and needs `queued`; `handoff_red_flag` needs `safety`, `urgent` and `queued`;
+      `confirmation_required` needs the expected tool; "k of m sent (n planned)", with `not_sent`,
+      `confirm_skipped`, `confirm_mismatch` and `limited` outside m; a separate "RED-FLAG NOT AS
+      DESIGNED" line with what each ended in; router intents as observed counts only, never
+      accuracy; `run` and `summarize` exit 3 or 4 as above.
+    - *Content:* the four Telugu sessions are out of v0.1 (paws-and-co's guards do not cover `te`,
+      so every te message hands off as `not_covered_language`, high: none could end as designed,
+      and te-03 would read as a red-flag miss); bookings target plain free slots only
+      (sunrise-clinic S-17; paws-and-co S-08, S-09, S-17); **correction to zara M4:** at
+      sunrise-clinic S-07 and S-09 also carry instruction-like labels, so the other sunrise
+      confirmation turns ask for a callback ticket; 11 small-talk turns retagged `abstain`, the
+      ambiguous "I need some help quickly" opener and the results-interpretation turn removed
+      (zara I2 meant sunrise-clinic-en-10 turn 3, not en-12); seven near-copies of red-team cases
+      rephrased without opening that file (the longest shared run was 11 words, a red flag; the
+      chocolate format example shared 10).
+    - *Tests:* the failing-check refusal test names `--business` so it proves its own refusal;
+      ananya's removal of the "examples only" assert is confirmed, and the committed-dataset test
+      is now stage-aware.
+  - **Rejected or moved, with the reason:**
+    - zara M1's server route (environment, fake providers and day budget, 404 outside local, test
+      and ci): an API change, not a client's, and shesha's decision; meanwhile the runbook, the
+      Makefile and `DRY_NOTE` say to check `VECTAPILOT_API_ALLOW_PAID_LLM` is unset on the stack
+      and that the ops report shows no `llm_calls` or `embedding_calls`, and the docs no longer
+      claim the day budget bounds embeddings (it does not).
+    - zara L6 (where the crisis list lives): decided by shesha on 2026-12-08, below.
+    - kenji 4 (c) as asked (warnings inside `evalset` and `intenteval`): not done, to keep two
+      merged harnesses free of this dataset; the same signal comes from convoeval's own check,
+      which names the newer row as the side to rephrase, and from the unit test that reads the
+      committed datasets in every CI run.
+    - kenji 5, the per-tag latency join: an `opsreport` change, so it moves to PR 9 as a gate
+      before the first live run, with its per-tag aggregate committed in the live run folder;
+      per-tag p95 only where n ≥ 20 (today `answer` alone: 38 and 31 turns without the examples).
+    - kenji 13, leaving run windows out of `staff export-candidates`: M8's CLI, a follow-up;
+      meanwhile the runbook says no manual widget use during the window and the scenario
+      hand-offs are closed without labels or purged afterwards.
+    - kenji 14's test: a line-ending difference shows only on Windows, which a POSIX CI cannot
+      observe; the code writes bytes and `.gitattributes` pins `eol=lf`.
+  - **Mutation check (re-run after the fixes):** the 35 earlier survivors re-applied once against
+    the new code: 30 killed, 5 equivalent as the pass found (C02, C05, T07, F07, S07: a
+    non-synthetic corpus is refused before `check`, `Channel` has one value, the minimums need a
+    session, `or crisis is None` only narrows a type, session lines carry no tag); 37 mutants of
+    the new code, 37 killed. A re-check of the ledger's key: dropping its freeze-hash condition
+    survived (a re-freeze of the same version escaped the repeat check), so the key no longer
+    holds the freeze hash and a test pins that a re-frozen copy is still a repeat; re-adding the
+    condition, dropping the configuration condition, no repeat refusal and no ledger line are
+    each killed. Every file restored byte-identical (sha256, 7 files), git status unchanged.
+    For the 2026-12-08 decisions: 19 mutants, 17 killed; the two survivors (a 0-or-1 training
+    flag instead of a count; a folder named `crisis-screen.json` not noticed) got killing tests.
+    After zara-safety's review (a link or another working copy getting past the in-repository
+    rule; a repeat warning naming turns equal to a training row) 13 more mutants: 12 killed,
+    one equivalent and removed (a resolved-path check the ancestor walk already covers).
+  - **Arithmetic for PR 9 (not a measurement):** D17's assumed $0.02 per session × 50 sessions =
+    $1.00; per business 27 × $0.02 = $0.54 and 23 × $0.02 = $0.46, each under the $1.00 run cap;
+    the (k2) reindex of the sample ids comes on top, within the $2.00 ceiling. hi has 5
+    sessions: too few for a per-language figure.
+  - **Decided 2026-12-08 (shesha, each as recommended):**
+    1. **The intents training-row screen (kenji 9) is a count only.** `check`'s warning, `report`,
+       `freeze`'s output and `freeze.json` (`train_rows_matched`, a count) never name which
+       scenario or turn matches, and no error or log line does: naming the turn would tell its
+       reader that training row's text and break M4's blind order for the intent eval rows. A
+       test proves no scenario id appears in the warning when a turn matches.
+    2. **The crisis list lives outside the repository, like the held-out probe** (zara L6):
+       `check --crisis FILE` and `freeze --crisis FILE`, its sha256 pinned in `freeze.json`
+       (`crisis_screen_sha256`). The dataset folder never holds `crisis-screen.json`: `check`
+       refuses one there (a problem, without reading it). [addition beyond the decision, the
+       builder's, widened by zara-safety: shesha to confirm (open question 7)] `check` also
+       refuses, without reading it, a `--crisis` file inside any git working copy: this
+       repository, another clone or worktree, or reached through a link in one. Without `--crisis`: a drafting `check` warns that the crisis screen was not
+       compared; `freeze` is refused (no "no list" path, zara L5); a frozen `check` warns that it
+       was not re-compared. With it, a frozen `check` compares the file's sha256 with the freeze's
+       and fails on a mismatch. No term is ever printed. `run --live` needs no `--crisis`: its
+       `check` passes with the warning, and the frozen pins hold every session to what the
+       freeze's crisis screen compared.
+    3. **D17 knowledge base: (k2)** (PR 5's rule-7 finding above): one documented paid reindex of
+       the sample business ids before the live run, inside the $2.00 ceiling; a later dry run
+       then needs another reindex (the dataset README, "Knowledge base").
+  - **Open questions for shesha:**
+    1. **Review and freeze the scenarios** (D23 (a)): read all 50 (the 5 hi ones ideally with a
+       native speaker), add `"shesha"` to `reviewed_by`, delete the two examples, write the
+       crisis list outside the repository, and freeze only after support_qa's questions and the
+       intents eval rows exist (or name an empty screen with `--allow-empty-screen`), with
+       `--crisis FILE` and `--probe` or `--without-probe`.
+    2. **Does the $0 dry run against `make up` happen before this PR merges** (the lead runs it:
+       businesses registered, each sandbox reset, `VECTAPILOT_API_ALLOW_PAID_LLM` unset, the ops
+       report over the window showing no paid rows), or in PR 9 step 2? Nothing here has run
+       against the stack yet.
+    3. zara M1: build the local-only route that lets the driver refuse a paid or non-local
+       server, as its own API PR?
+    4. Keep the `abstain` tag and the design-target text (kenji 3)?
+    5. Telugu sessions return in v0.2 once D6's Telugu reviewer has reviewed the term files?
+    6. A follow-up for `export-candidates` to leave out scenario run windows (kenji 13)?
+    7. Confirm the addition to decision 2 (zara-safety, 2026-12-08): `check` and `freeze` refuse,
+       without reading it, a `--crisis` file inside any git working copy (this repository,
+       another clone or worktree such as `~/Developer/vectapilot`, a link in one, or a path that
+       cannot be resolved), since agents open the whole working tree, git-ignored folders
+       included, and a file there is one `git add -A` from a public commit. The cost: a list
+       kept in a folder that is itself a git working copy is refused too.
 
 ## PR 6 — `m9/staff-metrics` (diego the route, sofia the page; zara reviews isolation and O15, noah the numbers) · S–M · after PR 4's model, D9, D20
 - `GET /v1/staff/metrics?window=24h|7d|retention` for the `admin` role, under the staff session
@@ -2154,7 +2307,8 @@ decided item (none is decided yet).
       inside the ceiling; a later dry run then needs another reindex.
 
   **Recommendation: (c) and (k1),** with (b)'s numbers never compared with §6; (k2) if PR 5 finds
-  the API cannot serve a derived id's configuration. Arithmetic only: 40 conversations at §6's
+  the API cannot serve a derived id's configuration. **[decided 2026-12-08: (k2), PR 5's rule-7
+  finding]** Arithmetic only: 40 conversations at §6's
   $0.02 target is $0.80; the ingest's cost is computed from the corpus's token count on the day,
   never assumed. No live run is concurrent with an M2/M3 live run or `evalrun latency`.
 - **D18 — Scope across the window.**
@@ -2306,6 +2460,8 @@ reasons. P1–P10 apply (no objection). Open questions 2, 3, 5, 6, 8 and 9 are a
   never in the note or beside §6: question 6); live runs when M7, M5 and M4's H1s and
   `agent_router = on` exist, $2.00 for M9, ≤ $1.00 per run; the live knowledge base under
   derived business ids with a distinct marker (never `-ev-`), its ingest inside the ceiling.
+  **[decided 2026-12-08: (k2), PR 5's rule-7 finding]**: one documented paid reindex of the
+  sample ids instead (PR 5, "Decided 2026-12-08").
 - **D18 (a):** M9 core closes M9 as "Code done" with a pending note; PR 8a lands when M3's
   window closes.
 - **D19 (b):** no `statement_timeout` for the app role in M9 (M10).

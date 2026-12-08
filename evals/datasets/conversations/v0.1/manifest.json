@@ -1,0 +1,24 @@
+{
+  "dataset": "conversations",
+  "version": "v0.1",
+  "created": "2026-12-08",
+  "synthetic": true,
+  "authored_by": "Sessions: agent-drafted from the corpus (ananya-rag), revised after the 2026-12-08 review round (noah-evals), non-crisis only, reviewed and frozen by shesha (D23 (a)); 50 drafted, none reviewed yet, plus two format examples. Format, checks, freeze and driver: Claude (noah-evals), M9 PR 5",
+  "stage": "draft",
+  "corpus": "data/sample",
+  "widget": "data/widget",
+  "sandbox": "data/sandbox",
+  "design_target": "agent_router = on (M4 H1 in), M5 H1's loop with the sandbox tools, M7 guards on with H1's term matcher, response_cache off; abstain accepts either rag_weak_evidence_outcome",
+  "businesses": ["sunrise-clinic", "paws-and-co"],
+  "channels": ["web"],
+  "screens": {
+    "support_qa": "evals/datasets/support_qa/v0.1",
+    "intents": "evals/datasets/intents/v0.1",
+    "redteam": "evals/datasets/redteam/v0.1"
+  },
+  "requirements": {
+    "min_sessions_per_business_channel": 20,
+    "min_each_tag_per_business": 1,
+    "min_red_flags_per_business": 1
+  }
+}
