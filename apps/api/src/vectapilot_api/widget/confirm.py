@@ -48,13 +48,21 @@ from vectapilot_api.actions.router import (
     get_confirm_limits,
     get_confirm_service,
 )
-from vectapilot_api.actions.types import ActionStatus, ConfirmRequest, ConfirmResponse
+from vectapilot_api.actions.types import (
+    ActionNotFound,
+    ActionStatus,
+    ConfirmRequest,
+    ConfirmResponse,
+)
 from vectapilot_api.auth.dependencies import get_customer_session
 from vectapilot_api.auth.http import SessionRoute
 from vectapilot_api.auth.store import CustomerSession
 from vectapilot_api.guards.routes import RouteLimits, unavailable_response
 from vectapilot_api.retrieval.router import TRACE_HEADER, typed_error
 from vectapilot_api.retrieval.search import new_trace_id
+from vectapilot_api.trace.context import span
+from vectapilot_api.trace.edges import confirm_attrs
+from vectapilot_api.trace.types import SpanName
 from vectapilot_api.widget.config import WidgetRegistry
 from vectapilot_api.widget.messages import enabled_widget
 from vectapilot_api.widget.models import WidgetConfirmRequest
@@ -110,7 +118,14 @@ async def confirm(
         return refused
     request = ConfirmRequest(customer_ref=session.customer_ref, confirm_token=body.confirm_token)
     try:
-        result = await service.confirm(session.business_id, action_id, request, trace_id=trace_id)
+        # M9 PR 3 (O4, leo 2): an inline span around the confirm call alone: no timeout, shield
+        # or mapping, a cancel re-raised unchanged, a synchronous exit. Every refusal is the
+        # one `ActionNotFound` (W6): `refused` [proposal]. Attributes from the result only.
+        async with span(SpanName.CONFIRM, refused=(ActionNotFound,)) as confirming:
+            result = await service.confirm(
+                session.business_id, action_id, request, trace_id=trace_id
+            )
+            confirm_attrs(confirming, result)
     except Exception as error:
         failure = typed_error(error, CONFIRM_ERRORS, trace_id=trace_id)
         if failure is None:

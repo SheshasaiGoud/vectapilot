@@ -71,6 +71,152 @@ def test_without_a_row_or_an_agent_turn_the_kind_is_unknown() -> None:
     assert (only.kind, only.kind_from, only.reason) == ("unknown", "none", None)
 
 
+# PR 3's `turn` span, between the row and `agent_turn` (shesha 2026-12-07). The app-level trees
+# are tests/opsreport/test_edge_traffic.py's; these cover shapes the app never writes.
+
+
+def test_without_a_row_the_turn_span_decides_before_the_agent_turn() -> None:
+    spans = (
+        root(1, ms=10.0, session_n=1),
+        child(1, 1, "turn", {"kind": "handoff", "reason": "budget", "priority": "normal"}),
+        child(1, 2, "agent_turn", {"kind": "reply"}),
+    )
+
+    (only,) = collect_traffic(rows_of([Built(trace_id(1), spans)]), BUSINESS).turns
+
+    assert (only.kind, only.reason, only.kind_from) == ("handoff", "budget", "turn")
+
+
+@pytest.mark.parametrize(
+    ("attrs", "status"),
+    [
+        pytest.param({}, "ok", id="no kind"),
+        pytest.param({"kind": "error"}, "ok", id="not a response kind"),
+        pytest.param({"kind": "Hand Off!"}, "ok", id="not a code"),
+        pytest.param({"kind": 3}, "ok", id="not a string"),
+        # Its status never stands in for a kind (mutation pass, M13): an exception ended it.
+        pytest.param({"error_type": "RuntimeError"}, "error", id="ended error, no kind"),
+        # A priority alone is no kind (no priority cell). The read itself is pinned by the scan in
+        # `test_every_attribute_the_report_reads_is_listed` (mutation pass, M16), not by this case.
+        pytest.param({"priority": "urgent"}, "ok", id="a priority, no kind"),
+    ],
+)
+def test_a_turn_span_without_a_response_kind_leaves_it_to_the_agent_turn(
+    attrs: dict[str, object], status: str
+) -> None:
+    spans = (
+        root(1, ms=10.0, session_n=1),
+        child(1, 1, "turn", attrs, status=status),
+        child(1, 2, "agent_turn", {"kind": "reply"}),
+    )
+
+    (only,) = collect_traffic(rows_of([Built(trace_id(1), spans)]), BUSINESS).turns
+
+    assert (only.kind, only.reason, only.kind_from) == ("reply", None, "agent_turn")
+
+
+def test_a_turn_spans_reason_outside_the_code_shape_is_never_kept() -> None:
+    spans = (
+        root(1, ms=10.0, session_n=1),
+        child(1, 1, "turn", {"kind": "handoff", "reason": "Chest Pain!"}),
+    )
+
+    (only,) = collect_traffic(rows_of([Built(trace_id(1), spans)]), BUSINESS).turns
+
+    assert (only.kind, only.reason, only.kind_from) == ("handoff", "unknown", "turn")
+
+
+def test_a_turn_spans_reason_counts_on_a_hand_off_only() -> None:
+    # As the row's (0009: a reason exactly when a hand-off): a stray reason never times a turn out.
+    spans = (
+        root(1, ms=10.0, session_n=1),
+        child(1, 1, "turn", {"kind": "reply", "reason": "turn_timeout"}),
+    )
+
+    (only,) = collect_traffic(rows_of([Built(trace_id(1), spans)]), BUSINESS).turns
+
+    assert (only.kind, only.reason, only.timed_out) == ("reply", None, False)
+
+
+@pytest.mark.parametrize(
+    ("status", "timed_out"), [("timeout", True), ("handoff", False), ("cancelled", False)]
+)
+def test_only_a_turn_span_ended_timeout_times_a_rowed_turn_out(
+    status: str, timed_out: bool
+) -> None:
+    # The row says `guard_error`; the span's status alone decides `bound_expired`. A synthetic
+    # shape (diego 2, round 2): the app never writes it, since a real expiry stores `turn_timeout`
+    # in the row and a stray `TimeoutError` stores no row. It pins that the bound's mark is the
+    # one place a row's answer is overridden, for "timed out" only.
+    built = turn(1, session_n=1, ms=10.0, with_agent=False)
+    spans = (*built.spans, child(1, 1, "turn", {"kind": "handoff"}, status=status))
+
+    (only,) = collect_traffic(rows_of([Built(built.trace, spans, built.row)]), BUSINESS).turns
+
+    assert (only.kind_from, only.reason) == ("row", "guard_error")
+    assert (only.bound_expired, only.timed_out) == (timed_out, timed_out)
+
+
+def test_a_rowed_turn_keeps_its_rows_reason_whatever_its_turn_span_says() -> None:
+    # Mutation pass (M08): the row's reason is never replaced by the span's, nor timed out by it.
+    built = turn(1, session_n=1, ms=10.0, with_agent=False)
+    edge = child(1, 1, "turn", {"kind": "handoff", "reason": "turn_timeout"}, status="handoff")
+    spans = (*built.spans, edge)
+
+    (only,) = collect_traffic(rows_of([Built(built.trace, spans, built.row)]), BUSINESS).turns
+
+    assert (only.kind, only.reason, only.kind_from) == ("handoff", "guard_error", "row")
+    assert (only.bound_expired, only.timed_out) == (False, False)
+
+
+@pytest.mark.parametrize("with_row", [True, False], ids=["row", "no row"])
+@pytest.mark.parametrize("router_intent", [None, "question"], ids=["no router", "router"])
+def test_the_intent_is_the_routers_never_the_turn_spans(
+    with_row: bool, router_intent: str | None
+) -> None:
+    # Mutation pass (M17): the `turn` span records the hand-off's intent for reconciliation; the
+    # report's intent stays `agent_turn`'s (the router's), or none without one.
+    built = turn(1, session_n=1, ms=10.0, intent=router_intent, with_row=with_row, with_agent=True)
+    edge = child(1, 3, "turn", {"kind": "handoff", "reason": "safety", "intent": "billing"})
+    spans = (*built.spans, edge)
+
+    (only,) = collect_traffic(rows_of([Built(built.trace, spans, built.row)]), BUSINESS).turns
+
+    assert only.intent == router_intent
+
+
+def test_a_trace_with_two_turn_spans_reads_the_first_in_seq_order() -> None:
+    # Mutation pass (M20): a malformed trace (the route opens one `turn` span) still reads one
+    # span, the first to reach the buffer, whatever order the rows arrive in.
+    spans = (
+        root(1, ms=10.0, session_n=1),
+        child(1, 1, "turn", {"kind": "handoff", "reason": "budget"}),
+        child(1, 2, "turn", {"kind": "reply"}, status="timeout"),
+    )
+
+    for ordered in (spans, tuple(reversed(spans))):
+        (only,) = collect_traffic(rows_of([Built(trace_id(1), ordered)]), BUSINESS).turns
+        assert (only.kind, only.reason, only.kind_from) == ("handoff", "budget", "turn")
+        assert only.timed_out is False
+
+
+@pytest.mark.parametrize("with_row", [True, False], ids=["row", "no row"])
+def test_a_stray_timeout_error_through_the_turn_span_is_not_the_bound(with_row: bool) -> None:
+    # diego 1 (review of PR 3, round 2): `bounded_turn` re-raises a `TimeoutError` that is not its
+    # bound's; leaving the `turn` span it ends it `timeout` with `error_type` (`span._finish`;
+    # tests/trace/test_edge_app.py pins that shape on `turn.store`, and the bound's own mark,
+    # `timeout` without `error_type`, on `turn`). Today such a trace is never stored
+    # (test_edge_traffic.py); this pins the rule should a later change store one.
+    built = turn(1, session_n=1, ms=10.0, kind="reply", reason=None, with_row=with_row)
+    edge = child(1, 3, "turn", {"error_type": "TimeoutError"}, status="timeout")
+    spans = (*built.spans, edge)
+
+    (only,) = collect_traffic(rows_of([Built(built.trace, spans, built.row)]), BUSINESS).turns
+
+    assert (only.kind, only.reason) == ("reply", None)
+    assert (only.bound_expired, only.timed_out) == (False, False)
+
+
 def test_an_answer_turn_reads_its_rag_answer_span() -> None:
     built = turn(
         1,
@@ -330,7 +476,9 @@ def test_every_attribute_the_report_reads_is_listed() -> None:
     from vectapilot_api.opsreport import traffic
 
     source = Path(traffic.__file__).read_text("utf-8")
-    read = set(re.findall(r'attrs\.get\("([a-z_]+)"\)', source))
+    # Any read by key: `.get("x")`, `.get("x", default)` or `attrs["x"]` (mutation pass, M15 and
+    # M16: a read the narrower scan missed reached a key outside the allow-list).
+    read = set(re.findall(r'attrs(?:\.get\(|\[)"([a-z_]+)"', source))
     read |= set(re.findall(r'_count\((?:root|span)\.attrs, "([a-z_]+)"\)', source))
     read |= {"prompt_version", "routing"}  # `_observe` reads these by a loop variable
 

@@ -19,9 +19,10 @@ from vectapilot_api.actions.confirm import ConfirmService
 from vectapilot_api.actions.pending import PendingActionStore
 from vectapilot_api.actions.router import router as actions_router
 from vectapilot_api.agent.llm import build_agent_gateway
+from vectapilot_api.agent.loop import run_turn
 from vectapilot_api.agent.profiles import AgentProfile, build_profiles, business_types
 from vectapilot_api.agent.router import router as agent_router
-from vectapilot_api.agent.routing import ClassifierRouter, load_router_model
+from vectapilot_api.agent.routing import ClassifierRouter, IntentRouter, load_router_model
 from vectapilot_api.agent.service import AgentService, AnswerSource, ProposalStore
 from vectapilot_api.agent.types import LoopLimits
 from vectapilot_api.answer.router import router as answer_router
@@ -90,6 +91,7 @@ from vectapilot_api.tools.config import ToolsConfig
 from vectapilot_api.tools.executor import TransactionSource
 from vectapilot_api.tools.files import load_tools_dir
 from vectapilot_api.trace.context import TraceCounts
+from vectapilot_api.trace.edges import Collaborators, traced
 from vectapilot_api.trace.middleware import TraceRoot
 from vectapilot_api.trace.rows import catalog_prices
 from vectapilot_api.trace.sink import install_record_sink, uninstall_record_sink
@@ -271,6 +273,11 @@ def create_app(
     routes call `AnswerGuard`, and the answer runs on a separate `AnswerService` over the
     chunk-screening search and its own `BudgetedGateway`. With `"off"` (the default) neither is
     built, and M3's `app.state.answer_service` and `app.state.search_service` serve, untouched.
+
+    **Tracing with `trace_store = "on"`** (M9 PR 1-3, ADR 0020): the root middleware and the
+    writer as before, and the agent's router, answers, loop and store each in its delegating trace
+    wrapper (`trace.edges`, O4), built once per branch and shared by both guarded services. With
+    "off" (the default) no wrapper is built: every service holds exactly the objects above.
 
     Every paid provider in Settings (`llm_provider`, `embeddings_provider`) needs
     `api_allow_paid_llm` (ADR 0006 Exposure, 2026-10-22 and D9 2026-10-23), injected provider or
@@ -500,18 +507,38 @@ def create_app(
                 )
             # M5 PR 4: `/v1/agent` (ADR 0016 decisions 4, 5, 7), on its own gateway instance. The
             # router (when on) embeds with the API's runner and falls back on the agent's gateway.
-            router = None
+            router: IntentRouter | None = None
             if router_model is not None:
                 fallback = _router_fallback(agent_gateway, guarded=guarded)
                 router = ClassifierRouter(runner, router_model, fallback)
+            router_artifact = None if router_model is None else router_model.artifact_sha256
             profiles = build_profiles(database, tools or {}, corpus_types or {})
             loop_limits = LoopLimits(max_steps=settings.agent_max_steps)
 
-            def agent_service(
-                served: Mapping[BusinessId, AgentProfile],
-                *,
+            def collaborators(
                 store: ProposalStore,
                 answers: AnswerSource,
+                propagate: tuple[type[Exception], ...],
+            ) -> Collaborators:
+                # M9 PR 3 (O4, leo 1, ananya A3): the router, answers, loop and store as given,
+                # or, only with `trace_store = "on"`, each in its trace wrapper (`trace.edges`),
+                # built once per branch and shared by both guarded services. The references are
+                # wrapped: `app.state.pending_actions` and `app.state.answer_service` stay as
+                # they are (their types and identities are tested).
+                # `router_artifact` is both what the services record and the loaded model's own
+                # sha256 (one source, `load_router_model`'s hash of the file): the wrapper's
+                # comparison only guards a later miswiring of `artifact=` (leo 2, zara 3).
+                plain = Collaborators(store=store, answers=answers, loop=run_turn, router=router)
+                if not tracing:
+                    return plain
+                return traced(
+                    plain, refused=propagate, artifact=router_artifact, loaded=router_artifact
+                )
+
+            def agent_service(
+                served: Mapping[BusinessId, AgentProfile],
+                parts: Collaborators,
+                *,
                 propagate: tuple[type[Exception], ...] = (),
             ) -> AgentService:
                 # One construction for both guarded services: every argument but `profiles` is
@@ -519,14 +546,15 @@ def create_app(
                 return AgentService(
                     served,
                     gateway=agent_gateway,
-                    store=store,
-                    answers=answers,
+                    store=parts.store,
+                    answers=parts.answers,
                     limits=loop_limits,
                     turn_timeout_s=settings.agent_turn_timeout_seconds,
                     routing=settings.agent_router,
-                    router=router,
+                    router=parts.router,
                     router_timeout_s=settings.agent_router_timeout_seconds,
-                    router_artifact=None if router_model is None else router_model.artifact_sha256,
+                    router_artifact=router_artifact,
+                    loop=parts.loop,
                     propagate=propagate,
                 )
 
@@ -536,7 +564,8 @@ def create_app(
             app.state.extraction_guard = None
             if not guarded:
                 app.state.agent_service = agent_service(
-                    profiles, store=app.state.pending_actions, answers=app.state.answer_service
+                    profiles,
+                    collaborators(app.state.pending_actions, app.state.answer_service, ()),
                 )
             else:
                 # M7 PR 6 (G1, G7, G9, G13): the seams around the same services (docstring).
@@ -556,20 +585,16 @@ def create_app(
                     screening, agent_answer_gateway, RagConfig.from_settings(settings)
                 )
                 propagate: tuple[type[Exception], ...] = (GuardRefused, *GUARD_PROPAGATE)
+                parts = collaborators(guarded_store, guarded_answers, propagate)
                 full_profiles = screening_profiles(profiles, database, matcher=screen_matcher)
-                app.state.agent_service = agent_service(
-                    full_profiles, store=guarded_store, answers=guarded_answers, propagate=propagate
-                )
+                app.state.agent_service = agent_service(full_profiles, parts, propagate=propagate)
                 read_only_profiles = screening_profiles(
                     build_profiles(database, read_only_tools(tools or {}), corpus_types or {}),
                     database,
                     matcher=screen_matcher,
                 )
                 app.state.read_only_agent_service = agent_service(
-                    read_only_profiles,
-                    store=guarded_store,
-                    answers=guarded_answers,
-                    propagate=propagate,
+                    read_only_profiles, parts, propagate=propagate
                 )
                 app.state.agent_guard = AgentGuard(
                     config=guards,

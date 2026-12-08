@@ -62,7 +62,8 @@ from vectapilot_api.business import BUSINESS_HEADER
 from vectapilot_api.config import Settings
 from vectapilot_api.db import Database
 from vectapilot_api.kb.types import KbError
-from vectapilot_api.trace.context import bind_business, bind_customer_session
+from vectapilot_api.trace.context import bind_business, bind_customer_session, span
+from vectapilot_api.trace.types import SpanName, SpanStatus
 
 logger = logging.getLogger("vectapilot_api.auth")
 
@@ -152,8 +153,12 @@ async def get_customer_session(request: Request) -> CustomerSession:
     if token is None:
         raise unauthorized(bearer=True)
     try:
-        async with session_transaction(request, token.business_id) as connection:
-            session = await find_customer_session(connection, token)
+        # M9 PR 3 (O4): the lookup's own span, its status only (`refused`: no such session).
+        async with span(SpanName.SESSION_LOOKUP) as lookup:
+            async with session_transaction(request, token.business_id) as connection:
+                session = await find_customer_session(connection, token)
+            if session is None:
+                lookup.mark(SpanStatus.REFUSED)
     except (OSError, SQLAlchemyError) as error:  # TimeoutError is an OSError
         failure = store_unavailable(error)
     else:
@@ -183,8 +188,12 @@ class StaffAccess:
         if token is None:
             raise unauthorized(bearer=False)
         try:
-            async with session_transaction(request, token.business_id) as connection:
-                session = await find_staff_session(connection, token)
+            # M9 PR 3 (O4, zara Z8): the lookup's span, its status only, nothing of the member.
+            async with span(SpanName.SESSION_LOOKUP) as lookup:
+                async with session_transaction(request, token.business_id) as connection:
+                    session = await find_staff_session(connection, token)
+                if session is None:
+                    lookup.mark(SpanStatus.REFUSED)
         except (OSError, SQLAlchemyError) as error:  # TimeoutError is an OSError
             failure = store_unavailable(error)
         else:

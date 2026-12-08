@@ -4,6 +4,7 @@ and the CLI-shaped call with H1 and H2 still stubs.
 """
 
 import json
+import typing
 from collections.abc import Sequence
 from dataclasses import fields, replace
 from decimal import Decimal
@@ -38,6 +39,7 @@ from vectapilot_api.opsreport.report import (
     API_ONLY_LABEL,
     DROPS_LABEL,
     INTERVAL_LABEL,
+    KIND_SOURCE_LABELS,
     NO_TARGET_LABEL,
     SERVER_SIDE_LABEL,
     SYNTHETIC_LABEL,
@@ -49,7 +51,7 @@ from vectapilot_api.opsreport.report import (
     render_markdown,
 )
 from vectapilot_api.opsreport.rows import EmbeddingCallRow, LlmCallRow, ReportRows
-from vectapilot_api.opsreport.traffic import ReportInputError
+from vectapilot_api.opsreport.traffic import KindSource, ReportInputError
 
 CONTEXT = ReportContext(
     report_commit="abc1234",
@@ -305,6 +307,24 @@ def test_the_markdown_shows_each_number_with_its_n() -> None:
     assert "none (n < 20) | 0 |" in markdown  # a cell of 4 turns: neither a p95 nor an interval
     assert "1 of 2 (95 % Wilson" in markdown  # under the target: session 2 is $0, session 1 not
     assert "4 turns, 2 sessions" in markdown
+
+
+def test_every_kind_source_is_labelled_in_the_order_it_is_tried() -> None:
+    # PR 3's `turn` span between the row and `agent_turn` (shesha 2026-12-07): the markdown names
+    # each source a `kind_source` count can carry, in `traffic._turn`'s order.
+    markdown = render_markdown(full())
+
+    assert tuple(KIND_SOURCE_LABELS) == typing.get_args(KindSource)
+    assert tuple(KIND_SOURCE_LABELS) == ("row", "turn", "agent_turn", "none")
+    labels = "; ".join(f"`{source}` {label}" for source, label in KIND_SOURCE_LABELS.items())
+    assert (
+        f"| Where each turn's kind came from (first found: {labels}) | agent_turn 1, row 3 |"
+        in markdown
+    )
+    assert (
+        "| Timed-out turns (`turn_timeout`, or a `turn` span the bound ended: `timeout`, no"
+        " `error_type`) | 1 |"
+    ) in markdown
 
 
 def test_rows_of_another_business_stop_the_report() -> None:

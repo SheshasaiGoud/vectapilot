@@ -22,6 +22,12 @@ PR 2, the store:
 - `purge`, `cli`: the owner's purge of expired rows by hand, over a closed table list
   (`python -m vectapilot_api.trace purge`).
 
-PR 3 adds the edge spans by wrapping (O4). Nothing here formats a validation error, keeps a body,
-a header but our trace id, a token or any text (O1).
+PR 3, the edge spans (O4):
+- `edges`: the delegating wrappers `create_app` puts around `AgentService`'s router, answers, loop
+  and store when `trace_store = "on"` (`traced`, `unwrap`), and the attribute readers of the M8
+  route modules' inline spans (`session.lookup` in `auth/dependencies.py`, `turn` and
+  `turn.store` in `widget/messages.py`, `confirm` in `widget/confirm.py`).
+
+Nothing here formats a validation error, keeps a body, a header but our trace id, a token or any
+text (O1).
 """

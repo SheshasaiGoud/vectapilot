@@ -108,6 +108,9 @@ from vectapilot_api.intents.policy import Priority
 from vectapilot_api.kb.types import KbError
 from vectapilot_api.retrieval.router import TRACE_HEADER
 from vectapilot_api.retrieval.search import new_trace_id
+from vectapilot_api.trace.context import span
+from vectapilot_api.trace.edges import turn_attrs
+from vectapilot_api.trace.types import SpanName
 from vectapilot_api.widget.config import WidgetBusiness, WidgetRegistry
 from vectapilot_api.widget.models import (
     HandoffQueued,
@@ -310,21 +313,28 @@ async def post_message(
     settings: Settings = request.app.state.settings
     trace_id = new_trace_id()
     turn: GuardedResponse | None
-    if guard is None:  # guard_routes = "off": a hand-off, never the service (S6)
-        turn = guards_not_configured(widget, trace_id)
-    else:
-        agent_request = AgentRequest(message=body.message, customer_ref=session.customer_ref)
-        turn = await bounded_turn(
-            guard,
-            session,
-            agent_request,
-            trace_id=trace_id,
-            service=service,
-            read_only=read_only,
-            bound_s=settings.widget_turn_bound_seconds,
-        )
-        if turn is None:
-            turn = turn_timeout(widget, trace_id)
+    # M9 PR 3 (O4): the turn's span (the guard and the agent inside it), on both branches, with
+    # the response's closed fields: the reconciliation source for a turn without a row (noah F1,
+    # F2, F3, review of PR 3), so an outer-bound timeout keeps its kind and reason.
+    async with span(SpanName.TURN) as traced_turn:
+        timed_out = False
+        if guard is None:  # guard_routes = "off": a hand-off, never the service (S6)
+            turn = guards_not_configured(widget, trace_id)
+        else:
+            agent_request = AgentRequest(message=body.message, customer_ref=session.customer_ref)
+            turn = await bounded_turn(
+                guard,
+                session,
+                agent_request,
+                trace_id=trace_id,
+                service=service,
+                read_only=read_only,
+                bound_s=settings.widget_turn_bound_seconds,
+            )
+            if turn is None:
+                timed_out = True
+                turn = turn_timeout(widget, trace_id)
+        turn_attrs(traced_turn, turn, timed_out=timed_out)
     if isinstance(turn, Response):  # the guard's 429, returned as built (S6)
         turn.headers[TRACE_HEADER] = trace_id
         return turn
@@ -336,8 +346,10 @@ async def post_message(
     )
     stored: StoredHandoff | None = None
     try:
-        async with asyncio.timeout(settings.handoff_store_timeout_seconds):
-            stored = await store.record_turn(turn_row(session, turn, latency_ms), handoff)
+        # M9 PR 3 (O4): the store write's span, outside its bound, so an expiry is `timeout`.
+        async with span(SpanName.TURN_STORE):
+            async with asyncio.timeout(settings.handoff_store_timeout_seconds):
+                stored = await store.record_turn(turn_row(session, turn, latency_ms), handoff)
     except Exception as error:  # S8, S14: never a 5xx; a cancel is not an Exception
         store_failed(error, trace_id)
     response.headers[TRACE_HEADER] = trace_id
