@@ -91,6 +91,13 @@ From the repository root (`make` lists everything):
   the app role under RLS in one snapshot (an owner URL is refused); `summary.md` + `summary.json`
   into the git-ignored `evals/reports/tmp/opsreport/`; 30 s per statement, 300 s per read,
   50,000 rows per table (proposals, not measurements); exit 0 written · 1 refused · 2 bad args
+- `make convo-check` · `make convo-dry-run` — M9 conversation scenarios (`python -m
+  vectapilot_api.convoeval check|report|freeze|run|summarize`); dataset
+  `evals/datasets/conversations/v0.1/` (draft until shesha reviews and freezes it, D23 (a)); the
+  driver talks to loopback only and refuses outside local, test and ci; shesha's crisis list
+  lives outside every git working copy (`check|freeze --crisis FILE`); `run --live` is shesha's
+  alone, ledgered in `evals/reports/conversations/live-runs.jsonl` (a repeat needs `--again REASON`).
+  Before `convo-dry-run`, check `VECTAPILOT_API_ALLOW_PAID_LLM` is unset on the stack
 - `make mcp-check` · `make mcp-test-integration` (stack up, migrations at head) · `make mcp-lock`
   (re-lock `packages/mcp_server`; run it in any PR that changes `apps/api`'s dependencies)
 - `make llm-demo` — the M1 measurement CLI as a dry run (fake provider, $0) into the git-ignored
