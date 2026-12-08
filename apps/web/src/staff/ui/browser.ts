@@ -8,6 +8,7 @@
 import type { Timers } from "../api/client.ts";
 import type { DashboardDeps } from "../core/controller.ts";
 import type { LoginDeps } from "../core/login.ts";
+import type { MetricsDeps } from "../core/metrics.ts";
 
 function timers(): Timers {
   return {
@@ -60,4 +61,10 @@ export function loginDeps(): LoginDeps {
       window.history.replaceState(window.history.state, "", `${window.location.pathname}${window.location.search}`),
     goTo: (path) => window.location.replace(path),
   };
+}
+
+/** The metrics page (M9 PR 6): `fetch` and timers only. Its title is the page's own fixed
+ * metadata ("Staff metrics"): nothing here sets it (S18). */
+export function metricsDeps(): MetricsDeps {
+  return { fetch: (input, init) => window.fetch(input, init), timers: timers() };
 }

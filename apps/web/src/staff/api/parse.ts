@@ -16,6 +16,8 @@ import {
   HANDOFF_STATUSES,
   LABELS,
   LEVELS,
+  METRICS_DROP_UNITS,
+  METRICS_WINDOWS,
   ORIGINS,
   PRIORITIES,
   ROLES,
@@ -23,15 +25,20 @@ import {
 import type {
   ActionItem,
   AheadMark,
+  CodeCount,
   CurrentDecision,
+  DropCount,
   ExtractionDetail,
   HandoffDetail,
+  KOfN,
+  KindLatency,
   QueueItem,
   QueuePage,
   ReviewField,
   ReviewItem,
   ReviewPage,
   StaffMe,
+  StaffMetrics,
 } from "./types.ts";
 
 type Json = Record<string, unknown>;
@@ -301,6 +308,105 @@ function readExtraction(value: unknown): ExtractionDetail {
   };
 }
 
+// ── Metrics (M9 PR 6) ──────────────────────────────────────────────────────────────────────────
+
+/** k of n: two whole counts, k never above n. */
+function readKOfN(value: unknown): KOfN {
+  const body = obj(value);
+  const k = int(body.k);
+  const n = int(body.n);
+  return k <= n ? { k, n } : fail();
+}
+
+function readCodeCount(value: unknown): CodeCount {
+  const body = obj(value);
+  return { code: code(body.code), ...readKOfN(body) };
+}
+
+/** One stored drop reason: a code, a count of at least 1, and what it counts. */
+function readDrop(value: unknown): DropCount {
+  const body = obj(value);
+  return { reason: code(body.reason), count: int(body.count, 1), unit: oneOf(METRICS_DROP_UNITS, body.unit) };
+}
+
+/** No cost, price, model, alias or catalog on this page (D20 (a), question 11), at any depth:
+ * the fixture guard's `METRICS_FORBIDDEN`, read over every key (zara's review). */
+const METRICS_FORBIDDEN = /cost|usd|price|model|alias|catalog/;
+
+function forbiddenKey(value: unknown): boolean {
+  if (Array.isArray(value)) return value.some(forbiddenKey);
+  if (!isObject(value)) return false;
+  return Object.entries(value).some(([key, inner]) => METRICS_FORBIDDEN.test(key) || forbiddenKey(inner));
+}
+
+/** Milliseconds as a JSON number (finite, not negative), or null. Never a string: a number
+ * that came as text is a contract drift, never parsed with `Number` or `parseFloat`. */
+function optMs(value: unknown): number | null {
+  if (value === null) return null;
+  return typeof value === "number" && Number.isFinite(value) && value >= 0 ? value : fail();
+}
+
+/** One latency cell. Median and p95 are both set exactly at `n >= minN` (O15: no p95 below 20
+ * turns), and "at least" only beside a p95: anything else is unreadable, never half-shown. */
+function readLatency(value: unknown, minN: number): KindLatency {
+  const body = obj(value);
+  const cell: KindLatency = {
+    kind: code(body.kind),
+    n: int(body.n, 1),
+    sessions: int(body.sessions, 1),
+    medianMs: optMs(body.median_ms),
+    p95Ms: optMs(body.p95_ms),
+    p95LowerBound: bool(body.p95_lower_bound),
+    timeouts: int(body.timeouts),
+  };
+  const shown = cell.n >= minN;
+  if ((cell.medianMs !== null) !== shown || (cell.p95Ms !== null) !== shown) fail();
+  if (cell.p95LowerBound && cell.p95Ms === null) fail();
+  if (cell.sessions > cell.n || cell.timeouts > cell.n) fail();
+  return cell;
+}
+
+function readMetrics(value: unknown): StaffMetrics {
+  const body = obj(value);
+  // A body that carries any is a contract drift, not shown.
+  if (forbiddenKey(body)) fail();
+  const latencyMinN = int(body.latency_min_n, 2);
+  const metrics: StaffMetrics = {
+    businessId: text(body.business_id),
+    window: oneOf(METRICS_WINDOWS, body.window),
+    since: time(body.since),
+    until: time(body.until),
+    synthetic: body.synthetic === true ? true : fail(),
+    serverSide: body.server_side === true ? true : fail(),
+    sessions: int(body.sessions),
+    turns: int(body.turns),
+    rateLimitedTurns: int(body.rate_limited_turns),
+    lowerBound: bool(body.lower_bound),
+    completeTraces: readKOfN(body.complete_traces),
+    malformedTraces: int(body.malformed_traces),
+    turnsWithoutRow: readKOfN(body.turns_without_row),
+    rowsWithoutTrace: readKOfN(body.rows_without_trace),
+    storedDrops: bool(body.stored_drops),
+    drops: list(body.drops, readDrop),
+    turnsByKind: list(body.turns_by_kind, readCodeCount),
+    kindSource: list(body.kind_source, readCodeCount),
+    handoffsByReason: list(body.handoffs_by_reason, readCodeCount),
+    answerTurns: int(body.answer_turns),
+    answerOutcomes: list(body.answer_outcomes, readCodeCount),
+    abstainReasons: list(body.abstain_reasons, readCodeCount),
+    timeouts: readKOfN(body.timeouts),
+    latencyMinN,
+    latency: list(body.latency, (cell) => readLatency(cell, latencyMinN)),
+  };
+  // The flags agree with what they summarise, so the page never says "lower bound" without a
+  // cause it can name, nor names a cause without saying it (the API's own validators and rule).
+  const { completeTraces, malformedTraces, storedDrops, drops, lowerBound } = metrics;
+  if (storedDrops !== drops.length > 0) fail();
+  if (malformedTraces > completeTraces.n - completeTraces.k) fail();
+  if (lowerBound !== (completeTraces.k < completeTraces.n || storedDrops)) fail();
+  return metrics;
+}
+
 // ── The parsers (null: the body cannot be read) ───────────────────────────────────────────────
 
 export const parseMe = (body: unknown): StaffMe | null => safely(() => readMe(body));
@@ -310,6 +416,7 @@ export const parseDetail = (body: unknown): HandoffDetail | null => safely(() =>
 export const parseReviewPage = (body: unknown): ReviewPage | null => safely(() => readReviewPage(body));
 export const parseExtraction = (body: unknown): ExtractionDetail | null =>
   safely(() => readExtraction(body));
+export const parseMetrics = (body: unknown): StaffMetrics | null => safely(() => readMetrics(body));
 
 /** A typed error's code (`{detail, error}`), or null when the body is not one. */
 export function parseErrorCode(body: unknown): string | null {

@@ -196,8 +196,9 @@ def test_the_inventory_is_every_route_the_app_documents(
     assert set(routes) - PAGE_ROUTES == schema
     assert set(routes) >= PAGE_ROUTES and not PAGE_ROUTES & schema
     # PR 1's three widget and three staff routes, PR 2a's three widget routes, PR 2b's two,
-    # PR 3a's four (the hand-off queue) and PR 3b's four (extraction review and the upload).
-    assert len(session_keys(routes)) == 19
+    # PR 3a's four (the hand-off queue), PR 3b's four (extraction review and the upload) and M9
+    # PR 6's one (the admin metrics).
+    assert len(session_keys(routes)) == 20
 
 
 def test_the_pages_need_no_session_no_header_and_no_origin(routes: dict[Key, APIRoute]) -> None:
@@ -322,10 +323,12 @@ EVERY_SESSION_ROUTE: Final[frozenset[Key]] = frozenset(
         ("GET", "/v1/staff/extractions/{extraction_id}"),
         ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"),
         ("POST", "/v1/staff/extractions"),
+        ("GET", "/v1/staff/metrics"),
     }
 )
 """PR 1's six routes, PR 2a's three widget routes, PR 2b's two (confirm, feedback), PR 3a's four
-(the staff hand-off queue) and PR 3b's four (extraction review and the admin upload)."""
+(the staff hand-off queue), PR 3b's four (extraction review and the admin upload) and M9 PR 6's
+admin metrics."""
 
 
 @pytest.mark.parametrize("key", sorted(EVERY_SESSION_ROUTE), ids=" ".join)
@@ -648,6 +651,7 @@ NEEDS_A_SESSION: Final = [
     ("GET", "/v1/staff/extractions/{extraction_id}", "cookie"),
     ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions", "cookie"),
     ("POST", "/v1/staff/extractions", "cookie"),
+    ("GET", "/v1/staff/metrics", "cookie"),
 ]
 
 

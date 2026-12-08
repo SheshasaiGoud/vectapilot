@@ -69,6 +69,11 @@ class ScriptedResult:
     def all(self) -> list[Any]:
         return list(self.rows)
 
+    def mappings(self) -> "ScriptedResult":
+        """`Result.mappings()`: the rows as scripted (a test scripts dicts for a reader that
+        reads by column name, as `opsreport.reader`)."""
+        return self
+
 
 @dataclass
 class ScriptedConnection:

@@ -1621,6 +1621,124 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 - **Starts** after PR 4's response model is fixed; size S–M; stays first in the cut order
   (sofia 16).
 - **Window:** M8 modules only; may merge.
+- **Built and reviewed (2026-12-08, worktree `m9/staff-metrics` on 20e4b20, not committed).**
+  - **Built:** `staff/metrics.py` (`GET /v1/staff/metrics?window=24h|7d|retention`, admin only,
+    in `ROUTE_ROLES`; PR 4's `read_report_rows(include_cost=False)` and `build_report` without
+    `costs` or `interval`, the build in `asyncio.to_thread`); the page (sofia:
+    `staff/metrics.html`, six tables, admin-only link); `apps/web/fixtures/staff/metrics.json`
+    under the fixture guard; a canary read path `GET /v1/staff/metrics` with a live admin per
+    business in the canary plant; `tests/canary/test_staff_metrics_routes.py` (Postgres).
+    The response holds counts with their n, latency median and p95 only at n ≥ 20, the 429s, the
+    turns without their row and the rows without a trace (each beside the counts), stored drops
+    by reason with their unit, malformed traces, and `lower_bound` exactly as the owner CLI's
+    `BOUNDS_LABEL` without cost (an incomplete or malformed trace, or a stored drop). No cost, no
+    model, no catalog, no id but the session's own business.
+  - **[proposal] constants (configuration, not measurements):** `METRICS_ROW_CAP` 10,000 rows per
+    table (a 422 `window_too_large`, never a cut); `METRICS_STATEMENT_TIMEOUT_MS` 5,000;
+    `METRICS_READ_TIMEOUT_S` 10.0; `METRICS_CONCURRENCY` 2 reads in flight per app (one more is
+    a 503 `metrics_busy`, never queued); `DEFAULT_WINDOW` `24h`.
+  - **Plumbing timing at the cap** (diego, 2026-12-08; synthetic rows, plumbing, not a system
+    result; 20e4b20 plus the uncommitted PR 6 changes, Python 3.12.15, Apple M2 with 8 GB, macOS
+    15.6, n = 5 runs; not re-measured at 36aa8fe, whose `_turn` also reads the `turn` span):
+    every table the route reads at 10,000 rows (spans, turns, `tool_audit`,
+    `pending_actions`, `trace_drops`): the reader's parse on the event loop median 119.6 ms (max
+    120.3), the build and mapping in a thread median 68.8 ms (max 166.8). Spans per turn, so the
+    number of turns at which `24h` refuses, is recorded in PR 9's fake-stack plumbing run.
+  - **Review round** (zara isolation and O15, noah the numbers, a mutation pass of 53 mutants:
+    51 killed, A18 killed only by a hang, G03 survived; then diego for the API, sofia next for
+    the page). Applied, none rejected:
+    (1) zara: the canary path's positive control counts the bait's turn (a 200 with no turn
+    names nobody), with red proofs for a read that saw nothing and a leak past PR 4's own check.
+    (2) zara: `MetricsGate`, at most `METRICS_CONCURRENCY` reads in flight per app, taken after
+    the session check and left whatever the read does. (6) zara and noah (1): `lower_bound` is
+    the CLI's rule; `malformed_traces` is named; a turn without its row is shown beside the
+    counts. noah (2): the guard's abstain rule is "at most the answers not answered", and every
+    guard rule runs on the route's own output for six synthetic row sets (seven since PR 3's
+    alignment, below). noah (3): the route and the owner CLI agree field by field on the same
+    rows (one intended difference pinned: no
+    median below n = 20). noah (4): `rate_limited_turns`, `rows_without_trace` (k of the turn
+    rows read) and `drops` by reason with unit. noah (5): `complete_traces` is described as
+    traced API requests on every route. noah (6): the cap's 422 names the owner's report; the
+    timing above. noah (7): the `known_gap` below. Mutation A18: the stand-in read's hang is
+    bounded, so a route without its backstop fails in about a second; G03: the guard's own key
+    check is pinned by its message. Then 22 more mutants (both survivors again, the gate, each
+    new field, the validators, the canary control, the guard's rules): all killed, each
+    restored byte-identical (SHA-256). zara (3)–(5) and noah (8) are the page's: sofia applies
+    them with the updated fixture.
+  - **Page round (sofia, 2026-12-08):** the page shows the body only for the member's own
+    business and the window it asked for (zara 3). The parser refuses cost, price, model, alias
+    or catalog keys at any depth (zara 4), and refuses flags that disagree with their causes. The
+    e2e checks the page text and title for model names (zara 5). The lower bound names each
+    cause (incomplete or malformed traces, each drop in its unit); the 429s, turns without a row
+    and rows without a trace are listed beside the counts (noah 1, 4, 5). On `24h` the cap and
+    timeout words suggest no shorter window (noah 6 (a)). A line says no latency row is the
+    service target (noah 8), and `metrics_busy` has its own words. The guard now pins
+    `METRICS_DROP_UNITS`. 17 web mutants, all killed, each restored byte-identical (SHA-256).
+  - **Aligned with PR 3 (#104) after the fast-forward to 36aa8fe:** PR 3 reads a turn's kind
+    from the route's `turn` span between the row and `agent_turn` (`KindSource` gains `turn`)
+    and times a turn out when the bound ended that span (`timeout`, no `error_type`). Changed:
+    the route's `kind_source` and `timeouts` field descriptions (no field added or moved); the
+    page's `METRICS_KIND_SOURCES` in `types.ts` (KindSource's order) and `KIND_SOURCE_WORDS`
+    typed by it, with words for `turn` apart from `agent_turn` (before, `turn` read "Source
+    code: turn"); the fixture guard pins `METRICS_KIND_SOURCES` to `opsreport.traffic.KindSource`
+    itself, values and order (a new `LITERALS` table; red proofs for a missing, an extra and a
+    reordered source), and refuses a `kind_source` code outside it; the `lower-bound` fixture
+    case has one outer-bound timeout without its row (kind source `turn`); a seventh row set,
+    "turn spans (PR 3)" (a red-flag hand-off from its `turn` span alone, a bound expiry, a
+    stray `TimeoutError`'s `timeout` with `error_type` that is not a timeout, and a bound expiry
+    whose attributes were lost), in the route-vs-CLI agreement and the guard-on-route-output
+    tests, with its values pinned and a red proof that ignoring `error_type` gives 3 timeouts,
+    not 2; two web unit tests (every source has its own words; the `turn` row renders). The
+    missing pin is how the drift went unnoticed.
+    - **Its review (noah, then a mutation pass of 16 mutants: 14 killed, M13 and M16
+      survived).** Applied: the guard refuses a body whose non-row kind sources do not add up
+      to `turns_without_row` (`traffic._turn` reads the row whenever there is one; red proofs
+      from both sides; M16); a test pins each "turn spans (PR 3)" turn's source, reason, bound
+      and timeout as `collect_traffic` reads them (M13: trace 2's `turn_timeout` hid its bound
+      from the route's counts); the page says the report's `unknown` hand-off reason and answer
+      outcome as "Reason not recorded" / "Outcome not recorded" instead of a code (noah 3); the
+      beside line for turns without a row points to the sources table instead of saying every
+      such kind came from the trace (noah 3); the `METRICS_KIND_SOURCES` comment says a code
+      outside the list shows as its code (noah 2); the timing above is marked as measured on
+      20e4b20 (noah 4). Rejected: sorting the sources table by lookup order (noah 1): the view
+      keeps the server's order for every table and never sorts (`core/metrics-view.ts`), as the
+      CLI prints it; the comment now says the list's order pins the lookup order only.
+      Deferred, a question for shesha: pinning the dashboard's `REASONS` words to
+      `HandoffReason` in the guard (noah 5; equal today, M8's vocabulary, not PR 6's).
+  - **`known_gap` (noah 7):** `synthetic: true` is fixed in the response, as the CLI's
+    `SYNTHETIC_LABEL`; both flip together when the first real pilot business arrives (M11).
+  - **Questions for shesha** (each a proposal, decided below): (a) the gate is per app, not per business, so
+    one business's admin in a loop makes another's page say "busy" (availability only, no data);
+    per business, or a Redis window per session (a new setting), instead? (b) at the cap the
+    parse holds the event loop about 120 ms per read (above): keep 10,000, lower it, or move
+    the parse off the loop (a change to PR 4's shared reader)? (c) median and p95 stay null below
+    n = 20 (noah: keep; the CLI shows the median at any n). (d) hand-offs by reason keep n =
+    turns (noah: keep; a share of turns, not D5's session share or §6's). (e) M10: one
+    per-business `RetentionFor` on `app.state` for both the trace writer and this route (a test
+    pins that they are the same function today).
+  - **Decided 2026-12-08 (shesha, each as recommended):** (a) the gate stays per app
+    (`METRICS_CONCURRENCY = 2`), revisited with M10's hosting; (b) the row cap stays 10,000, its
+    parse re-timed at PR 9 (synthetic plumbing, never a system result); (c) median and p95 only at
+    n ≥ 20; (d) hand-off reasons as a share of turns (n = turns); the page fails closed when
+    `lower_bound` disagrees with its causes; the "beside the counts" lines show at zero, as the
+    CLI's; worktree web builds use a copy-on-write copy of `apps/web` with the main checkout's
+    `node_modules` (no `npm ci`); the plumbing timing stays labelled as measured on 20e4b20.
+    **Follow-ups:** (1) pin M8's hand-off-reason words (`REASONS` in `core/words.ts`) to
+    `HandoffReason` in the fixture guard (noah 5); (2) M10: one per-business `RetentionFor` on
+    `app.state`, read by both the trace writer and this route (e).
+  - **The lead's run (2026-12-08, at 36aa8fe + this branch):** the first full `RUN_INTEGRATION=1`
+    errored in `tests/canary/test_staff_metrics_routes.py`'s setup (an interval bound as a string,
+    which asyncpg refuses; the file had never run against Postgres). Fixed in the test (a
+    `timedelta` with the `CAST(... AS interval)` kept); then `tests/canary`, `tests/staff` and
+    `tests/test_canary_checks.py` on Postgres: 2,219 passed, 2 xfailed, and the canary gate counts
+    359 (the 3 route tests and the `GET /v1/staff/metrics` read path included).
+  - **CI's first `web e2e` (not required) on #106:** 7 phone tests failed with a 10 px sideways
+    scroll. The window `<select>` takes the width of its longest option, and CI's Linux fonts are
+    wider than macOS's, so at 360 px it overflowed (a WCAG 1.4.10 reflow defect, not a flake).
+    Fixed with shesha's yes: the option reads "Trace retention period" (the caption still gives
+    the days), and the select may shrink (`max-w-full`, its column `min-w-0`). The e2e type-ahead
+    now types "Trace". Reproduced locally first with a forced wide font: the overflow failures
+    before the fix, 22 of 22 metrics e2e after it, then the full e2e at 456 passed.
 
 ## PR 6b — `m9/queue-marker` (diego the API, sofia the UI; zara reviews) · S · only under D21 (a)
 - An API marker that closes M8's known limit Z5: an unscreened hand-off beyond page 1 that

@@ -84,6 +84,8 @@ from vectapilot_api.kb.store import PostgresKbStore
 from vectapilot_api.log import configure_logging
 from vectapilot_api.retrieval.router import router as search_router
 from vectapilot_api.retrieval.search import RetrievalConfig, SearchService
+from vectapilot_api.staff.metrics import METRICS_CONCURRENCY, MetricsGate
+from vectapilot_api.staff.metrics import router as staff_metrics_router
 from vectapilot_api.staff.queue import router as staff_queue_router
 from vectapilot_api.staff.review import router as staff_review_router
 from vectapilot_api.staff.router import router as staff_router
@@ -692,6 +694,8 @@ def create_app(
     app.state.guard_selftest = guard_selftest
     app.state.widgets = widgets
     app.state.ui = ui
+    # M9 PR 6 (zara's review): one gate per app, as one pool per app.
+    app.state.metrics_gate = MetricsGate(METRICS_CONCURRENCY)
     app.include_router(health_router)
     app.include_router(kb_router)
     app.include_router(search_router)
@@ -715,6 +719,8 @@ def create_app(
     app.include_router(staff_queue_router)
     # M8 PR 3b (ADR 0017, ADR 0019): extraction review and the admin upload (guarded only).
     app.include_router(staff_review_router)
+    # M9 PR 6 (ADR 0020 decision 6, D9 (a), D20 (a)): the admin metrics, PR 4's reader without cost.
+    app.include_router(staff_metrics_router)
     # M8 PR 2b (D2 (a), S9, S13): the product pages from `ui_dir`, their headers on them only.
     app.include_router(pages_router)
     install_error_handlers(app)

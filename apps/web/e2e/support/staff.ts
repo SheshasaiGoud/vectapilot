@@ -27,6 +27,9 @@ export const RESOLVE = (id: string) => `POST /v1/staff/handoffs/${id}/resolve`;
 export const EXTRACTIONS = "GET /v1/staff/extractions";
 export const EXTRACTION = (id: string) => `GET /v1/staff/extractions/${id}`;
 export const DECIDE = (id: string, field: string) => `POST /v1/staff/extractions/${id}/fields/${field}/decisions`;
+/** The metrics route for one window (M9 PR 6): the window is its only query. */
+export const METRICS = (span: "24h" | "7d" | "retention") => `GET /v1/staff/metrics?window=${span}`;
+export const METRICS_PAGE = `${UI_ORIGIN}/staff/metrics`;
 
 export class Staff {
   readonly page: Page;
@@ -49,6 +52,15 @@ export class Staff {
   async open(stubs: { me?: Reply[]; queue?: Reply[] } = {}): Promise<void> {
     this.prepare(stubs);
     await this.page.goto(`${UI_ORIGIN}/staff/`);
+  }
+
+  /** Opens the metrics page (M9 PR 6) as `me`, the 24 h window answered by `first` (none: the
+   * route must not be asked). */
+  async openMetrics({ me, first }: { me?: Reply[]; first?: Reply[] } = {}): Promise<void> {
+    this.stack.on(ME_ROUTE, ...(me ?? [staffFixture("me", "admin")]));
+    const replies = first ?? [staffFixture("metrics", "data")];
+    if (replies.length > 0) this.stack.on(METRICS("24h"), ...replies);
+    await this.page.goto(METRICS_PAGE);
   }
 
   async ready(): Promise<void> {
