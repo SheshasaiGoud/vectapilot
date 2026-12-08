@@ -188,3 +188,103 @@ export interface ExtractionDetail {
   expiresAt: string;
   fields: ReviewField[];
 }
+
+// ── Metrics (M9 PR 6; D9 (a), D20 (a), O15) ───────────────────────────────────────────────────
+
+/** The windows the metrics page offers (`staff.metrics.MetricsWindow`; the fixture guard checks
+ * they are equal): a fixed choice ending now, never a free `since` (sofia 2). */
+export const METRICS_WINDOWS = ["24h", "7d", "retention"] as const;
+export type MetricsWindow = (typeof METRICS_WINDOWS)[number];
+
+/** k of n, both counts (O15: never a bare rate). */
+export interface KOfN {
+  k: number;
+  n: number;
+}
+
+/** One closed code of the API's vocabulary (a turn kind, a reason, an outcome) with k of n. */
+export interface CodeCount extends KOfN {
+  code: string;
+}
+
+/** What a stored drop's `count` counts (`staff.metrics.DropCount.unit`; the fixture guard checks
+ * they are equal): whole requests, records inside a trace, or `unknown` for a reason the API's
+ * table lacks. */
+export const METRICS_DROP_UNITS = ["requests", "records", "unknown"] as const;
+export type MetricsDropUnit = (typeof METRICS_DROP_UNITS)[number];
+
+/** Where a turn's kind was read from, in the order the report tries them
+ * (`opsreport.traffic.KindSource`; the fixture guard checks they are equal, order included): its
+ * `widget_turns` row, the route's `turn` span (M9 PR 3), the assistant's `agent_turn` span, or
+ * none. This order pins the lookup order only: the response lists the codes as the report
+ * counts them (alphabetical, as the owner CLI prints them) and the page keeps that order. They
+ * arrive as plain codes (`kindSource[].code`), so a code outside this list is still shown, as its
+ * code ("Source code: x"). */
+export const METRICS_KIND_SOURCES = ["row", "turn", "agent_turn", "none"] as const;
+export type MetricsKindSource = (typeof METRICS_KIND_SOURCES)[number];
+
+/** What the trace writer lost for this business during the window, for one reason (never a
+ * loss whose business it could not tell: that is only in the API's log). */
+export interface DropCount {
+  reason: string;
+  count: number;
+  unit: MetricsDropUnit;
+}
+
+/** Server-side latency of one cell (`all`, `answered`, or a turn kind), in milliseconds. The
+ * median and p95 are numbers (JSON floats, never Decimal strings: this route carries no money),
+ * both set exactly when `n >= latencyMinN`, else both null; `n` always. */
+export interface KindLatency {
+  kind: string;
+  n: number;
+  sessions: number;
+  medianMs: number | null;
+  p95Ms: number | null;
+  /** More than 1 in 20 of the cell's turns timed out: its p95 is "at least" this value (O9). */
+  p95LowerBound: boolean;
+  timeouts: number;
+}
+
+/** `GET /v1/staff/metrics` (`staff.metrics.StaffMetricsResponse`). No cost, no price, no model
+ * name and no catalog version (D20 (a), question 11): the route never reads them. */
+export interface StaffMetrics {
+  businessId: string;
+  window: MetricsWindow;
+  since: string;
+  until: string;
+  /** Always true while the pilot businesses are fictional (O15). */
+  synthetic: true;
+  /** Latency from the server's root span (D6 (a)). */
+  serverSide: true;
+  sessions: number;
+  turns: number;
+  /** Widget messages refused 429, never served: beside `turns`, not in it. */
+  rateLimitedTurns: number;
+  /** Every count may be low: an incomplete or malformed trace, or a stored drop (the owner
+   * report's rule without cost). Never set for a turn without its row (noah's review). */
+  lowerBound: boolean;
+  /** Traced API requests on every route (not only turns), k complete. */
+  completeTraces: KOfN;
+  /** Traces without exactly one root: left out of every count (at most n - k above). */
+  malformedTraces: number;
+  /** Turns served without their `widget_turns` row, k of `turns`: their kind was read from the
+   * trace. Shown beside the counts, never a lower-bound cause. */
+  turnsWithoutRow: KOfN;
+  /** `widget_turns` rows naming none of the window's traces (in flight at its start, expired or
+   * dropped), k of the rows read. Beside the counts, never a lower-bound cause. */
+  rowsWithoutTrace: KOfN;
+  /** Exactly when `drops` lists one. */
+  storedDrops: boolean;
+  drops: DropCount[];
+  turnsByKind: CodeCount[];
+  kindSource: CodeCount[];
+  handoffsByReason: CodeCount[];
+  answerTurns: number;
+  answerOutcomes: CodeCount[];
+  abstainReasons: CodeCount[];
+  /** Turns that hit their bound, of `turns`: a `turn_timeout` reason, or the bound ended the
+   * route's `turn` span (status `timeout` without `error_type`, M9 PR 3). */
+  timeouts: KOfN;
+  latencyMinN: number;
+  latency: KindLatency[];
+}

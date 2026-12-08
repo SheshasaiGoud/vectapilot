@@ -28,6 +28,20 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   is the API's.
 - **Decisions** (`staff.review`): a value exactly with `corrected`; a field's current decision is
   never `withdrawn` (a withdrawn field shows none).
+- **Metrics** (`staff.metrics`, M9 PR 6; D20 (a), O15): no key anywhere names cost, a price, a
+  model, an alias or a catalog, and the counts agree as one report gives them: each list's k adds
+  up to its own n (`turns`, or `answer_turns` for outcomes), hand-offs by reason to the hand-off
+  kind, abstain reasons to at most the answers not answered (a `dont_know` may carry no reason);
+  the latency cells are `all`, `answered`, then one per kind, each kind cell's n its kind's count,
+  and their timeouts add up to `timeouts`; the window is the one its name says (24 h, 7 days, or
+  whole retention days from 1 to 90); the turn rows read hold at least the served turns' own; and
+  `lower_bound` is exactly an incomplete (or malformed) trace or a stored drop, the owner CLI's
+  rule (a turn without its row is shown beside it, never in it); every `kind_source` code is one
+  of `opsreport.traffic.KindSource` (PR 3's `turn` included), and the turns whose kind is read
+  from anything but the row are exactly `turns_without_row` (`traffic._turn` reads the row
+  whenever there is one). The same check runs on the route's own output for synthetic row
+  sets (`test_the_metrics_guard_holds_on_the_routes_output`), so no rule is stricter than the
+  report.
 - **Error bodies**, mirrored here because the API builds them as plain JSON: `TypedError` is
   exactly `{detail, error}` with a code on `ROUTE_CODES`' list for that route and status, each
   code named in the module that raises it; `ClosedValidation` is `auth.http`'s closed 422.
@@ -44,12 +58,17 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   `core/validate.ts` with the same files, so dashboard → fixture → API is one chain.
 - **The dashboard's vocabularies** (zara's and noah's PR 5 reviews): each `export const X = [...]
   as const` list in `src/staff/api/types.ts` equals the values of the enum the API's model field
-  uses, and `REPLY_MAX` / `VALUE_MAX` in `src/staff/core/validate.ts` equal the request models'
-  `max_length`. A new priority, status or action state would otherwise blank a page behind
-  "could not be loaded", and a renamed label would make every resolve a 422. `UNSCREENED_REASONS`
-  there equals `staff.handoffs.UNSCREENED_REASONS` (the dashboard's page-1 unseen rule takes the
-  items of rank 0 or 1 by it), and `QUEUE_CURSOR` in `src/staff/api/routes.ts` is
-  `staff.handoffs.CURSOR_PATTERN` itself (a page with a next cursor of another form is unreadable).
+  uses (the metrics page's `METRICS_WINDOWS` included, M9 PR 6), `METRICS_KIND_SOURCES` is
+  `opsreport.traffic.KindSource` itself, in its order (a `Literal` the response's codes are not
+  typed with, so nothing else pinned it: PR 3 added `turn` and the page fell back to a code), and
+  `REPLY_MAX` / `VALUE_MAX` in
+  `src/staff/core/validate.ts` equal the request models' `max_length`. A new priority, status or
+  action state would otherwise blank a page behind "could not be loaded", and a renamed label
+  would make every resolve a 422. `UNSCREENED_REASONS` there equals
+  `staff.handoffs.UNSCREENED_REASONS` (the dashboard's page-1 unseen rule takes the items of rank
+  0 or 1 by it), and `QUEUE_CURSOR` in `src/staff/api/routes.ts` is
+  `staff.handoffs.CURSOR_PATTERN` itself (a page with a next cursor of another form is
+  unreadable).
 
 The red proofs (`test_the_guard_refuses_*`) run the same check on broken copies of real cases.
 """
@@ -61,7 +80,8 @@ import json
 import re
 import types
 import typing
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from datetime import timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Final
@@ -71,16 +91,28 @@ from annotated_types import MaxLen
 from fastapi.routing import APIRoute
 from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 
+from tests.auth.fakes import BUSINESS as METRICS_BUSINESS
+from tests.staff.test_metrics import NOW as METRICS_NOW
+from tests.staff.test_metrics import metrics_row_sets
 from vectapilot_api.auth import dependencies as auth_dependencies
 from vectapilot_api.intents.policy import Priority
 from vectapilot_api.kb.errors import INVALID_REQUEST
+from vectapilot_api.opsreport import traffic as ops_traffic
+from vectapilot_api.opsreport.rows import ReportWindow
 from vectapilot_api.staff import extractions as staff_extractions
 from vectapilot_api.staff import handoffs as staff_handoffs
+from vectapilot_api.staff import metrics as staff_metrics
 from vectapilot_api.staff import queue as staff_queue
 from vectapilot_api.staff import review as staff_review
 from vectapilot_api.staff import router as staff_router
 from vectapilot_api.staff.extractions import Decision, DecisionRefusal
 from vectapilot_api.staff.handoffs import Refusal, StaffLabel
+from vectapilot_api.staff.metrics import (
+    DropCount,
+    MetricsWindow,
+    StaffMetricsResponse,
+    summarize,
+)
 from vectapilot_api.staff.models import (
     ActionItem,
     HandoffDetailResponse,
@@ -97,6 +129,7 @@ from vectapilot_api.staff.review import (
     ReviewPageResponse,
 )
 from vectapilot_api.staff.router import StaffMe
+from vectapilot_api.trace.rows import RETENTION_DAYS
 
 WEB_DIR: Final = Path(__file__).resolve().parents[3] / "web"
 FIXTURES: Final = WEB_DIR / "fixtures" / "staff"
@@ -107,8 +140,8 @@ ROUTES_TS: Final = WEB_DIR / "src" / "staff" / "api" / "routes.ts"
 
 # The fixtures this guard was written against (2026-11-30): a glob that finds fewer is a moved
 # folder or a deleted file, never a silent pass.
-MIN_FILES: Final = 10
-MIN_CASES: Final = 94
+MIN_FILES: Final = 11
+MIN_CASES: Final = 108
 
 
 class _Closed(BaseModel):
@@ -161,6 +194,14 @@ _QUEUE_STORE: Final = _raised_in(staff_queue, "handoff_store_unavailable")
 _REVIEW_STORE: Final = _raised_in(staff_review, "extraction_store_unavailable")
 _QUEUE_CURSOR: Final = _raised_in(staff_queue, "invalid_cursor")
 _REVIEW_CURSOR: Final = _raised_in(staff_review, "invalid_cursor")
+_METRICS_WINDOW: Final = _raised_in(staff_metrics, "window_too_large")
+_METRICS_STORE: Final = _raised_in(
+    staff_metrics,
+    "metrics_timeout",
+    "metrics_store_unavailable",
+    "metrics_unavailable",
+    "metrics_busy",
+)
 
 _READ: Final[dict[int, frozenset[str]]] = {
     400: _HEADER,
@@ -229,6 +270,7 @@ ROUTE_CODES: Final[dict[tuple[str, str], dict[int, frozenset[str]]]] = {
             503: _REVIEW_STORE,
         },
     ),
+    ("GET", "/v1/staff/metrics"): _merge(_READ, {422: _METRICS_WINDOW, 503: _METRICS_STORE}),
 }
 """The typed-error codes each staff route the dashboard calls can send at each status. A
 fixture's code must be on its own route's list: the dashboard branches on exact codes (a 409
@@ -362,6 +404,78 @@ def _check_decision(case: Mapping[str, Any], method: str, path: str) -> None:
     )
 
 
+METRICS_FORBIDDEN: Final = ("cost", "usd", "price", "model", "alias", "catalog")
+"""No key of the metrics body holds one of these (D20 (a), question 11)."""
+METRICS_WINDOWS: Final[dict[str, timedelta]] = {"24h": timedelta(hours=24), "7d": timedelta(days=7)}
+
+
+def _all_keys(node: object) -> Iterator[str]:
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield key
+            yield from _all_keys(value)
+    elif isinstance(node, list):
+        for item in node:
+            yield from _all_keys(item)
+
+
+def _sums_to(values: Iterable[Any], k: int, n: int, what: str) -> None:
+    listed = list(values)
+    assert all(value.n == n for value in listed), f"{what}: every n is {n}"
+    assert sum(value.k for value in listed) == k, f"{what}: the k add up to {k}"
+
+
+def _check_metrics(case: Mapping[str, Any], method: str, path: str) -> None:
+    """The metrics body as one report gives it (module docstring)."""
+    for key in _all_keys(case["body"]):
+        assert not any(part in key.lower() for part in METRICS_FORBIDDEN), f"key {key!r}"
+    body = StaffMetricsResponse.model_validate_json(_body(case), strict=True)
+    length = body.until - body.since
+    if body.window.value in METRICS_WINDOWS:
+        assert length == METRICS_WINDOWS[body.window.value], f"a {body.window.value} window"
+    else:
+        low, high = RETENTION_DAYS
+        assert length.seconds == 0 and length.microseconds == 0, "whole retention days"
+        assert low <= length.days <= high, "retention is 1 to 90 days"
+    turns = body.turns
+    kinds = {count.code: count.k for count in body.turns_by_kind}
+    _sums_to(body.turns_by_kind, turns, turns, "turns_by_kind")
+    _sums_to(body.kind_source, turns, turns, "kind_source")
+    sources = literal_values(ops_traffic.KindSource)
+    assert all(c.code in sources for c in body.kind_source), "kind_source: the report's sources"
+    from_trace = sum(c.k for c in body.kind_source if c.code != "row")
+    assert from_trace == body.turns_without_row.k, (
+        "kind_source: a turn's kind is read from elsewhere exactly when its row is missing"
+    )
+    _sums_to(body.handoffs_by_reason, kinds.get("handoff", 0), turns, "handoffs_by_reason")
+    assert body.answer_turns == kinds.get("answer", 0), "answer_turns is the answer kind's count"
+    _sums_to(body.answer_outcomes, body.answer_turns, body.answer_turns, "answer_outcomes")
+    answered = {c.code: c.k for c in body.answer_outcomes}.get("answered", 0)
+    assert all(c.n == body.answer_turns for c in body.abstain_reasons), "abstain: every n"
+    assert sum(c.k for c in body.abstain_reasons) <= body.answer_turns - answered, (
+        "abstain: at most the answers not answered"
+    )
+    assert body.timeouts.n == turns and body.turns_without_row.n == turns, "of the turns served"
+    assert body.sessions <= turns, "a session has at least one turn"
+    rows = body.rows_without_trace
+    assert rows.n - rows.k >= turns - body.turns_without_row.k, "each served turn's row is read"
+    assert body.lower_bound == (
+        body.complete_traces.k < body.complete_traces.n or body.stored_drops
+    ), "lower_bound exactly where the owner CLI's report calls the counts one"
+    cells = [cell.kind for cell in body.latency]
+    if turns == 0:
+        assert cells == [], "no turn, no latency cell"
+        return
+    expected = ["all", *(["answered"] if answered else [])]
+    assert cells[: len(expected)] == expected, "all, then answered, then the kinds"
+    kind_cells = {cell.kind: cell for cell in body.latency[len(expected) :]}
+    assert {kind: cell.n for kind, cell in kind_cells.items()} == kinds, "a cell per kind, its n"
+    assert body.latency[0].n == turns and body.latency[0].timeouts == body.timeouts.k
+    if answered:
+        assert body.latency[1].n == answered, "answered turns are the answered outcome's"
+    assert sum(cell.timeouts for cell in kind_cells.values()) == body.timeouts.k, "timeouts"
+
+
 def _model(cls: type[BaseModel]) -> Callable[[Mapping[str, Any], str, str], None]:
     def check(case: Mapping[str, Any], method: str, path: str) -> None:
         cls.model_validate_json(_body(case), strict=True)
@@ -378,6 +492,7 @@ CHECKS: Final[dict[str, tuple[Callable[[Mapping[str, Any], str, str], None], fro
     "ReviewPageResponse": (_check_review_page, frozenset({200})),
     "ExtractionDetailResponse": (_check_extraction, frozenset({200})),
     "DecisionResponse": (_check_decision, frozenset({201})),
+    "StaffMetricsResponse": (_check_metrics, frozenset({200})),
     "TypedError": (_check_typed, ERROR_STATUSES),
     "ClosedValidation": (_check_closed_422, frozenset({422})),
 }
@@ -390,7 +505,7 @@ def _placeholders(path: str) -> str:
 def staff_routes() -> dict[tuple[str, str], APIRoute]:
     """Every staff route the API registers, keyed by method and path (placeholders unnamed)."""
     found: dict[tuple[str, str], APIRoute] = {}
-    for module in (staff_router, staff_queue, staff_review):
+    for module in (staff_router, staff_queue, staff_review, staff_metrics):
         for route in module.router.routes:
             assert isinstance(route, APIRoute)
             for method in route.methods or ():
@@ -491,6 +606,14 @@ def _first_item(key: str, value: object) -> Callable[[dict[str, Any]], None]:
 
 def _field(index: int, key: str, value: object) -> Callable[[dict[str, Any]], None]:
     return lambda body: body["fields"][index].__setitem__(key, value)
+
+
+def _cell(index: int, key: str, value: object) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body["latency"][index].__setitem__(key, value)
+
+
+def _listed(name: str, index: int, key: str, value: object) -> Callable[[dict[str, Any]], None]:
+    return lambda body: body[name][index].__setitem__(key, value)
 
 
 def _mark_resolved(body: dict[str, Any]) -> None:
@@ -638,6 +761,82 @@ BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     ("decision 422 with the queue's code", "decisions:unchanged", _set("error", "reply_not_shown")),
     ("a word, not a code", "queue:invalid-cursor", _set("error", "Invalid Cursor")),
     ("closed 422 echoing the input", "resolve:invalid", _set("input", "my reply")),
+    ("metrics: a cost key", "metrics:data", _set("cost_usd", "0.01")),
+    ("metrics: the models that answered", "metrics:data", _set("models_answered", ["m-1"])),
+    ("metrics: a catalog version in a cell", "metrics:data", _cell(0, "catalog_version", "c1")),
+    ("metrics: a median below n = 20", "metrics:data", _cell(3, "median_ms", 90.0)),
+    ("metrics: a p95 below n = 20", "metrics:retention", _cell(0, "p95_ms", 120.0)),
+    ("metrics: a cell without its n", "metrics:data", lambda body: body["latency"][0].pop("n")),
+    ("metrics: k above n", "metrics:data", lambda body: body["timeouts"].__setitem__("k", 50)),
+    (
+        "metrics: a rate beside k and n",
+        "metrics:data",
+        _set("timeouts", {"k": 1, "n": 42, "rate": 0.02}),
+    ),
+    ("metrics: kinds that do not add up", "metrics:data", _listed("turns_by_kind", 0, "k", 29)),
+    ("metrics: a kind's n not the turns", "metrics:data", _listed("turns_by_kind", 0, "n", 30)),
+    ("metrics: hand-offs over the kind", "metrics:data", _listed("handoffs_by_reason", 0, "k", 3)),
+    ("metrics: outcomes over the answers", "metrics:data", _listed("answer_outcomes", 0, "k", 25)),
+    ("metrics: abstentions over the rest", "metrics:data", _listed("abstain_reasons", 0, "k", 4)),
+    ("metrics: a kind cell with another n", "metrics:data", _cell(2, "n", 29)),
+    ("metrics: timeouts that do not add up", "metrics:data", _cell(5, "timeouts", 0)),
+    (
+        "metrics: text as a code",
+        "metrics:data",
+        _listed("turns_by_kind", 0, "code", "Answer turns"),
+    ),
+    (
+        "metrics: a kind source the report never gives",
+        "metrics:data",
+        _listed("kind_source", 0, "code", "widget_turns"),
+    ),
+    (
+        "metrics: rows missing beyond the kind sources",
+        "metrics:lower-bound",
+        _set("turns_without_row", {"k": 2, "n": 64}),
+    ),
+    (
+        "metrics: a trace source beyond the rows missing",
+        "metrics:data",
+        _set(
+            "kind_source",
+            [{"code": "agent_turn", "k": 2, "n": 42}, {"code": "row", "k": 40, "n": 42}],
+        ),
+    ),
+    ("metrics: a window it does not offer", "metrics:data", _set("window", "30d")),
+    ("metrics: 24h over seven days", "metrics:data", _set("since", "2026-12-01T12:00:00Z")),
+    ("metrics: retention past 90 days", "metrics:retention", _set("since", "2026-08-01T12:00:00Z")),
+    ("metrics: not synthetic", "metrics:data", _set("synthetic", False)),
+    ("metrics: a count as text", "metrics:data", _set("turns", "42")),
+    ("metrics: lower bound off beside a drop", "metrics:lower-bound", _set("lower_bound", False)),
+    ("metrics: lower bound on with nothing lost", "metrics:retention", _set("lower_bound", True)),
+    ("metrics: lower bound for a row-less turn", "metrics:data", _set("lower_bound", True)),
+    (
+        "metrics: a malformed trace counted complete",
+        "metrics:data",
+        _set("malformed_traces", 1),
+    ),
+    ("metrics: a drop listed, none stored", "metrics:data", _set("stored_drops", True)),
+    (
+        "metrics: a drop without its unit",
+        "metrics:lower-bound",
+        _listed("drops", 0, "unit", "bytes"),
+    ),
+    (
+        "metrics: turn rows fewer than the turns'",
+        "metrics:data",
+        _set("rows_without_trace", {"k": 0, "n": 40}),
+    ),
+    (
+        "metrics: a 422 with the queue's code",
+        "metrics:window-too-large",
+        _set("error", "invalid_cursor"),
+    ),
+    (
+        "metrics: a 503 with the review's code",
+        "metrics:timeout",
+        _set("error", "extraction_store_unavailable"),
+    ),
 ]
 
 
@@ -657,8 +856,16 @@ def _resolved_unscreened(body: dict[str, Any]) -> None:
     body["items"].insert(2, item)
 
 
+def _fewer_abstain_reasons(body: dict[str, Any]) -> None:
+    """A `dont_know` whose `rag_answer` carried no reason: the reasons add up to less than the
+    answers not answered (noah's review: the report emits a reason only when there is one)."""
+    body["abstain_reasons"] = [c for c in body["abstain_reasons"] if c["code"] != "model_dont_know"]
+
+
 ACCEPTED: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     ("a resolved unscreened item beside the count", "queue:resolved", _resolved_unscreened),
+    ("metrics: abstain reasons short of the rest", "metrics:data", _fewer_abstain_reasons),
+    ("metrics: a 429 beside the turns", "metrics:data", _set("rate_limited_turns", 3)),
 ]
 """Variants of real cases the guard must still accept (its checks are not stricter than the API)."""
 
@@ -694,6 +901,8 @@ CASE_BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     ("a status the route never declares", "claim:already-claimed", _status(410)),
     ("a model the route never answers", "handoff-detail:urgent-open", _other_model),
     ("a 401 at the login route as 404", "login:unauthorized", _status(404)),
+    ("metrics at 201", "metrics:data", _status(201)),
+    ("metrics' cap refusal as a 409", "metrics:window-too-large", _status(409)),
 ]
 
 
@@ -710,6 +919,54 @@ def test_the_guard_refuses_a_broken_body(
     breaks(case["body"])
     with pytest.raises((AssertionError, ValidationError, ValueError)):
         check_case(route_line, case)
+
+
+@pytest.mark.parametrize(
+    ("breaks", "key"),
+    [
+        (_set("cost_usd", "0.01"), "cost_usd"),
+        (_set("models_answered", ["m-1"]), "models_answered"),
+        (_cell(0, "catalog_version", "c1"), "catalog_version"),
+        (_listed("turns_by_kind", 0, "price_tier", "x"), "price_tier"),
+        (_set("alias", "small"), "alias"),
+    ],
+    ids=["cost", "model", "catalog in a cell", "price in a list", "alias"],
+)
+def test_the_metrics_guard_names_a_forbidden_key_itself(
+    breaks: Callable[[dict[str, Any]], None], key: str
+) -> None:
+    """The guard's own key check refuses these, not only the model's `extra="forbid"` (mutation
+    G03): a future field named `models_answered` would pass the model and must still be refused."""
+    route_line, case = _case("metrics:data")
+    breaks(case["body"])
+    with pytest.raises(AssertionError, match=f"key '{key}'"):
+        check_case(route_line, case)
+
+
+def test_the_metrics_guard_holds_on_the_routes_output() -> None:
+    """noah's review: every rule of `_check_metrics` holds on what the route really builds, for
+    row sets that reach each field (planted, empty, timeouts over 5 %, 429s, rows without a trace,
+    drops, an answer without a reason, the `error` and `unknown` kinds, an incomplete and a
+    malformed trace, PR 3's `turn` span as a kind source and a bound-expired turn). Synthetic
+    rows: no number is a measurement."""
+    window = ReportWindow(since=METRICS_NOW - timedelta(hours=24), until=METRICS_NOW)
+    sets = metrics_row_sets()
+    assert len(sets) >= 7
+    seen: set[str] = set()
+    sources: set[str] = set()
+    for name, rows in sets.items():
+        body = summarize(rows, METRICS_BUSINESS, window, MetricsWindow.DAY)
+        as_json = json.loads(body.model_dump_json())
+        _check_metrics({"body": as_json}, "GET", "/v1/staff/metrics")
+        seen.update(c["code"] for c in as_json["turns_by_kind"])
+        sources.update(c["code"] for c in as_json["kind_source"])
+        if body.answer_turns > sum(c.k for c in body.abstain_reasons) + sum(
+            c.k for c in body.answer_outcomes if c.code == "answered"
+        ):
+            seen.add(f"{name}: abstain short")
+    assert {"answer", "handoff", "reply", "error", "unknown"} <= seen
+    assert sources == set(literal_values(ops_traffic.KindSource)), "every kind source reached"
+    assert any(entry.endswith("abstain short") for entry in seen)
 
 
 @pytest.mark.parametrize(
@@ -950,9 +1207,18 @@ def _unwrap(annotation: Any) -> Any:
     return annotation
 
 
+def literal_values(alias: object) -> list[str]:
+    """A `Literal[...]` alias's values, in their order (the API's own, never retyped)."""
+    assert typing.get_origin(alias) is typing.Literal, alias
+    return [str(value) for value in typing.get_args(alias)]
+
+
 def enum_values(model: type[BaseModel], field: str) -> list[str]:
-    """The values of the enum `model.field` is typed with (the API's own, never retyped)."""
+    """The values of the enum or `Literal` `model.field` is typed with (the API's own, never
+    retyped)."""
     annotation = _unwrap(model.model_fields[field].annotation)
+    if typing.get_origin(annotation) is typing.Literal:
+        return literal_values(annotation)
     assert isinstance(annotation, type) and issubclass(annotation, enum.Enum), annotation
     return [str(member.value) for member in annotation]
 
@@ -976,8 +1242,15 @@ VOCABULARIES: Final[dict[str, tuple[type[BaseModel], str]]] = {
     "DECISIONS": (DecisionRequest, "decision"),
     "FIELD_STATUSES": (ReviewField, "status"),
     "LEVELS": (ReviewField, "level"),
+    "METRICS_WINDOWS": (StaffMetricsResponse, "window"),
+    "METRICS_DROP_UNITS": (DropCount, "unit"),
 }
 """Each list in `types.ts` and the API model field whose enum it must equal."""
+LITERALS: Final[dict[str, object]] = {
+    "METRICS_KIND_SOURCES": ops_traffic.KindSource,
+}
+"""Each list in `types.ts` that must be an API `Literal` alias itself, values and order: the
+response's codes are plain `str` (`CodeCount.code`), so no model field carries these."""
 LIMITS: Final[dict[str, tuple[type[BaseModel], str]]] = {
     "REPLY_MAX": (ResolveRequest, "reply"),
     "VALUE_MAX": (DecisionRequest, "value"),
@@ -1002,6 +1275,8 @@ def check_vocabularies(types_source: str, validate_source: str) -> None:
         assert sorted(ts_list(types_source, name)) == sorted(enum_values(model, field)), (
             f"types.ts {name} != {model.__name__}.{field}"
         )
+    for name, alias in LITERALS.items():
+        assert ts_list(types_source, name) == literal_values(alias), f"types.ts {name} != {alias}"
     for name, (model, field) in LIMITS.items():
         assert ts_int(validate_source, name) == max_length(model, field), (
             f"validate.ts {name} != {model.__name__}.{field}'s max_length"
@@ -1028,6 +1303,13 @@ VOCABULARY_BROKEN: Final[list[tuple[str, str, str, str]]] = [
     ("a missing decision", "types", '"withdrawn"]', "]"),
     ("an extra field status", "types", '"absent"]', '"absent", "skipped"]'),
     ("a renamed level", "types", '"medium"', '"mid"'),
+    ("a missing metrics window", "types", '"7d", ', ""),
+    ("an extra metrics window", "types", '"retention"]', '"retention", "30d"]'),
+    ("a missing drop unit", "types", '"records", "unknown"]', '"records"]'),
+    ("an extra drop unit", "types", '"records", "unknown"]', '"records", "unknown", "bytes"]'),
+    ("a missing kind source", "types", '"row", "turn", ', '"row", '),
+    ("an extra kind source", "types", '"agent_turn", "none"]', '"agent_turn", "none", "cache"]'),
+    ("kind sources out of order", "types", '"row", "turn", ', '"turn", "row", '),
     ("REPLY_MAX lowered", "validate", "REPLY_MAX = 2_000", "REPLY_MAX = 1_000"),
     ("VALUE_MAX raised", "validate", "VALUE_MAX = 200", "VALUE_MAX = 255"),
 ]

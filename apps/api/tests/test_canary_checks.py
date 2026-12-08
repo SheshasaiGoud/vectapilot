@@ -13,6 +13,7 @@ import json
 import re
 from collections.abc import AsyncIterator, Awaitable, Callable, Mapping, Sequence
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final, cast
@@ -75,10 +76,11 @@ from tests.canary.read_paths import (
     search_through_the_guarded_api_hybrid,
     staff_extraction_through_the_route,
     staff_handoff_through_the_route,
+    staff_metrics_through_the_route,
     staff_queue_through_the_route,
     staff_reviews_through_the_route,
 )
-from tests.canary.sessions import BAIT_HANDOFF_ID, BAIT_WIDGET_SESSION_ID
+from tests.canary.sessions import BAIT_HANDOFF_ID, BAIT_TRACE_ID, BAIT_WIDGET_SESSION_ID
 from tests.canary.write_paths import WRITE_NEEDS_HAND_WRITE, WRITE_PATHS
 from tests.conftest import make_settings
 from tests.retrieval.standins import FakeDatabase, StandInFuse, hit
@@ -99,6 +101,8 @@ from vectapilot_api.handoffs.store import HANDOFF_STATE
 from vectapilot_api.kb.service import KbService
 from vectapilot_api.kb.types import ReindexResult
 from vectapilot_api.main import create_app
+from vectapilot_api.opsreport import reader as ops_reader
+from vectapilot_api.opsreport import traffic as ops_traffic
 from vectapilot_api.retrieval.types import SearchHit, TextQuery, VectorQuery
 from vectapilot_api.staff.actions import ACTIONS
 from vectapilot_api.staff.extractions import EXTRACTION, FIELDS, REVIEW_LIST
@@ -953,13 +957,17 @@ def test_every_api_read_path_has_the_leaking_search_red_proof() -> None:
     # each leg they run leaking in turn (LEAKS). M8 PR 2's widget route runs no search: its red
     # proof is a leaking hand-off read (`test_red_proof_the_widget_route_shows_a_leaking_read`),
     # and M8 PR 3a's staff routes' a leaking queue read
-    # (`test_red_proof_the_staff_routes_show_a_leaking_read`).
+    # (`test_red_proof_the_staff_routes_show_a_leaking_read`); M9 PR 6's metrics route a leaking
+    # report read (`test_red_proof_the_metrics_route_refuses_a_leaking_read`).
     routes = {READ_PATHS[name] for name in READ_PATHS if API_ROUTE.match(name)}
-    staff = set(STAFF_API_READ_PATHS) | set(REVIEW_API_READ_PATHS)
+    staff = set(STAFF_API_READ_PATHS) | set(REVIEW_API_READ_PATHS) | set(METRICS_API_READ_PATHS)
     assert routes == set(API_READ_PATHS) | set(WIDGET_API_READ_PATHS) | staff
     assert not set(API_READ_PATHS) & set(WIDGET_API_READ_PATHS)
     assert not (set(API_READ_PATHS) | set(WIDGET_API_READ_PATHS)) & staff
     assert not set(STAFF_API_READ_PATHS) & set(REVIEW_API_READ_PATHS)
+    assert not (set(STAFF_API_READ_PATHS) | set(REVIEW_API_READ_PATHS)) & set(
+        METRICS_API_READ_PATHS
+    )
     legs = {"vector_search": "vector", "text_search": "text"}
     expected = {
         (READ_PATHS[name], legs[stub])
@@ -1403,3 +1411,166 @@ async def test_red_proof_the_review_routes_show_a_leaking_read(
     outputs = await path(cast(AsyncEngine, None), A)
 
     assert canary_leaks(outputs, A, B) != []
+
+
+# ── M9 PR 6: the admin metrics route ─────────────────────────────────────────────────────────
+
+METRICS_API_READ_PATHS: Final[list[ApiReadPath]] = [staff_metrics_through_the_route]
+"""M9 PR 6: `GET /v1/staff/metrics` for each window through the real app with the business's own
+admin session. It returns counts only, so its positive control is the session's own business id
+in each 200; its red proof is a leaking report read, which the route must refuse, never count."""
+
+
+class MetricsReads:
+    """The staff lookup (an admin of the asking business) and PR 4's reader without Postgres:
+    `rows[business]` names whose root span and turn row (one each, on the shared bait trace id)
+    the reader's span and turn statements answer with. A correct store answers with the asking
+    business's; a leaking one with the other's, or with both."""
+
+    def __init__(self, rows: Mapping[str, tuple[Planted, ...]]) -> None:
+        self.rows = rows
+        self.read: list[tuple[str, Mapping[str, Any]]] = []
+
+    @asynccontextmanager
+    async def business_transaction(
+        self, business_id: str, *, snapshot: bool = False
+    ) -> AsyncIterator[AsyncConnection]:
+        reads = self
+        started = datetime.now(UTC) - timedelta(minutes=1)
+
+        class Connection:
+            async def execute(self, statement: Any, params: Mapping[str, Any]) -> ScriptedResult:
+                reads.read.append((statement.text, dict(params)))
+                planted = reads.rows[business_id]
+                if statement.text == STAFF_SESSION.text:
+                    session = staff_row(
+                        business_id=business_id, token_sha256=params["token_sha256"], role="admin"
+                    )
+                    return ScriptedResult([session])
+                if statement.text == ops_reader.SPANS.text:
+                    return ScriptedResult([metrics_span(p.business_id, started) for p in planted])
+                if statement.text == ops_reader.TURNS.text:
+                    return ScriptedResult([metrics_turn(p.business_id) for p in planted])
+                assert statement.text in (
+                    ops_reader.STATEMENT_TIMEOUT.text,
+                    ops_reader.CONFIRM_AUDITS.text,
+                    ops_reader.CONFIRMED_TRACES.text,
+                    ops_reader.DROPS.text,
+                ), statement.text  # never a cost statement (D20 (a))
+                return ScriptedResult([])
+
+        yield cast(AsyncConnection, Connection())
+
+
+def metrics_span(business_id: str, started: datetime) -> dict[str, Any]:
+    """A widget turn's root span on the shared bait trace, as `trace_spans` gives it."""
+    return {
+        "business_id": business_id,
+        "trace_id": BAIT_TRACE_ID,
+        "span_id": "ca7a0000ca7a0001",
+        "parent_span_id": None,
+        "name": "http.request",
+        "seq": 0,
+        "session_id": BAIT_WIDGET_SESSION_ID,
+        "started_at": started,
+        "start_offset_ms": 0.0,
+        "duration_ms": 12.5,
+        "approximate": False,
+        "status": "ok",
+        "attrs": {"route": "/v1/widget/messages", "http_status": 200},
+    }
+
+
+def metrics_turn(business_id: str) -> dict[str, Any]:
+    """Its `widget_turns` row (a hand-off, as the bait's)."""
+    return {
+        "business_id": business_id,
+        "session_id": BAIT_WIDGET_SESSION_ID,
+        "trace_id": BAIT_TRACE_ID,
+        "kind": "handoff",
+        "reason": "safety",
+        "answer_outcome": None,
+        "channel": "web",
+        "ui_language": "en",
+    }
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", METRICS_API_READ_PATHS)
+async def test_the_metrics_route_over_a_correct_read_passes_the_leak_check(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    reads = MetricsReads({A.business_id: (A,), B.business_id: (B,)})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) == []
+    assert len(outputs) == 3  # one per window
+    for shown in outputs.values():
+        status, _, body = shown.partition(" ")
+        assert status == "200", shown  # the positive control: A's own id, in a 200
+        assert json.loads(body)["business_id"] == A.business_id
+        assert json.loads(body)["turns"] == 1
+    # Every business-scoped statement under the cookie's business: the session names it.
+    named = {params["business_id"] for _, params in reads.read if "business_id" in params}
+    assert named == {A.business_id}
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", METRICS_API_READ_PATHS)
+@pytest.mark.parametrize(
+    "leaked", [(B,), (A, B)], ids=["the other business's rows", "both businesses' rows"]
+)
+async def test_red_proof_the_metrics_route_refuses_a_leaking_read(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath, leaked: tuple[Planted, ...]
+) -> None:
+    # A report read that lost its business clause where RLS cannot help would hand the other
+    # business's rows (the same trace id in both) to `build_report`, which stops: the route answers
+    # a 503 that names nobody, so the positive control fails and the check reports the path.
+    reads = MetricsReads({A.business_id: leaked, B.business_id: (A,)})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) != []
+    assert all(shown.startswith("503 ") for shown in outputs.values())
+    assert not any(B.business_id in shown for shown in outputs.values())
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", METRICS_API_READ_PATHS)
+async def test_red_proof_a_metrics_read_that_saw_nothing_fails_the_positive_control(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    # zara's review: a read that hides every row (a wrong GUC, swapped bounds) still answers a 200
+    # naming the session's business; without its turn, the positive control must not pass.
+    reads = MetricsReads({A.business_id: (), B.business_id: ()})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) != []
+    assert all(shown == "200 no turn of the bait read" for shown in outputs.values())
+
+
+@pytest.mark.anyio
+@pytest.mark.usefixtures("widget_without_postgres")
+@pytest.mark.parametrize("path", METRICS_API_READ_PATHS)
+async def test_red_proof_a_leak_past_the_reports_own_check_fails_the_positive_control(
+    monkeypatch: pytest.MonkeyPatch, path: ApiReadPath
+) -> None:
+    # zara's review: with PR 4's own business check gone, both businesses' bait roots on the
+    # shared trace id make that trace malformed, so it counts no turn: a 200 naming A, which the
+    # positive control must still refuse.
+    reads = MetricsReads({A.business_id: (A, B), B.business_id: (B,)})
+    monkeypatch.setattr(Database, "business_transaction", reads.business_transaction)
+    monkeypatch.setattr(ops_traffic, "_check_business", lambda rows, business_id: None)
+
+    outputs = await path(cast(AsyncEngine, None), A)
+
+    assert canary_leaks(outputs, A, B) != []
+    assert all(shown == "200 no turn of the bait read" for shown in outputs.values())

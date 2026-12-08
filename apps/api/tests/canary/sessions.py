@@ -38,6 +38,10 @@ that read across would show the other canary.
 (`owner_session_params`' `widget_customer_ref`, the same in both businesses): the leakage suite
 plants one pending action under it per business (`test_leakage.OWNER_PLANT`, where its uproot
 order already removes `pending_actions` after the write rows).
+
+**M9 PR 6** adds a live admin (`BAIT_ADMIN_STAFF_ID`, its display name the canary, its session
+under `Purpose.ADMIN`'s token): the metrics route is an admin's (P2), and the canary read path
+`GET /v1/staff/metrics` goes through it with that business's own admin session.
 """
 
 import base64
@@ -61,6 +65,8 @@ BAIT_SESSION_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-session")
 BAIT_STAFF_SESSION_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-staff-session")
 BAIT_STAFF_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-staff")
 BAIT_DISABLED_STAFF_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-disabled-staff")
+BAIT_ADMIN_STAFF_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-admin-staff")
+"""M9 PR 6: an enabled admin, so the admin-only metrics route has a live session to read with."""
 SHARED_CUSTOMER_SHA256: Final = token_sha256("vectapilot-canary-shared-customer-session")
 SHARED_STAFF_SHA256: Final = token_sha256("vectapilot-canary-shared-staff-session")
 SHARED_LINK_SHA256: Final = token_sha256("vectapilot-canary-shared-login-link")
@@ -83,6 +89,8 @@ class Purpose(StrEnum):
     LINK = "link"
     WIDGET = "widget"
     """M8 PR 2: the live customer session that holds the shared hand-off bait."""
+    ADMIN = "admin"
+    """M9 PR 6: a live staff session of the enabled admin (`BAIT_ADMIN_STAFF_ID`)."""
 
 
 def bait_token(business_id: str, purpose: Purpose) -> str:
@@ -105,6 +113,11 @@ OWNER_SESSION_PLANT: Final = (
     text(
         "INSERT INTO staff_users (business_id, id, display_name, role, disabled_at)"
         " VALUES (:b, :disabled_staff_id, :canary, 'admin', now())"
+    ),
+    # M9 PR 6: an enabled admin (the metrics route is an admin's).
+    text(
+        "INSERT INTO staff_users (business_id, id, display_name, role)"
+        " VALUES (:b, :admin_staff_id, :canary, 'admin')"
     ),
     text(
         "INSERT INTO staff_login_links (business_id, staff_id, token_sha256, expires_at)"
@@ -176,6 +189,7 @@ def owner_session_params(business_id: str) -> dict[str, Any]:
     return {
         "staff_id": BAIT_STAFF_ID,
         "disabled_staff_id": BAIT_DISABLED_STAFF_ID,
+        "admin_staff_id": BAIT_ADMIN_STAFF_ID,
         "session_id": BAIT_SESSION_ID,
         "staff_session_id": BAIT_STAFF_SESSION_ID,
         "shared_customer_sha256": SHARED_CUSTOMER_SHA256,
@@ -193,8 +207,9 @@ def owner_session_params(business_id: str) -> dict[str, Any]:
 
 async def plant_app_sessions(connection: AsyncConnection, business_id: str) -> None:
     """What the app role plants itself, through `auth.store` (inside `business_id`'s
-    transaction): a live customer session, a live staff session, a revoked customer session and a
-    disabled member's staff session, each under its bait token."""
+    transaction): a live customer session, a live staff session, a revoked customer session, a
+    disabled member's staff session and (M9 PR 6) a live admin session, each under its bait
+    token."""
     hours = LIVE_HOURS * 60 * 60
     for purpose, language in ((Purpose.CUSTOMER, "en"), (Purpose.REVOKED, "hi")):
         await insert_session(
@@ -207,6 +222,7 @@ async def plant_app_sessions(connection: AsyncConnection, business_id: str) -> N
     for purpose, staff_id in (
         (Purpose.STAFF, BAIT_STAFF_ID),
         (Purpose.DISABLED_STAFF, BAIT_DISABLED_STAFF_ID),
+        (Purpose.ADMIN, BAIT_ADMIN_STAFF_ID),  # M9 PR 6
     ):
         await insert_session(
             connection,

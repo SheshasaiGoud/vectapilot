@@ -272,6 +272,9 @@ export interface DashboardView {
   startProblem: string | null;
   startProblemSeq: number;
   me: { name: string; role: string; business: string } | null;
+  /** The admin's link to the metrics page (M9 PR 6, P2): never shown to a reviewer, who would
+   * only meet its 403 state. The role is `GET /v1/staff/me`'s. */
+  metricsLink: boolean;
   section: DashboardState["section"];
   queue: QueueView;
   queueStatus: QueueStatusView;
@@ -484,6 +487,7 @@ export function deriveView(state: DashboardState): DashboardView {
       state.me === null
         ? null
         : { name: state.me.displayName, role: state.me.role === "admin" ? "Admin" : "Reviewer", business: state.me.businessId },
+    metricsLink: state.me?.role === "admin",
     section: state.section,
     queue: {
       status: queue.status,

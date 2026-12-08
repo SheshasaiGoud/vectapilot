@@ -664,10 +664,12 @@ def test_the_business_header_is_a_400_first(served: Served, method: str, path: s
     assert served.app.state.database.opened == []
 
 
-ADMIN_ROUTES: Final[frozenset[tuple[str, str]]] = frozenset({("POST", "/v1/staff/extractions")})
+ADMIN_ROUTES: Final[frozenset[tuple[str, str]]] = frozenset(
+    {("POST", "/v1/staff/extractions"), ("GET", "/v1/staff/metrics")}
+)
 """The staff routes only an admin may use (P2): part 3b's upload (`POST /v1/staff/extractions`,
-cut 3). The dependency's own 403 is also pinned on a probe route
-(`tests/auth/test_dependencies.py`, `ADMIN_PROBE`)."""
+cut 3) and M9 PR 6's metrics (`GET /v1/staff/metrics`, D9 (a)). The dependency's own 403 is also
+pinned on a probe route (`tests/auth/test_dependencies.py`, `ADMIN_PROBE`)."""
 PDF_BODY: Final = {"content-type": "application/pdf"}
 """What the upload's CSRF check (`require_same_origin_pdf`) wants before the session is read."""
 

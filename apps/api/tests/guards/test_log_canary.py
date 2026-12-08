@@ -820,6 +820,28 @@ def staff_upload(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch
     return Exchange(app, send, status, started)
 
 
+# ── M9 PR 6: the admin metrics ────────────────────────────────────────────────────────────────
+
+
+def staff_metrics(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
+    # An admin's session, then PR 4's reader on the scripted connection (its timeout, then five
+    # empty reads: the body holds counts only). The refusal is a window the route does not offer
+    # (the closed 422 echoes nothing); the forced exception is the reader's first statement
+    # failing with an error that is neither a database nor a timeout error, so it escapes.
+    script: list[list[Any] | BaseException] = [[staff_row(role="admin")]]
+    if kind == "forced":
+        script.append(RuntimeError(FORCED))
+    elif kind == "success":
+        script += [[], [], [], [], [], []]
+    app, started = session_app(settings, script)
+    params = {"note": CANARY, **({"window": CANARY} if kind == "refusal" else {})}
+
+    def send(client: TestClient) -> httpx2.Response:
+        return client.get("/v1/staff/metrics", params=params, headers=STAFF_COOKIE_HEADER)
+
+    return Exchange(app, send, {"success": 200, "refusal": 422, "forced": 500}[kind], started)
+
+
 BEARER: Final = {"authorization": f"Bearer {TOKEN}"}
 
 
@@ -994,6 +1016,7 @@ ROUTES: Final[dict[tuple[str, str], Builder]] = {
     ("GET", "/v1/staff/extractions/{extraction_id}"): staff_extraction,
     ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"): staff_decision,
     ("POST", "/v1/staff/extractions"): staff_upload,
+    ("GET", "/v1/staff/metrics"): staff_metrics,
     ("GET", "/widget/{business_id}"): page(f"/widget/{WIDGET_BUSINESS}", f"/widget/no-{MARK}"),
     ("GET", "/staff/"): page("/staff/", "/staff/", 405),
     ("GET", "/staff/{page}"): page("/staff/login", f"/staff/{MARK}"),
@@ -1030,6 +1053,7 @@ ESCAPES: Final = frozenset(
         ("GET", "/v1/staff/extractions/{extraction_id}"),
         ("POST", "/v1/staff/extractions/{extraction_id}/fields/{field}/decisions"),
         ("POST", "/v1/staff/extractions"),
+        ("GET", "/v1/staff/metrics"),
         ("GET", "/widget/{business_id}"),
         ("GET", "/staff/"),
         ("GET", "/staff/{page}"),
@@ -1038,9 +1062,9 @@ ESCAPES: Final = frozenset(
     }
 )
 """The routes whose forced exception escapes the app (a 500, written by the server's error line):
-33 of them (M7's 11, M8 PR 1's 6, PR 2a's hand-off status, PR 2b's widget confirm, feedback and 5
-page routes, PR 3a's 4 queue routes, PR 3b's 4 review and upload routes), so G10-S1 has 33
-cases. `/readyz`
+34 of them (M7's 11, M8 PR 1's 6, PR 2a's hand-off status, PR 2b's widget confirm, feedback and 5
+page routes, PR 3a's 4 queue routes, PR 3b's 4 review and upload routes, M9 PR 6's metrics), so
+G10-S1 has 34 cases. `/readyz`
 turns it into a failed check and `/v1/agent` into its `agent_error` hand-off. A session route
 turns only a database or timeout error into its typed 503; anything else escapes, as here. PR 2's
 message route and "talk to a person" turn a failed store into `queued: false` (S8, S14), so their
@@ -1075,8 +1099,8 @@ def test_every_route_of_the_app_has_its_canary_paths(settings: Settings) -> None
     routers = [router for router in vars(main).values() if isinstance(router, APIRouter)]
     # health, kb, search, answer, actions, agent, extraction, widget, widget messages (PR 2a),
     # widget confirm and widget feedback (PR 2b), staff, the product pages (PR 2b), the staff
-    # hand-off queue (PR 3a) and extraction review (PR 3b)
-    assert len(routers) == 15
+    # hand-off queue (PR 3a), extraction review (PR 3b) and the admin metrics (M9 PR 6)
+    assert len(routers) == 16
     routes |= {
         (method, route.path)
         for router in routers
@@ -1086,7 +1110,7 @@ def test_every_route_of_the_app_has_its_canary_paths(settings: Settings) -> None
     }
 
     assert routes == ROUTES.keys()
-    assert ROUTES.keys() >= ESCAPES and len(ESCAPES) == 33
+    assert ROUTES.keys() >= ESCAPES and len(ESCAPES) == 34
     # The startup self-test ran on the answer-key stand-in (the autouse fixture), not on H1.
     assert app.state.guard_selftest.status is SelftestStatus.PASSED
 

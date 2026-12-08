@@ -11,9 +11,9 @@
  *
  * `--product` (the API's `ui_dir`, `npm run build:ui`) is the positive control, so the check above
  * can never pass because it looks at nothing: the widget page (`widget.html`) and the staff pages
- * (`staff.html`, `staff/login.html`, M8 PR 5: the names the API serves at `/staff/` and
- * `/staff/login`) exist, the scan finds the widget's and the staff API prefixes in them, and the
- * team site's home page is not there.
+ * (`staff.html`, `staff/login.html`, M8 PR 5, and `staff/metrics.html`, M9 PR 6: the names the API
+ * serves at `/staff/`, `/staff/login` and `/staff/metrics`) exist, the scan finds the widget's
+ * and the staff API prefixes in them, and the team site's home page is not there.
  */
 
 import { readFileSync, readdirSync, statSync } from "node:fs";
@@ -46,7 +46,7 @@ function filesOf(dir) {
 }
 
 const API_PATH = "/v1/";
-const PRODUCT_PAGES = ["widget.html", "staff.html", join("staff", "login.html")];
+const PRODUCT_PAGES = ["widget.html", "staff.html", join("staff", "login.html"), join("staff", "metrics.html")];
 const API_PREFIXES = ["/v1/widget/", "/v1/staff/"];
 const PRODUCT_NAME = /^(widget|staff)/;
 const problems = [];

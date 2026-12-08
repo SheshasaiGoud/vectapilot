@@ -20,7 +20,9 @@ app with the business's own widget session, and M8 PR 3a's staff queue (`staff.h
 GET routes through the real app with the business's own staff session, and M8 PR 3b's extraction
 review (`staff.extractions`: the review list, the detail and a decision with its state read) and
 its two GET routes, and M9 PR 4's ops report reader (`opsreport.reader`, all seven statements in
-one snapshot, over the trace bait). Add yours here, with no other change.
+one snapshot, over the trace bait), and M9 PR 6's `GET /v1/staff/metrics` through the real app with
+the business's own admin session (the same reader without cost, then `build_report`). Add yours
+here, with no other change.
 
 **The business clause itself (M3 PR 3, ADR 0009 amendment).** Every path above runs as the app
 role, under RLS, so it would pass with a search whose SQL forgot `c.business_id = :business_id`:
@@ -1300,6 +1302,49 @@ async def ops_report_reader_with_cost(
     return shown_rows(rows)
 
 
+# ── M9 PR 6: the admin metrics route (`staff.metrics`) ─────────────────────────────────────────
+
+METRICS_WINDOWS: Final = ("24h", "7d", "retention")
+
+
+def _metrics_shown(answer: httpx2.Response) -> str:
+    """A metrics answer as the leak check sees it: the body only when it is a 200 that counted at
+    least one turn, the bait's (zara's review). The body names `me` from the session alone, so a
+    200 over no row at all, or over rows `build_report` left out (two businesses' roots on the
+    shared trace id make the trace malformed), would otherwise pass the positive control; this
+    names nobody, so the check reports the path. At least one, not exactly one: other read paths
+    may trace requests of their own into the window."""
+    if answer.status_code == 200 and answer.json().get("turns", 0) >= 1:
+        return _response(answer)
+    return f"{answer.status_code} no turn of the bait read"
+
+
+async def staff_metrics_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
+    """M9 PR 6: `GET /v1/staff/metrics` for each window through the real app with `me`'s own live
+    admin session (`Purpose.ADMIN`). The body holds counts and closed codes only, never an id but
+    the session's own business. The positive control is a 200 that names `me` **and counts the
+    bait's turn** (`_metrics_shown`): both businesses hold the same bait root span (a widget turn
+    at `now()`) on the same trace id with a turn row (`test_leakage.PLANT`). A read that crossed
+    into the other business's rows gives `build_report` a row of another business: it stops
+    (`ReportInputError`) and the route answers a 503. A read that saw nothing (a wrong GUC,
+    swapped bounds), or one that took both businesses' roots past `_check_business` (a malformed
+    trace, so no turn), answers a 200 with no turn. Each fails the path. The counts themselves are
+    checked per business in `tests/canary/test_staff_metrics_routes.py`."""
+    from tests.canary.widget import served_widgets  # it imports write_paths, which needs us
+
+    cookie = {"cookie": f"{STAFF_COOKIE}={bait_token(me.business_id, Purpose.ADMIN)}"}
+    with served_widgets([me.business_id]) as client:
+        answers = [
+            client.get("/v1/staff/metrics", params={"window": window}, headers=cookie)
+            for window in METRICS_WINDOWS
+        ]
+    # A refusal (`{detail, error}`) or a 200 with no turn names nobody: the positive control fails.
+    return {
+        f"GET /v1/staff/metrics?window={window}": _metrics_shown(answer)
+        for window, answer in zip(METRICS_WINDOWS, answers, strict=True)
+    }
+
+
 READ_PATHS: Final[dict[str, ReadPath]] = {
     "sql": sql_on_every_business_table,
     "vector_search": vector_search_as_staff,
@@ -1325,6 +1370,7 @@ READ_PATHS: Final[dict[str, ReadPath]] = {
     "GET /v1/staff/extractions": staff_reviews_through_the_route,
     "GET /v1/staff/extractions/{id}": staff_extraction_through_the_route,
     "ops report reader": ops_report_reader_with_cost,
+    "GET /v1/staff/metrics": staff_metrics_through_the_route,
 }
 
 OWNER_CONNECTION_PATHS: Final[Mapping[str, SearchLegPath]] = {

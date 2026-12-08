@@ -34,6 +34,8 @@ import type {
 } from "../core/view.ts";
 import { FILTER_NOTE, LABEL_DEFINITION, LABEL_WORDS, REVIEW_FILTERS, STATUS_FILTERS, SYSTEM_FILTERS } from "../core/view.ts";
 import { LABELS } from "../api/types.ts";
+import { METRICS_PATH } from "../core/metrics-view.ts";
+import { METRICS_WORDS } from "../core/words.ts";
 
 export interface StaffActions {
   logout(): void;
@@ -889,6 +891,13 @@ export function StaffView({ view, actions }: { view: DashboardView; actions: Sta
             >
               Extraction review
             </button>
+            {view.metricsLink && (
+              // A whole page load, not a client navigation: the API serves `staff/metrics.html`
+              // only (no RSC payload), and the metrics page reads who is signed in itself.
+              <a href={METRICS_PATH} className={SECONDARY}>
+                {METRICS_WORDS.metricsLink}
+              </a>
+            )}
           </nav>
           <main className="mt-4">
             {view.section === "queue" ? (

@@ -5,8 +5,12 @@
  *
  * Paths are relative: the API serves the dashboard from its own origin (D2 (a)), so every call is
  * same-origin, the staff cookie goes with it, and CORS stays off. The admin upload
- * (`POST /v1/staff/extractions`) is not called: see the plan's PR 5 entry.
+ * (`POST /v1/staff/extractions`) is not called: see the plan's PR 5 entry. The metrics page (M9
+ * PR 6) calls `me`, `logout` and `metrics`, whose only query is the window (S18).
  */
+
+import { METRICS_WINDOWS } from "./types.ts";
+import type { MetricsWindow } from "./types.ts";
 
 export const STAFF_PREFIX = "/v1/staff/";
 
@@ -21,6 +25,7 @@ export const ROUTES = {
   extractions: "GET /v1/staff/extractions",
   extraction: "GET /v1/staff/extractions/{id}",
   decide: "POST /v1/staff/extractions/{id}/fields/{field}/decisions",
+  metrics: "GET /v1/staff/metrics",
 } as const;
 
 export type RouteName = keyof typeof ROUTES;
@@ -72,6 +77,15 @@ export function reviewQuery(status: ReviewFilter, cursor: string | null): string
   return text === "" ? "" : `?${text}`;
 }
 
+/** The metrics route's query: the window alone, always named (the server's default is not
+ * relied on), and only one of the windows it offers. */
+export function metricsQuery(span: MetricsWindow): string {
+  if (!(METRICS_WINDOWS as readonly string[]).includes(span)) {
+    throw new Error("a metrics window the server does not offer");
+  }
+  return `?window=${span}`;
+}
+
 export const paths = {
   login: () => `${STAFF_PREFIX}login`,
   logout: () => `${STAFF_PREFIX}logout`,
@@ -85,6 +99,7 @@ export const paths = {
   extraction: (id: string) => `${STAFF_PREFIX}extractions/${segment(id, UUID)}`,
   decide: (id: string, field: string) =>
     `${STAFF_PREFIX}extractions/${segment(id, UUID)}/fields/${segment(field, FIELD, 40)}/decisions`,
+  metrics: (span: MetricsWindow) => `${STAFF_PREFIX}metrics${metricsQuery(span)}`,
 } as const;
 
 export { UUID as UUID_PATTERN, QUEUE_CURSOR as QUEUE_CURSOR_PATTERN, REVIEW_CURSOR as REVIEW_CURSOR_PATTERN };

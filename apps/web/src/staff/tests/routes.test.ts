@@ -16,11 +16,13 @@ import {
   parseErrorCode,
   parseExtraction,
   parseMe,
+  parseMetrics,
   parseQueueItem,
   parseQueuePage,
   parseReviewPage,
 } from "../api/parse.ts";
-import { ROUTES, STAFF_PREFIX, paths, queueQuery } from "../api/routes.ts";
+import { ROUTES, STAFF_PREFIX, metricsQuery, paths, queueQuery } from "../api/routes.ts";
+import type { MetricsWindow } from "../api/types.ts";
 import { PRIORITIES, UNSCREENED_REASONS, queueRank } from "../api/types.ts";
 import { REASON_CODES } from "../core/words.ts";
 import { allCases, body } from "./harness.ts";
@@ -44,6 +46,7 @@ describe("the staff pages' API routes", () => {
       "GET /v1/staff/handoffs",
       "GET /v1/staff/handoffs/{id}",
       "GET /v1/staff/me",
+      "GET /v1/staff/metrics",
       "POST /v1/staff/extractions/{id}/fields/{field}/decisions",
       "POST /v1/staff/handoffs/{id}/claim",
       "POST /v1/staff/handoffs/{id}/resolve",
@@ -64,6 +67,9 @@ describe("the staff pages' API routes", () => {
       paths.extractions("reviewed", "1795516200000000.e2000000000040008000000000000002"),
       paths.extraction(UUID),
       paths.decide(UUID, "patient_name"),
+      paths.metrics("24h"),
+      paths.metrics("7d"),
+      paths.metrics("retention"),
     ];
     for (const path of built) assert.ok(path.startsWith(STAFF_PREFIX), path);
   });
@@ -93,6 +99,14 @@ describe("the staff pages' API routes", () => {
     assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v2.3.1795520520000000.a1000000000040008000000000000005x" }));
   });
 
+  test("the metrics query is the window alone, and only one the server offers (S18)", () => {
+    assert.equal(paths.metrics("7d"), "/v1/staff/metrics?window=7d");
+    assert.equal(metricsQuery("24h"), "?window=24h", "the default is named, never left to the server");
+    for (const bad of ["30d", "24h&since=2020-01-01", "", "../me"]) {
+      assert.throws(() => paths.metrics(bad as MetricsWindow), bad);
+    }
+  });
+
   test("the queue's query: the server's defaults are left out", () => {
     assert.equal(queueQuery({ status: "working", system: "all", cursor: null }), "");
     assert.equal(queueQuery({ status: "resolved", system: "hide", cursor: null }), "?status=resolved&system=false");
@@ -107,8 +121,9 @@ describe("the parsers over every fixture", () => {
     HandoffDetailResponse: parseDetail,
     ReviewPageResponse: parseReviewPage,
     ExtractionDetailResponse: parseExtraction,
+    StaffMetricsResponse: parseMetrics,
   };
-  const files = ["me", "queue", "handoff-detail", "claim", "resolve", "extractions", "extraction-detail", "decisions", "login", "logout"];
+  const files = ["me", "queue", "handoff-detail", "claim", "resolve", "extractions", "extraction-detail", "decisions", "login", "logout", "metrics"];
 
   for (const file of files) {
     for (const [name, found] of Object.entries(allCases(file))) {
