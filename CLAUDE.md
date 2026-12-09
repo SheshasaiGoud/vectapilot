@@ -337,7 +337,26 @@ Planned: `scripts/`.
   `session_latency_interval` is Claude's at shesha's request (D16). M9 core is built at $0 and
   may merge inside M3's window; PR 8a (the gateway's own sink, `cache_error`) waits for M3's
   last live answer run, so M9 closes as "Code done" with it pending (D18). Live runs follow
-  D17 (c), $2.00 ceiling, shesha's alone.
+  D17 (c), $2.00 ceiling, shesha's alone; the knowledge base follows (k2) since 2026-12-08.
+  Merged: PR 0 plan (#96), PR 7a log rotation (#97), PR 1 trace core (#98), PR 6b queue marker
+  (#99), PR 7 cache store, built and off (#100), PR 2 trace store (#101: migration 0012, head),
+  canary probe fix (#102), PR 4 ops report + H1/H2 scaffolds (#103), PR 3 edge spans (#104),
+  PR 5 scenarios v0.1 (draft) + dry driver (#105), PR 6 staff metrics (#106), H2 (#107,
+  d5687cb, 2026-12-09: `session_latency_interval`, guide `docs/learning/m9-latency-interval.md`,
+  written by Claude at shesha's request, D16 (a), 2026-12-08; its §5 decided by shesha
+  2026-12-09: no run-time cap until M10, no session floor until the first live run, the
+  "pending H2" seam removed with H1's in one later PR; its explain-back is shesha's and due).
+  The per-tag latency join (kenji 5, `opsreport report --join`) lands in its own PR
+  (#109, `m9/tag-latency`; `DRIVER_VERSION` `convo-driver.3`). The reason pin is merged (#108,
+  3811e65, 2026-12-09). Code complete but for that join, H1 and PR 8a; PR 9 (`m9/close-out`)
+  next.
+- **M9 remaining** (runbook `docs/plans/m9-close-out.md`, PR 9; note skeleton
+  `docs/notes/m9-what-i-measured.md`): H1 (shesha's, `conversation_costs`, guide
+  `docs/learning/m9-conversation-costs.md`, time-box 2 h); PR 8a after M3's window (diego);
+  the join PR (#109); shesha's scenario review and freeze (crisis list outside every working copy);
+  the $0 dry run on `make up` (numbers in the PR only), then the database back to 0005; the live
+  runs when D17 (a) allows (shesha's alone; the paid-stack procedure is still to write); the
+  note, explain-backs (H1, H2, O3, O4, O9, O10), study PDF, quiz.
 
 ## Environment
 - Node **24 LTS** via nvm, pinned in `.nvmrc` (CI reads the same file). Node 22.11 is still

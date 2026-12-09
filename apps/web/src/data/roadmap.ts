@@ -83,8 +83,9 @@ export const milestones: Milestone[] = [
   {
     id: "M9",
     title: "Observability + cost",
-    summary: "Traces, latency and cost reports, caching, model routing",
+    summary: "Traces, latency and cost reports, staff metrics, a response cache built and off",
     owners: ["noah-evals", "diego-backend"],
+    pending: "H1, PR 8a, scenarios and live runs pending",
   },
   {
     id: "M10",

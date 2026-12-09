@@ -20,7 +20,7 @@ estimate, not a target). The decisions behind every rule are in
 
 | | Write the body of | So that these pass | Size | Time-box | Branch | Who |
 |---|---|---|---|---|---|---|
-| **H1** | `conversation_costs` in [`opsreport/conversation.py`](../../apps/api/src/vectapilot_api/opsreport/conversation.py) (the last function) | [`tests/opsreport/test_conversation_costs.py`](../../apps/api/tests/opsreport/test_conversation_costs.py): 13 tests | about 40 lines | 2 h (decided) | `m9/conversation-costs` | shesha (D16) |
+| **H1** | `conversation_costs` in [`opsreport/conversation.py`](../../apps/api/src/vectapilot_api/opsreport/conversation.py) (the last function) | [`tests/opsreport/test_conversation_costs.py`](../../apps/api/tests/opsreport/test_conversation_costs.py): 16 tests | about 40 lines | 2 h (decided) | `m9/conversation-costs` | shesha (D16) |
 
 - **The docstring is the spec.** It states the contract in eight numbered rules; the tests are that
   contract made executable, with headings named after the rules. Each test writes its expected
@@ -57,7 +57,7 @@ No database, no network, no key:
 cd apps/api
 git switch main && git pull                  # once PR 4 is merged
 git switch -c m9/conversation-costs
-uv run pytest tests/opsreport/test_conversation_costs.py -v -p no:randomly   # 13 xfailed
+uv run pytest tests/opsreport/test_conversation_costs.py -v -p no:randomly   # 16 xfailed
 ```
 
 **Reading the output (strict xfail, as in M1–M7).**
