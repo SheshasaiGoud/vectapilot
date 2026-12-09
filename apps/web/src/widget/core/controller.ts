@@ -43,6 +43,7 @@ import {
 } from "../api/parse.ts";
 import { paths } from "../api/routes.ts";
 import type { HandoffRef, Priority, Turn } from "../api/types.ts";
+import { isReason } from "../api/types.ts";
 import { DEFAULT_RETRY_AFTER_S, applyConfirmResult } from "./confirm.ts";
 import { chooseLanguage, readLocation } from "./location.ts";
 import {
@@ -532,7 +533,8 @@ export class WidgetController {
     // urgent or `safety` as stored (S17: maybe an earlier hand-off this view did not see).
     const rowUrgent = queued && ref?.follow_up !== true;
     // `urgentSeen`: an urgent hand-off earlier on this session; the row's priority only rises.
-    const urgent = priority === "urgent" || reason === "safety" || state.urgentSeen || rowUrgent;
+    const urgent =
+      priority === "urgent" || isReason(reason, "safety") || state.urgentSeen || rowUrgent;
     // Z4 (b): the turn's own guidance, never the cached copy (a button hand-off carries none).
     // An earlier row's polling stops, and a staff reply already in flight is dropped (C28 (a)).
     if (turnGuidance.length > 0) {

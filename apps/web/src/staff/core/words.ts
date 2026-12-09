@@ -11,6 +11,7 @@
 import type {
   ActionState,
   FieldStatus,
+  HandoffReason,
   HandoffStatus,
   Level,
   MetricsKindSource,
@@ -38,7 +39,9 @@ export const STATUS_WORDS: Readonly<Record<HandoffStatus, string>> = {
   resolved: "Resolved",
 };
 
-const REASONS: Readonly<Record<string, string>> = {
+/** One entry per `HANDOFF_REASONS` value, no more (typed by it, and checked by the unit tests;
+ * the fixture guard pins the list to the API's `HandoffReason`, m9/reason-pin). */
+const REASONS: Readonly<Record<HandoffReason, string>> = {
   customer_asked: "The customer asked for a person",
   safety: "A safety screen flagged the message",
   other: "The assistant handed off for another reason",
@@ -64,7 +67,10 @@ const REASONS: Readonly<Record<string, string>> = {
 export const REASON_CODES: readonly string[] = Object.keys(REASONS);
 
 export function reasonWords(reason: string): string {
-  return REASONS[reason] ?? `Reason code: ${reason}`;
+  // `Object.hasOwn`, never a plain lookup: a code such as `constructor` must read as a code.
+  return Object.hasOwn(REASONS, reason)
+    ? REASONS[reason as HandoffReason]
+    : `Reason code: ${reason}`;
 }
 
 const INTENTS: Readonly<Record<string, string>> = {

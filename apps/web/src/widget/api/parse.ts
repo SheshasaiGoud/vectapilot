@@ -21,6 +21,7 @@ import type {
 } from "./types.ts";
 
 import { UUID_PATTERN } from "./routes.ts";
+import { PRIORITIES } from "./types.ts";
 
 type Json = Record<string, unknown>;
 
@@ -58,8 +59,6 @@ function optionalSeconds(value: unknown): number | null | undefined {
   if (value === undefined || value === null) return null;
   return isNumber(value) && value > 0 ? value : undefined;
 }
-
-const PRIORITIES: readonly Priority[] = ["urgent", "high", "normal"];
 
 function isPriority(value: unknown): value is Priority {
   return PRIORITIES.includes(value as Priority);

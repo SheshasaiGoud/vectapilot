@@ -2,7 +2,7 @@
  * The staff API's bodies as the dashboard reads them (M8 PR 5), in camelCase. The API's own
  * models are `vectapilot_api.staff.router.StaffMe`, `staff.models` (the queue) and `staff.review`
  * (extraction review); `fixtures/staff/` holds a case for each, checked against those models by
- * `scripts/test_staff_fixtures.py`.
+ * `apps/api/tests/staff/test_web_fixtures.py`.
  *
  * Every text here that a person wrote or a model produced (the masked message, the guidance as
  * sent, the reply, an action's summary, an extraction's values and spans, a display name) is
@@ -31,11 +31,39 @@ export interface StaffMe {
   displayName: string;
 }
 
+/** Every hand-off reason the API can send (`agent.responses.HandoffReason`, the type of
+ * `staff.models.QueueItem.reason`; the staff fixture guard checks they are equal, m9/reason-pin).
+ * `core/words.ts` types its words by this list, so a reason added here without words fails the
+ * type check instead of showing as "Reason code: x". */
+export const HANDOFF_REASONS = [
+  "customer_asked",
+  "safety",
+  "other",
+  "step_cap",
+  "tool_failure",
+  "invalid_model_output",
+  "model_unavailable",
+  "turn_timeout",
+  "safety_floor_off",
+  "agent_error",
+  "proposal_not_stored",
+  "not_configured",
+  "routed",
+  "router_failed",
+  "guard_error",
+  "guard_output",
+  "budget",
+  "guards_not_configured",
+  "not_covered_language",
+] as const;
+export type HandoffReason = (typeof HANDOFF_REASONS)[number];
+
 export interface QueueItem {
   id: string;
   status: HandoffStatus;
   priority: Priority;
-  /** `HandoffReason`'s value; shown in plain words (`core/words.ts`). */
+  /** `HandoffReason`'s value; shown in plain words (`core/words.ts`). Kept a plain code: a reason
+   * the dashboard does not know yet is still shown, as its code, never dropped. */
   reason: string;
   origin: Origin;
   /** The system fell back and nobody decided (PR 3: excluded from M11's precision). */
