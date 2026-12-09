@@ -26,6 +26,7 @@
  */
 
 import type { Citation, WidgetConfig, WidgetTexts } from "../api/types.ts";
+import { isReason } from "../api/types.ts";
 import { chromeFor, format } from "../i18n/index.ts";
 import type { Chrome } from "../i18n/index.ts";
 import { SAFETY, SAFETY_LANG } from "../i18n/safety.ts";
@@ -366,7 +367,7 @@ function noticeView(state: WidgetState, chrome: Chrome, texts: WidgetTexts | nul
       status = [c(s.sessionUnavailable), ...kept];
       break;
     case "handoff": {
-      status = notice.reason === "not_covered_language" ? [c(s.notCoveredLanguage)] : [];
+      status = isReason(notice.reason, "not_covered_language") ? [c(s.notCoveredLanguage)] : [];
       const configured = notice.urgent ? texts?.urgent_follow_up : texts?.handoff_follow_up;
       const allowed = notice.urgent ? notice.queued : notice.followUpAllowed;
       followUp =
