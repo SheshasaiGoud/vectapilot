@@ -13,8 +13,11 @@ read-only snapshot (`reader.read_report_rows`). Connected as the owner, it refus
   codes and versions only: never a session, trace or action id, never text (zara Z12). A live
   scenario run's folder is committed by PR 5's driver with its inputs, not by this command.
 - **Its two hand-writes:** cost per conversation is H1 (`conversation_costs`, shesha's) and the
-  p95's interval is H2 (`session_latency_interval`); while either is a stub the report says
-  "pending" in its place and everything else is reported. The bootstrap runs here only (D8).
+  p95's interval is H2 (`session_latency_interval`, written by Claude at shesha's request,
+  2026-12-08). While H1 is a stub the report says "pending H1" in its place and everything else
+  is reported (an interval stub would say "pending H2" the same way). The bootstrap runs here only
+  (D8): each cell of at least 20 turns shows its p95's interval, "degenerate (zero width)" when its
+  two ends are equal, and the header says the interval undercovers at small n (n: sessions).
 - **Refused** (exit 1, before any connection): no `VECTAPILOT_DATABASE_URL`, an invalid business
   id, a time without a UTC offset or a window that does not end after it starts, no git
   repository. After connecting: an unsafe role, a table over the row cap (narrow the window), a

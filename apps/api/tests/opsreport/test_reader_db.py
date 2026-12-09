@@ -426,7 +426,7 @@ async def test_a_report_holds_only_its_own_businesss_rows_when_both_have_rows_in
 
     rows = await read_report_rows(Database(app), mine, seeded.window, include_cost=True)
     # Built as the CLI builds it (zara F3): H1's costs and H2's interval passed in, so the cost
-    # section renders from the driver's own Decimals and labels (a stub shows "pending").
+    # section renders from the driver's own Decimals and labels (H1's stub shows "pending").
     report = build_report(
         rows,
         business_id=mine,

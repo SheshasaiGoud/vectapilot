@@ -13,8 +13,9 @@
   more than 5 % of a cell timed out, its p95 is at least the bound, and the cell says so.
 - **The interval** (D8 (a)) only when the caller passes one (the CLI passes H2's
   `session_latency_interval`; PR 6's route passes none: sofia 2). The cell's turns go to it grouped
-  by session, sessions in id order, only for a cell of at least 20 turns. While H2 is a stub, every
-  cell says "pending H2".
+  by session, sessions in id order, only for a cell of at least 20 turns. H2 is written
+  (2026-12-08); an interval function that raises `NotImplementedError` (the stub's seam, kept for
+  stand-ins in tests) still makes every cell say "pending H2".
 """
 
 from collections import defaultdict
@@ -189,7 +190,8 @@ def _session_key(session_id: object, trace_id: str) -> str:
 
 
 class _IntervalState:
-    """Calls the interval for each cell; once it is a stub, says "pending H2" for every cell."""
+    """Calls the interval for each cell; once it raises `NotImplementedError` (a stub), says
+    "pending H2" for every cell without calling it again."""
 
     def __init__(self, interval: IntervalFn | None) -> None:
         self.interval = interval

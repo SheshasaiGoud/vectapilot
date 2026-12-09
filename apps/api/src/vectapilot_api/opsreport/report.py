@@ -77,10 +77,14 @@ WINDOW_LABEL: Final = (
     " session's cost can exceed the business total), and say how many name none of the window's"
     " traces (in flight at its start, expired or dropped)"
 )
+AT_LEAST_TEXT: Final = " (at least: > 5 % timed out)"
+"""Beside a p95, and its interval, of a cell where more than 5 % of turns timed out (O9)."""
 NO_TARGET_LABEL: Final = "No target is claimed as met; the M9 note compares with §6."
 INTERVAL_LABEL: Final = (
-    "the interval is a seeded percentile bootstrap that resamples sessions (D8 (a)); it"
-    " undercovers at small n, and a zero-width one is called degenerate, not a 95 % interval"
+    "the interval is a nominal 95 % seeded percentile bootstrap that resamples sessions (D8 (a));"
+    " it undercovers at small n, where n is the cell's sessions, not its turns (with few sessions"
+    " it is close to the range of their own p95s); a zero-width one is called degenerate, not a"
+    " 95 % interval; and beside a p95 marked at least, both ends are lower bounds too"
 )
 KIND_SOURCE_LABELS: Final[Mapping[KindSource, str]] = {
     "row": "the `widget_turns` row",
@@ -417,11 +421,15 @@ def _counts(counts: Sequence[Count]) -> str:
 
 
 def _interval_text(cell: LatencyCell) -> str:
+    """A censored cell's resampled p95s are censored too: its interval says "at least" as its p95
+    does (only a cell with a p95 can be censored, so only these two statuses can say it)."""
     interval = cell.interval
+    at_least = AT_LEAST_TEXT if cell.p95_at_least_bound else ""
     if interval.status == "computed":
-        return f"{_ms(interval.low_ms)} to {_ms(interval.high_ms)}"
+        return f"{_ms(interval.low_ms)} to {_ms(interval.high_ms)}{at_least}"
+    if interval.status == "degenerate":
+        return f"degenerate (zero width){at_least}"
     return {
-        "degenerate": "degenerate (zero width)",
         "below_min_n": "none (n < 20)",
         "pending_h2": "pending H2",
         "not_requested": "—",
@@ -437,7 +445,7 @@ def _cell_rows(cells: Sequence[LatencyCell], unit: str = "turns") -> list[tuple[
             _ms(cell.latency.median_ms),
             _ms(cell.latency.max_ms),
             (_ms(cell.latency.p95_ms) if cell.latency.p95_ms is not None else "none (n < 20)")
-            + (" (at least: > 5 % timed out)" if cell.p95_at_least_bound else ""),
+            + (AT_LEAST_TEXT if cell.p95_at_least_bound else ""),
             _interval_text(cell),
             str(cell.timeouts),
         )
@@ -457,7 +465,7 @@ def _md_latency(latency: LatencySection) -> str:
         "D7 (c), the worse decides: all turns "
         f"{_ms(judged.all_turns_p95_ms)}, answered turns {_ms(judged.answered_turns_p95_ms)},"
         f" judged {_ms(judged.judged_p95_ms)}"
-        + (" (at least: > 5 % timed out)" if judged.at_least else "")
+        + (AT_LEAST_TEXT if judged.at_least else "")
         + " (none unless both have n >= 20).",
         "",
         f"Beside the cells: {latency.rate_limited} rate-limited (429),"
