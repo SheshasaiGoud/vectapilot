@@ -11,8 +11,8 @@ decision 6; D5-D8, D16, D20 (a); O2, O9, O10, O15).
 - `cost`: cost per conversation (from H1) and per business (operation, alias, KB, intent,
   router). Owner CLI only (D20 (a)).
 - `conversation`: H1, `conversation_costs` (`[HAND-WRITE]`, shesha's) and its types.
-- `interval`: H2, `session_latency_interval` (`[HAND-WRITE]`, Claude's at shesha's request) and
-  its type.
+- `interval`: H2, `session_latency_interval` (`[HAND-WRITE]`, written by Claude at shesha's
+  request on 2026-12-08) and its type.
 - `report`: the model, `build_report` (shared) and the Markdown and JSON renderings.
 - `cli`: `python -m vectapilot_api.opsreport report --business <id> --since ... [--until ...]`.
 """

@@ -1,6 +1,7 @@
 """The ops report (M9 PR 4, `opsreport.report`; D5-D8, D20 (a), O9, O10, O15, zara Z12): unit, on
-fixture rows. Determinism, one business, no ids in the files, the labels, the route-shaped call
-and the CLI-shaped call with H1 and H2 still stubs.
+fixture rows. Determinism, one business, no ids in the files, the labels, the route-shaped call,
+the CLI-shaped call with stand-ins that raise as the stubs did, and with H2 itself (written
+2026-12-08).
 """
 
 import json
@@ -34,9 +35,11 @@ from tests.opsreport.fixtures import (
 )
 from vectapilot_api.opsreport.conversation import ConversationCost, SessionRequest
 from vectapilot_api.opsreport.cost import CostsFn
-from vectapilot_api.opsreport.interval import LatencyInterval
+from vectapilot_api.opsreport.interval import LatencyInterval, session_latency_interval
+from vectapilot_api.opsreport.latency import IntervalFn
 from vectapilot_api.opsreport.report import (
     API_ONLY_LABEL,
+    AT_LEAST_TEXT,
     DROPS_LABEL,
     INTERVAL_LABEL,
     KIND_SOURCE_LABELS,
@@ -284,6 +287,7 @@ def test_the_route_shaped_call_has_no_interval_and_no_cost() -> None:
 
 
 def test_while_h1_and_h2_are_stubs_the_report_says_pending() -> None:
+    # Stand-ins that raise as the stubs did (H2 is written since 2026-12-08; H1 is still a stub).
     twenty = [turn(100 + i, session_n=100 + i, ms=float(i)) for i in range(20)]
     report = build_report(
         rows_of([*requests(), *twenty], planted()),
@@ -361,6 +365,68 @@ def test_a_computed_interval_is_shown_beside_a_cells_p95() -> None:
 
     assert "| all: all | 20 turns, 20 sessions |" in render_markdown(report)
     assert "40.0 ms to 60.0 ms" in render_markdown(report)
+
+
+def test_with_h2_itself_each_cell_of_20_turns_shows_its_interval_and_its_caveat() -> None:
+    # Synthetic test values: twenty turns of 1..20 ms in twenty sessions, then twenty turns of one
+    # session. H2's own result decides the text; this pins the wiring, not a number.
+    spread = [turn(100 + i, session_n=100 + i, ms=float(i + 1)) for i in range(20)]
+    one_session = [turn(200 + i, session_n=200, ms=float(i + 1)) for i in range(20)]
+
+    def report(built: list[Built]) -> OpsReport:
+        return build_report(
+            rows_of(built),
+            business_id=BUSINESS,
+            window=WINDOW,
+            context=CONTEXT,
+            interval=session_latency_interval,
+        )
+
+    computed, degenerate = report(spread), report(one_session)
+    cell, alone = computed.latency.cells[0], degenerate.latency.cells[0]
+    markdown = render_markdown(computed)
+
+    assert (cell.dimension, cell.turns, cell.sessions) == ("all", 20, 20)
+    assert cell.interval.status == "computed"
+    assert cell.interval.low_ms is not None and cell.interval.high_ms is not None
+    assert cell.interval.low_ms < cell.interval.high_ms
+    assert f"{cell.interval.low_ms:.1f} ms to {cell.interval.high_ms:.1f} ms" in markdown
+    assert "pending H2" not in markdown
+    assert "undercovers at small n" in markdown and INTERVAL_LABEL in computed.header.labels
+    assert "n is the cell's sessions, not its turns" in markdown  # kenji 1: the bootstrap's n
+    assert "Bootstrap: seed 20261201, resamples 2000, confidence 19/20." in markdown
+    # One session: every resample is that session again, so the report says degenerate.
+    assert (alone.turns, alone.sessions, alone.interval.status) == (20, 1, "degenerate")
+    assert "degenerate (zero width)" in render_markdown(degenerate)
+
+
+def test_a_censored_cells_interval_says_at_least_as_its_p95_does() -> None:
+    # kenji 2 (2026-12-08): more than 5 % of a cell timed out, so its resampled p95s are lower
+    # bounds too. Synthetic test values: 20 turns, 2 of them timed out (2 * 20 > 20), then 1 (not
+    # more than 5 %: no marker).
+    def cells(timed_out: int, sessions: int) -> list[Built]:
+        return [
+            turn(
+                300 + i,
+                session_n=300 + (i % sessions),
+                ms=float(i + 1),
+                reason="turn_timeout" if i < timed_out else "guard_error",
+                with_row=i >= timed_out,
+            )
+            for i in range(20)
+        ]
+
+    def markdown(built: list[Built], interval: IntervalFn) -> str:
+        report = build_report(
+            rows_of(built), business_id=BUSINESS, window=WINDOW, context=CONTEXT, interval=interval
+        )
+        return render_markdown(report)
+
+    censored = markdown(cells(2, 20), flat_interval)
+    assert "40.0 ms to 60.0 ms (at least: > 5 % timed out) | 2 |" in censored
+    alone = markdown(cells(2, 1), session_latency_interval)  # one session: degenerate
+    assert "degenerate (zero width) (at least: > 5 % timed out) | 2 |" in alone
+    assert AT_LEAST_TEXT not in markdown(cells(1, 20), flat_interval)
 
 
 def test_stored_drops_are_counted_by_reason_with_their_units() -> None:
