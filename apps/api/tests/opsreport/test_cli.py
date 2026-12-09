@@ -120,11 +120,34 @@ def test_an_explicit_until_is_used(tmp_path: Path) -> None:
 
 
 def test_says_when_the_intervals_are_pending_h2(tmp_path: Path) -> None:
+    # A stand-in that raises as H2's stub did (H2 is written since 2026-12-08: the next test).
     run = Run(tmp_path, rows_of([turn(i, session_n=i, ms=float(i)) for i in range(1, 21)]))
 
     assert run(ARGS) == 0
 
     assert "intervals are pending H2" in run.out.getvalue()
+
+
+def test_with_h2_itself_the_intervals_are_written_and_nothing_is_pending_h2(
+    tmp_path: Path,
+) -> None:
+    # Synthetic test values: twenty turns of 1..20 ms, one session each.
+    run = Run(tmp_path, rows_of([turn(i, session_n=i, ms=float(i)) for i in range(1, 21)]))
+
+    assert run(ARGS, interval=session_latency_interval) == 0
+
+    written = folder(tmp_path)
+    data = json.loads((written / "summary.json").read_text("utf-8"))
+    markdown = (written / "summary.md").read_text("utf-8")
+    first = data["latency"]["cells"][0]
+    assert (first["dimension"], first["interval"]["status"]) == ("all", "computed")
+    assert data["header"]["bootstrap"] == {
+        "seed": "20261201",
+        "resamples": "2000",
+        "confidence": "19/20",
+    }
+    assert "undercovers at small n" in markdown and "pending H2" not in markdown
+    assert "pending H2" not in run.out.getvalue()
 
 
 def test_the_files_hold_no_trace_or_session_id(tmp_path: Path) -> None:

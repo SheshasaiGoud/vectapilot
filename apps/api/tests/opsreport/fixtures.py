@@ -333,5 +333,6 @@ def pending_costs(
 
 
 def pending_interval(sessions: Sequence[Sequence[float]]) -> LatencyInterval | None:
-    """A stand-in for H2 while it is a stub (as `pending_costs`)."""
+    """A stand-in that raises as H2's stub did (H2 is written since 2026-12-08): it keeps the
+    report's "pending H2" seam tested, and the team's tests independent of the bootstrap."""
     raise NotImplementedError("stand-in: H2 pending")

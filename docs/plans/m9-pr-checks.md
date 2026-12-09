@@ -1406,6 +1406,13 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
   with the seeded bootstrap that resamples sessions, not turns (turns in one session are
   correlated), returning `None` below n = 20, through `latency_summary` and
   `bootstrap_interval` (which needs a `Fraction` statistic: milliseconds are converted exactly).
+  **Written on `m9/latency-interval` (2026-12-08)** by Claude at shesha's request (D16 (a)), for
+  shesha's review and explain-back: the strict-xfail switch removed, 12 tests added, reviewed by
+  kenji-ml and noah-evals and mutation-checked (36 changes); the CLI report shows each cell's
+  interval with "undercovers at small n" (n: sessions) and "at least" for a censored cell; open
+  questions in the guide's §5 (`docs/learning/m9-latency-interval.md`), decided by shesha on
+  2026-12-09 as proposed: no run-time cap yet (a cap in M10 with real numbers), no session floor
+  yet (k after the first live run), the "pending H2" seam removed with H1's.
 - Each on its own branch and PR; reviewed by noah and mutation-checked; explain-backs are
   shesha's.
 
