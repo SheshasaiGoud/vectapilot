@@ -8,8 +8,8 @@
 > 2026-12-09; written by Claude at shesha's request, D16 (a), on `m9/latency-interval` on
 > 2026-12-08; its guide's §5 decided by shesha 2026-12-09). The per-tag latency join
 > (kenji 5) is built on `m9/tag-latency` (noah) and **lands in its own PR** (#109, open), not
-> in this one. The reason-pin follow-up (noah 5, from PR 6) is on `m9/reason-pin` (#108,
-> open).
+> in this one. The reason-pin follow-up (noah 5, from PR 6) is merged in #108
+> (3811e65, 2026-12-09).
 >
 > **Pending:** H1 `conversation_costs` (shesha's `[HAND-WRITE]`); the join PR (#109); the scenario
 > review and freeze (D23 (a)); the $0 dry run on `make up`; the live runs (D17 (a), (c) and
@@ -503,7 +503,7 @@ and 6 only; step 4's numbers stay in this PR's description (question 6). The con
 5. PR 5's open questions 4 (keep the `abstain` tag and the design target), 5 (Telugu in v0.2
    after D6's reviewer) and 7 (the `--crisis` working-copy refusal, already built).
 6. PR 6's follow-up: pin M8's `REASONS` words to `HandoffReason` in the fixture guard (noah 5);
-   built on `m9/reason-pin`, #108 (shesha 2026-12-09: the safety reasons' words stay pinned,
+   done: merged in #108 (3811e65; shesha 2026-12-09: the safety reasons' words stay pinned,
    `isReason` stays in `widget/api/types.ts`).
 7. `DRIVER_VERSION` is `convo-driver.3` since the join lines gained `business_id`: bumped in
    #109 (decided by shesha 2026-12-09), so nothing is left to decide here.

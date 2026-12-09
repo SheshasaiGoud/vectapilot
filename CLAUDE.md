@@ -347,7 +347,9 @@ Planned: `scripts/`.
   2026-12-09: no run-time cap until M10, no session floor until the first live run, the
   "pending H2" seam removed with H1's in one later PR; its explain-back is shesha's and due).
   The per-tag latency join (kenji 5, `opsreport report --join`) lands in its own PR
-  (#109, `m9/tag-latency`; `DRIVER_VERSION` `convo-driver.3`); the reason pin is #108. Code complete but for that join, H1 and PR 8a; PR 9 (`m9/close-out`) next.
+  (#109, `m9/tag-latency`; `DRIVER_VERSION` `convo-driver.3`). The reason pin is merged (#108,
+  3811e65, 2026-12-09). Code complete but for that join, H1 and PR 8a; PR 9 (`m9/close-out`)
+  next.
 - **M9 remaining** (runbook `docs/plans/m9-close-out.md`, PR 9; note skeleton
   `docs/notes/m9-what-i-measured.md`): H1 (shesha's, `conversation_costs`, guide
   `docs/learning/m9-conversation-costs.md`, time-box 2 h); PR 8a after M3's window (diego);

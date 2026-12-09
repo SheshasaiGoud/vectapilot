@@ -43,7 +43,7 @@ Merged on `main`:
 |---|---|---|---|---|
 | H2 `session_latency_interval`: the p95's interval, resampling sessions (D8 (a)) | Claude at shesha's request (D16 (a)), written 2026-12-08 | `m9/latency-interval` | #107 | merged 2026-12-09 (d5687cb); reviewed by kenji-ml and noah-evals, mutation-checked (guide §4); §5 decided by shesha 2026-12-09; explain-back due |
 | The per-tag latency join (kenji 5): `opsreport report ... --join FILE [--tags-out RUN_DIR]` | noah | `m9/tag-latency` | #109 | open (2026-12-09); `DRIVER_VERSION` `convo-driver.3` |
-| The reason-pin follow-up (noah 5, from PR 6) | sofia | `m9/reason-pin` | #108 | open (2026-12-09) |
+| The reason-pin follow-up (noah 5, from PR 6) | sofia | `m9/reason-pin` | #108 | merged 2026-12-09 (3811e65) |
 | H1 `conversation_costs` | shesha (`[HAND-WRITE]`) | `m9/conversation-costs` | *to fill* | pending |
 | Both "pending" seams removed (H1's and H2's, decided 2026-12-09) | — | — | *to fill* | after H1 |
 | PR 8a | diego, noah | — | — | waits for M3's last live answer run (D18 (a)) |
