@@ -13,6 +13,11 @@ decision 6; D5-D8, D16, D20 (a); O2, O9, O10, O15).
 - `conversation`: H1, `conversation_costs` (`[HAND-WRITE]`, shesha's) and its types.
 - `interval`: H2, `session_latency_interval` (`[HAND-WRITE]`, written by Claude at shesha's
   request on 2026-12-08) and its type.
-- `report`: the model, `build_report` (shared) and the Markdown and JSON renderings.
-- `cli`: `python -m vectapilot_api.opsreport report --business <id> --since ... [--until ...]`.
+- `report`: the model, `build_report` (shared) and the Markdown and JSON renderings, and the
+  per-design-tag aggregate a run folder keeps (`tag_file`).
+- `join`, `tags` (kenji 5, a PR 9 gate): the convoeval driver's `trace-join.jsonl`, read as
+  untrusted input, and latency per scenario design tag through `latency.grouped_cells` (the same
+  cell computation; CLI only).
+- `cli`: `python -m vectapilot_api.opsreport report --business <id> --since ... [--until ...]
+  [--join FILE [--tags-out RUN_DIR]]`.
 """

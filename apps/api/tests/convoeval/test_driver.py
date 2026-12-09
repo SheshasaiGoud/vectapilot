@@ -331,6 +331,39 @@ def test_summarize_rewrites_the_summary(tmp_path: Path) -> None:
     assert (run_dir / "summary.md").read_bytes() == before
 
 
+def test_each_join_line_names_its_business_and_the_tag_command_is_printed(tmp_path: Path) -> None:
+    _, root = _repo(tmp_path)
+    fake = FakeWidget(unique_traces=True)
+    code, out = _run(_io(root, fake), "--business", PAWS)
+    assert code == 0, out
+    run_dir = next((_reports(root) / "tmp" / "conversations").iterdir())
+    lines = [json.loads(x) for x in (run_dir / JOIN_FILE).read_text("utf-8").splitlines()]
+    assert {x["business_id"] for x in lines} == {PAWS}
+    assert {x["trace_id"] for x in lines} <= set(fake.traces)
+    assert len({x["trace_id"] for x in lines}) == len(lines) == 7  # the button sends no trace
+    (printed,) = [x for x in out.splitlines() if x.startswith("Latency per design tag")]
+    assert printed.endswith(f" --join {run_dir.absolute() / JOIN_FILE} --tags-out {run_dir}")
+    assert "opsreport report --business paws-and-co --since 2026-12-08T12:00:02+00:00" in printed
+    # the absolute paths go to the terminal only, never into the folder's files
+    assert str(tmp_path) not in "".join(_files(run_dir).values())
+    summarized = io.StringIO()
+    assert main(["summarize", str(run_dir)], out=summarized) == 0
+    assert printed in summarized.getvalue().splitlines()
+
+
+def test_the_join_path_and_the_run_root(tmp_path: Path) -> None:
+    live = tmp_path / runs.LIVE_DIR / "v0.1" / "20261208T120000Z-live-paws-and-co"
+    dry = tmp_path / runs.DRY_DIR / "20261208T120000Z-dry-paws-and-co"
+    assert runs.join_path(tmp_path, live, live=True) == (
+        tmp_path / runs.DRY_DIR / f"20261208T120000Z-live-paws-and-co.{JOIN_FILE}"
+    )
+    assert runs.join_path(tmp_path, dry, live=False) == dry / JOIN_FILE
+    assert runs.root_of_run(live) == tmp_path
+    assert runs.root_of_run(dry) == tmp_path
+    assert runs.root_of_run(tmp_path / "elsewhere" / "run") is None
+    assert runs.root_of_run(tmp_path / runs.LIVE_DIR / "run") is None
+
+
 # ── live: frozen, clean, typed cap ───────────────────────────────────────────────────────────
 
 
@@ -385,6 +418,8 @@ def test_a_live_run_commits_aggregates_and_ids_only(tmp_path: Path) -> None:
     assert info["mode"] == "live" and info["max_usd"] == "0.50" and info["freeze_sha256"]
     join = _reports(root) / "tmp" / "conversations" / f"{live_dir.name}.{JOIN_FILE}"
     assert TRACE_CANARY in join.read_text("utf-8")
+    assert f"--join {join} --tags-out {live_dir}" in out  # the per-tag command (kenji 5)
+    assert str(tmp_path) not in texts
     assert not (_reports(root) / "conversations" / "v0.1" / JOIN_FILE).exists()
 
 

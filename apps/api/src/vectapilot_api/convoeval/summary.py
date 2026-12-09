@@ -3,7 +3,9 @@
 Counts per design tag: n planned, m sent, the observed kinds, and "k of m sent as designed"
 (`as_designed`), plus session counts. **No latency and no cost**: those are the server's spans
 and rows, read over the run's window by `python -m vectapilot_api.opsreport` (ADR 0020), whose
-command line the summary prints. **No percentages:** counts with their n.
+command line the summary prints; with `--join` and `--tags-out` it writes the per-design-tag
+latency aggregate into the run folder (kenji 5; `runs.tag_latency_command`). **No
+percentages:** counts with their n.
 
 **As designed** (each against the manifest's design target, which the driver cannot verify on the
 server; review round of 2026-12-08):
@@ -50,7 +52,9 @@ OUTCOMES_FILE: Final = "outcomes.jsonl"
 JOIN_FILE: Final = "trace-join.jsonl"
 SUMMARY_MD: Final = "summary.md"
 SUMMARY_JSON: Final = "summary.json"
-DRIVER_VERSION: Final = "convo-driver.2"
+DRIVER_VERSION: Final = "convo-driver.3"
+"""Bumped when what a run folder holds changes: .3 adds `business_id` to every join line (kenji 5,
+shesha 2026-12-09), so an older dry run's `trace-join.jsonl` is refused by `opsreport --join`."""
 DRY_BANNER: Final = "DRY RUN — plumbing only, never a result."
 HANDOFF_ONLY_NOTE: Final = (
     "Until M7 H1, M5 H1, M4 H1 and agent_router = on exist, every message hands off before any"
@@ -274,6 +278,9 @@ def render_markdown(summary: Summary, info: RunInfo) -> str:
         f"- {HANDOFF_ONLY_NOTE}",
         "- Latency and cost are not here: they come from the server's traces, by the ops report:",
         f"  `{summary.opsreport or 'the run did not finish: no window'}`",
+        "- Latency per design tag: that command with `--join` (this run's git-ignored"
+        " `trace-join.jsonl`) and `--tags-out` (this folder), as `run` and `summarize` print it,"
+        " before the spans' weekly purge; it writes `tag-latency.md` and `tag-latency.json` here.",
         "",
     ]
     if summary.leaks:

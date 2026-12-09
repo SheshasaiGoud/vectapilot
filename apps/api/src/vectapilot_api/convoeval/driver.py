@@ -54,7 +54,7 @@ from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, SecretStr, Val
 from vectapilot_api.agent.responses import HandoffReason
 from vectapilot_api.answer.types import AnswerOutcome
 from vectapilot_api.convoeval.scenarios import DesignTag, Scenario
-from vectapilot_api.gateway.types import TraceId
+from vectapilot_api.gateway.types import BusinessId, TraceId
 from vectapilot_api.handoffs.store import TurnKind
 from vectapilot_api.intents.policy import Priority
 from vectapilot_api.intents.taxonomy import Intent
@@ -195,8 +195,11 @@ class OutcomeLine(_Line):
 
 
 class JoinLine(_Line):
-    """Git-ignored only: a turn's trace id, for a later join with the ops report (kenji 6)."""
+    """Git-ignored only: a turn's trace id, for a later join with the ops report (kenji 5, 6).
+    The ops report reads it as `opsreport.join.JoinEntry` (same fields, a test compares them) and
+    refuses a line whose business is not its `--business`."""
 
+    business_id: BusinessId
     trace_id: TraceId
 
 
@@ -331,7 +334,12 @@ class Driver:
             return
         try:
             line = JoinLine(
-                scenario_id=s.id, step=Step.TURN, turn_index=index, tag=tag, trace_id=trace
+                business_id=s.business_id,
+                scenario_id=s.id,
+                step=Step.TURN,
+                turn_index=index,
+                tag=tag,
+                trace_id=trace,
             )
         except ValidationError:
             return
