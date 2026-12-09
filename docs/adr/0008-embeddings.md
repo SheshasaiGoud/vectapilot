@@ -99,3 +99,11 @@ per statement).
 - These are pilot-size numbers, never production ones, and never compared with business-context
   §6 as a pass. The revisit trigger above is unchanged: any business above 10,000 chunks, or the
   search transaction's measured p95 above 300 ms.
+
+**Amended 2026-12-09 (shesha, M10 plan D4; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+A Voyage key on a server arrives only with production's first paid boot (shesha's step in M11,
+after Q4c): a dedicated key per deployed environment, typed by shesha into the platform's secret
+store, with a verified Voyage spend limit or a written statement that none exists and the
+per-business budget is the only cap; deactivating it is part of the global switch. shesha's
+knowledge-base ingest keeps its own key. Staging uses the fake embedder. The open Voyage facts
+(region, residency, spend limit, opt-out) are read on the day by shesha.

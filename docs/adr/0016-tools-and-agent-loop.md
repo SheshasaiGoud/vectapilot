@@ -237,3 +237,10 @@ and limits, and no staff route can carry the token. The trigger "M8 authenticate
 answered: on widget routes `customer_ref` comes from the session (`s-` plus its uuid's hex), so
 the IDOR closes there; MCP stays flag-scoped to local, test and ci with no session and nothing to
 confirm, and a later MCP confirm path confirms in the widget, never in the MCP host.
+
+**Amended 2026-12-09 (shesha, M10 plan D17, D34; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+On deployed stacks: staging runs the sandbox, labelled synthetic; production refuses to start
+while any business's `tools.json` enables a tool (`enabled_tools: []`), with no production seed,
+until M11 decides a backend (Q10). A per-business `tool_writes` switch, read inside the confirm
+transaction after the action lock and never cached, is built off in M10. The MCP server is
+neither deployed nor in the deploy image.

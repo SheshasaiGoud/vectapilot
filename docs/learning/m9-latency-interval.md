@@ -165,7 +165,7 @@ empty-session check was pinned only below 20 turns (M24), which a draw-counting 
 
 **Decided 2026-12-09, each as proposed:** 1 the seam stays until H1 lands, then both go in one
 small PR; 2 bad input raises below 20 turns too; 3 no report text for now; 4 a note now, a cap
-decided in M10 with real numbers; 5 no session floor yet, k decided after the first live run;
+decided in M10 with real numbers (moved to M11 as a work cap, ADR 0021 D29); 5 no session floor yet, k decided after the first live run;
 6 the guard stays; 7 `min_n` must be an int; 8 the header keeps "confidence 19/20"; 9 this note
 only. The questions as asked:
 

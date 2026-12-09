@@ -156,3 +156,11 @@
   the client-side latency beacon.
 - Q4c is answered: masking at rest and retention for pending actions and tickets (D22).
 - Any canary, never-record or byte-identity test fails: stop and fix it first.
+
+**Amended 2026-12-09 (shesha, M10 plan D13, D15, D16, D27, D28; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+The purge is scheduled in M10 under a new narrow `vectapilot_purge` role (DELETE on the closed
+table list only, the extraction tables included; never `tool_audit` or the new `owner_audit`).
+`statement_timeout` is set by provision on deployed databases only (D16 (a)); Redis on deployed
+stacks uses TLS and the default user's password with trusted sources (D15 (a′)). No external
+error tracker in M10: untraced app errors are counted in-house per business (D28 (a)); the OTLP
+exporter waits for Q4b, and `traceresponse` is declined (D27 (a)).
