@@ -10,12 +10,19 @@ model and no catalog version (zara 4: those come from the cost rows, which the r
 **Never in a report file** (zara Z12): session ids, trace ids, span ids, action ids, any text. Only
 aggregates, closed codes, route templates and versions. A test renders a fixture and searches
 both files for every id it holds.
+
+**Per design tag** (kenji 5, a PR 9 gate): with the convoeval driver's join (`join`, CLI only),
+the report adds a latency table per scenario design tag (`tags.tag_section`), and `tag_file` is
+the aggregate committed in a live run folder: the header's commit and configuration, the labels
+that apply to it (`TAG_FILE_LABELS`), the window's trace completeness and that table, never an
+id (`identifiers` lists every id the rows and the join hold, and the CLI refuses to write a file
+holding one).
 """
 
 from collections import Counter
 from collections.abc import Iterable, Mapping, Sequence
 from decimal import Decimal
-from typing import Final
+from typing import Final, Literal
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict
 
@@ -38,6 +45,7 @@ from vectapilot_api.opsreport.latency import (
     latency_section,
 )
 from vectapilot_api.opsreport.rows import DROP_UNITS, ReportRows, ReportWindow
+from vectapilot_api.opsreport.tags import FOUND_AS, TagJoin, TagSection, tag_section
 from vectapilot_api.opsreport.traffic import (
     UNKNOWN,
     KindSource,
@@ -93,6 +101,13 @@ KIND_SOURCE_LABELS: Final[Mapping[KindSource, str]] = {
     "none": "no source (kind `unknown`)",
 }
 """Every `traffic.KindSource`, in the order a turn's kind is looked for (a test pins both)."""
+TAGS_LABEL: Final = (
+    "latency per scenario design tag: each sent turn's trace id, as the API returned it, joined to"
+    " the window's stored traces (the driver's git-ignored `trace-join.jsonl`); a joined trace that"
+    " is none of them is `not found` (outside the window, expired, purged or never stored), never"
+    " guessed; `talk_to_person` turns are the hand-off button's requests (another route, no cell);"
+    " `confirm` turns are confirm requests; no cost per tag (cost is per session, H1)"
+)
 LABELS: Final = (
     SYNTHETIC_LABEL,
     SERVER_SIDE_LABEL,
@@ -192,6 +207,8 @@ class OpsReport(_Closed):
     latency: LatencySection
     cost: CostSection | None
     """The owner CLI only (D20 (a))."""
+    design_tags: TagSection | None = None
+    """With the driver's join only (CLI, kenji 5)."""
 
 
 def build_report(
@@ -202,8 +219,10 @@ def build_report(
     context: ReportContext,
     interval: IntervalFn | None = None,
     costs: CostsFn | None = None,
+    join: TagJoin | None = None,
 ) -> OpsReport:
-    """The report (module docstring). `interval` is H2 (CLI only), `costs` is H1 (CLI only)."""
+    """The report (module docstring). `interval` is H2 (CLI only), `costs` is H1 (CLI only),
+    `join` the driver's trace join (CLI only)."""
     traffic = collect_traffic(rows, business_id)
     observed = dict(traffic.observed)
     if costs is not None:
@@ -217,7 +236,11 @@ def build_report(
             business_id=business_id,
             since=window.since,
             until=window.until,
-            labels=(*LABELS, INTERVAL_LABEL) if interval is not None else LABELS,
+            labels=(
+                *LABELS,
+                *((INTERVAL_LABEL,) if interval is not None else ()),
+                *((TAGS_LABEL,) if join is not None else ()),
+            ),
             report_commit=context.report_commit,
             uncommitted_changes=context.uncommitted_changes,
             configuration=dict(sorted(context.configuration.items())),
@@ -233,7 +256,32 @@ def build_report(
         traffic=_traffic_counts(traffic),
         latency=latency_section(traffic, interval),
         cost=None if costs is None else cost_section(rows, traffic, costs, window),
+        design_tags=None
+        if join is None
+        else tag_section(join, traffic, frozenset(s.trace_id for s in rows.spans), interval),
     )
+
+
+def identifiers(rows: ReportRows, join: TagJoin | None = None) -> frozenset[str]:
+    """Every id the rows and the join hold, in each form a file could show it (a session id with
+    and without dashes): none may reach a committed file (zara Z12; the CLI's last check)."""
+    found: set[str] = set()
+    for span in rows.spans:
+        found.update((span.trace_id, span.span_id))
+        if span.parent_span_id is not None:
+            found.add(span.parent_span_id)
+        if span.session_id is not None:
+            found.update((str(span.session_id), span.session_id.hex))
+    for row in rows.turns:
+        found.update((row.trace_id, str(row.session_id), row.session_id.hex))
+    calls = [row.trace_id for row in rows.llm_calls]
+    calls += [row.trace_id for row in rows.embedding_calls]
+    found.update(trace for trace in calls if trace is not None)
+    found.update(row.trace_id for row in rows.confirm_audits)
+    found.update(row.trace_id for row in rows.confirmed_traces)
+    if join is not None:
+        found.update(trace.trace_id for trace in join.traces)
+    return frozenset(found)
 
 
 def _traffic_counts(traffic: Traffic) -> TrafficCounts:
@@ -299,6 +347,8 @@ def render_markdown(report: OpsReport) -> str:
         _md_traffic(report.traffic),
         _md_latency(report.latency),
     ]
+    if report.design_tags is not None:
+        parts.append(_md_tags(report.design_tags))
     if report.cost is not None:
         parts.append(_md_cost(report.cost))
     return "\n".join(parts)
@@ -481,6 +531,45 @@ def _md_latency(latency: LatencySection) -> str:
     return "\n".join(lines)
 
 
+TAG_HEAD: Final = (
+    "Design tag",
+    "joined",
+    "found: turn / confirm / other route / not found",
+    "n",
+    "min",
+    "median",
+    "max",
+    "p95",
+    "p95 interval",
+    "timeouts",
+    "kinds observed (server)",
+)
+
+
+def _md_tags(section: TagSection) -> str:
+    rows = []
+    for line in section.tags:
+        cell = line.cell
+        found = " / ".join(str(line.found[key]) for key in FOUND_AS)
+        if cell is None:
+            stats: tuple[str, ...] = ("none found", "—", "—", "—", "—", "—", "—")
+        else:
+            (_, n, low, median, high, p95, interval, timeouts) = _cell_rows((cell,), "requests")[0]
+            stats = (n, low, median, high, p95, interval, timeouts)
+        rows.append((line.tag, str(line.joined), found, *stats, _map(line.kinds)))
+    found_all = ", ".join(f"{key} {section.found[key]}" for key in FOUND_AS)
+    return "\n".join(
+        [
+            "## Latency per scenario design tag (the driver's trace join)",
+            "",
+            f"Joined turns: {section.joined} ({found_all}). A request of a tag is a widget turn"
+            " or a confirm request; p95 only at n >= 20 per tag. No cost per tag.",
+            "",
+            _table(TAG_HEAD, rows),
+        ]
+    )
+
+
 def _stats_text(stats: MoneyStats) -> str:
     return (
         f"mean {_usd(stats.mean_usd)}, median {_usd(stats.median_usd)}, max {_usd(stats.max_usd)}"
@@ -612,3 +701,120 @@ def _md_cost(cost: CostSection) -> str:
             _table(("What", "Value"), router_rows),
         ]
     )
+
+
+# ── The per-tag aggregate committed in a live run folder (kenji 5) ───────────────────────────
+
+TAG_FILE_MD: Final = "tag-latency.md"
+TAG_FILE_JSON: Final = "tag-latency.json"
+
+
+TAG_FILE_LABELS: Final = (
+    SYNTHETIC_LABEL,
+    SERVER_SIDE_LABEL,
+    API_ONLY_LABEL,
+    P95_LABEL,
+    DROPS_LABEL,
+    NO_TARGET_LABEL,
+    INTERVAL_LABEL,
+    TAGS_LABEL,
+)
+"""The labels the aggregate keeps, of those its report has (diego 1): none about cost or bounds
+on totals (it holds no cost), `INTERVAL_LABEL` only when the report asked for an interval, and
+`DROPS_LABEL` because the aggregate counts the window's drops (`TraceCompleteness`)."""
+COMPLETENESS_NOTE: Final = (
+    "Trace completeness in the window (all its traces, not only the joined ones). A turn whose"
+    " root span was lost is `not found`, and a drop cannot be tied to a tag: with any drop here,"
+    " a tag's numbers may miss turns."
+)
+
+
+class TraceCompleteness(_Closed):
+    """The window's trace completeness, as the report's traffic counts it (diego 1): a committed
+    per-tag p95 never stands without the drops that may have thinned it."""
+
+    traces: int
+    complete_traces: Share
+    spans_dropped: int
+    records_dropped: int
+    malformed_traces: int
+    drops: dict[str, int]
+    """Stored drops overlapping the window, by reason (`rows.DROP_UNITS` gives each unit)."""
+
+
+class TagLatencyFile(_Closed):
+    """`tag-latency.json`: what a run folder keeps of the ops report (aggregates only)."""
+
+    synthetic: Literal[True] = True
+    business_id: str
+    since: AwareDatetime
+    until: AwareDatetime
+    labels: tuple[str, ...]
+    report_commit: str | None
+    uncommitted_changes: bool | None
+    configuration: dict[str, str]
+    bootstrap: dict[str, str] | None
+    completeness: TraceCompleteness
+    design_tags: TagSection
+
+
+def tag_file(report: OpsReport) -> TagLatencyFile:
+    """The aggregate of a report built with a join (`ValueError` without one)."""
+    if report.design_tags is None:
+        raise ValueError("the report was built without a join")
+    header = report.header
+    traffic = report.traffic
+    return TagLatencyFile(
+        business_id=header.business_id,
+        since=header.since,
+        until=header.until,
+        labels=tuple(label for label in header.labels if label in TAG_FILE_LABELS),
+        report_commit=header.report_commit,
+        uncommitted_changes=header.uncommitted_changes,
+        configuration=header.configuration,
+        bootstrap=header.bootstrap,
+        completeness=TraceCompleteness(
+            traces=traffic.traces,
+            complete_traces=traffic.complete_traces,
+            spans_dropped=traffic.spans_dropped,
+            records_dropped=traffic.records_dropped,
+            malformed_traces=traffic.malformed_traces,
+            drops=traffic.drops,
+        ),
+        design_tags=report.design_tags,
+    )
+
+
+def render_tag_json(aggregate: TagLatencyFile) -> str:
+    return aggregate.model_dump_json(indent=2) + "\n"
+
+
+def render_tag_markdown(aggregate: TagLatencyFile) -> str:
+    lines = [
+        f"# Latency per design tag: {aggregate.business_id} (synthetic)",
+        "",
+        f"Window: {aggregate.since.isoformat()} to {aggregate.until.isoformat()} (end excluded).",
+        "",
+        *[f"- {label}" for label in aggregate.labels],
+        "",
+        f"Report code: {aggregate.report_commit or 'unknown'}"
+        + (" (with uncommitted changes)" if aggregate.uncommitted_changes else ""),
+        "",
+        "Configuration (as the report process reads it; `rag_min_score` is provisional): "
+        + _map(aggregate.configuration),
+        "",
+    ]
+    if aggregate.bootstrap is not None:
+        lines += [f"Bootstrap: {_map(aggregate.bootstrap)}.", ""]
+    complete = aggregate.completeness
+    rows = [
+        ("Traces complete", _share(complete.complete_traces)),
+        (
+            "Spans / records dropped inside traces",
+            f"{complete.spans_dropped} / {complete.records_dropped}",
+        ),
+        ("Stored drops overlapping the window", _drops_text(complete.drops)),
+        ("Malformed traces (not one root)", str(complete.malformed_traces)),
+    ]
+    lines += [COMPLETENESS_NOTE, "", _table(("What", "Count"), rows)]
+    return "\n".join(lines) + "\n" + _md_tags(aggregate.design_tags)

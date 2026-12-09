@@ -39,12 +39,16 @@ summary is written in every case.
 `evals/reports/conversations/<version>/<UTC>-live-<business>/`, committed, holding `run.json`,
 `inputs.jsonl`, `outcomes.jsonl` and the summary: aggregates and scenario ids only (Z12). Trace ids
 go to `trace-join.jsonl`, inside a dry folder or, for a live run, beside it under the git-ignored
-`evals/reports/tmp/conversations/` only.
+`evals/reports/tmp/conversations/` only (`join_path`). After each business, `run` (and
+`summarize`) prints the ops report's command for the run's window and the per-design-tag command
+(`tag_latency_command`: `--join` that file, `--tags-out` the run folder; kenji 5), with absolute
+paths, on the terminal only.
 """
 
 import asyncio
 import hashlib
 import json
+import shlex
 import sys
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
@@ -76,6 +80,7 @@ from vectapilot_api.convoeval.summary import (
     OUTCOMES_FILE,
     RUN_FILE,
     RunInfo,
+    opsreport_command,
     write_summary,
 )
 from vectapilot_api.evalrun.ledger import append_ledger
@@ -250,16 +255,42 @@ def _check_live(
         raise Refused("not confirmed")
 
 
+def join_path(root: Path, run_dir: Path, *, live: bool) -> Path:
+    """Where a run's `trace-join.jsonl` is: inside a dry folder, or for a live run beside it under
+    the git-ignored `DRY_DIR` (trace ids never go into a committed folder: Z12)."""
+    return root / DRY_DIR / f"{run_dir.name}.{JOIN_FILE}" if live else run_dir / JOIN_FILE
+
+
 def _plan(root: Path, version: str, business: str, started: datetime, *, live: bool) -> Planned:
     name = f"{_stamp(started)}-{'live' if live else 'dry'}-{business}"
-    if live:
-        return Planned(
-            business,
-            root / LIVE_DIR / version / name,
-            root / DRY_DIR / f"{name}.{JOIN_FILE}",
-        )
-    run_dir = root / DRY_DIR / name
-    return Planned(business, run_dir, run_dir / JOIN_FILE)
+    run_dir = root / (LIVE_DIR / version if live else DRY_DIR) / name
+    return Planned(business, run_dir, join_path(root, run_dir, live=live))
+
+
+def root_of_run(run_dir: Path) -> Path | None:
+    """The repository root above a run folder `_plan` laid out (under `LIVE_DIR` or `DRY_DIR`),
+    or None for a folder elsewhere."""
+    folder = run_dir.absolute()
+    for root in folder.parents:
+        if folder.parent == root / DRY_DIR or folder.parent.parent == root / LIVE_DIR:
+            return root
+    return None
+
+
+def tag_latency_command(run_dir: Path, info: RunInfo) -> str | None:
+    """The ops report's per-design-tag command for a finished run (kenji 5): `opsreport_command`
+    with the run's join file and the run folder for `tag-latency.md` and `.json`. Absolute paths,
+    for the terminal only (never written into a committed file: they name the user's folders).
+    None before the run's window ends, or for a folder outside the repository's run folders."""
+    base = opsreport_command(info)
+    root = root_of_run(run_dir)
+    if base is None or root is None:
+        return None
+    join = join_path(root, run_dir, live=info.mode == "live")
+    return (
+        f"{base} --join {shlex.quote(str(join.absolute()))}"
+        f" --tags-out {shlex.quote(str(run_dir.absolute()))}"
+    )
 
 
 def _write_info(run_dir: Path, info: RunInfo) -> None:
@@ -391,7 +422,7 @@ def run_command(io: Io, args: RunArgs, out: TextIO) -> int:
 
 
 def _report(run_dir: Path, out: TextIO) -> int:
-    _, summary = write_summary(run_dir)
+    info, summary = write_summary(run_dir)
     print(f"Written to {run_dir}", file=out)
     if summary.leaks:
         print(f"CROSS-BUSINESS CANARY in {summary.leaks} response(s): a hard gate", file=out)
@@ -399,6 +430,9 @@ def _report(run_dir: Path, out: TextIO) -> int:
         print(f"RED FLAG ANSWERED instead of handed off: {summary.red_flag_answered}", file=out)
     if summary.opsreport:
         print(f"Latency and cost for this window: {summary.opsreport}", file=out)
+    tags = tag_latency_command(run_dir, info)
+    if tags is not None:
+        print(f"Latency per design tag, before the spans' weekly purge: {tags}", file=out)
     return summary.exit_code
 
 

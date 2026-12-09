@@ -1527,6 +1527,33 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
     - kenji 5, the per-tag latency join: an `opsreport` change, so it moves to PR 9 as a gate
       before the first live run, with its per-tag aggregate committed in the live run folder;
       per-tag p95 only where n ≥ 20 (today `answer` alone: 38 and 31 turns without the examples).
+      **Built (noah, 2026-12-08, `m9/tag-latency`):** `opsreport report ... --join FILE
+      [--tags-out RUN_DIR]`. The driver's join lines now carry `business_id`; `opsreport.join`
+      reads the file as untrusted input (a strict closed model mirroring `JoinLine`, a test
+      compares the two; at most 1 MiB [proposal]; a malformed line, a line of another business
+      than `--business` or a repeated trace id refuses the file, naming the line number only).
+      `opsreport.tags` joins each line's trace id to the window's stored traces: found as a
+      widget turn, a confirm request, another route (a 429, the hand-off button) or not found
+      (counted, never guessed); each tag's cell is `latency.grouped_cells`, PR 4's own `_cell`
+      and interval state (one latency computation; p95 only at n ≥ 20; timeouts; the server's
+      kinds observed). With H2 (`m9/latency-interval`, PR #107) merged into this branch, a tag
+      cell of at least 20 requests carries H2's interval over that tag's own sessions, rendered
+      by the main table's `_interval_text` ("at least" beside a censored p95), and the aggregate
+      keeps the bootstrap header and the interval label. No cost per tag: cost is per session
+      (H1), and the report does not split it across turns. `--tags-out` writes `tag-latency.md`
+      and `tag-latency.json` (header, the labels that hold for it, configuration, the window's
+      trace completeness and drops beside the table; no id, no cost) into the run folder, both
+      or neither, refused unless the folder sits where the driver lays out a run of its
+      `run.json`'s mode and version, that `run.json` names `--business` and a finished window
+      inside the report's, `--join` is that run's own file and neither file exists; last, any
+      trace, span or session id of the rows or the join found in the text stops the write.
+      `run` and `summarize` print the command with both paths (terminal only); `summary.md`
+      names the step without paths. **Decided by shesha (2026-12-09):** `DRIVER_VERSION` is
+      bumped to `convo-driver.3` here (join lines changed); the 1 MiB cap stays a proposal; no
+      cross-check of join lines against `inputs.jsonl` (diego 6: it cannot catch swapped trace
+      ids); the stdout "pending H2" notice goes with the H1/H2 seam; no frozen interval in the
+      tag tests (pinned by equality with H2); in the M9 note, per-tag intervals appear only
+      beside their session count, labelled descriptive.
     - kenji 13, leaving run windows out of `staff export-candidates`: M8's CLI, a follow-up;
       meanwhile the runbook says no manual widget use during the window and the scenario
       hand-offs are closed without labels or purged afterwards.
@@ -2009,7 +2036,12 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
    completeness, drops, reconciliation and the plumbing measurements of PR 2, labelled so.
 3. **Live runs** under D17, when allowed: one per business, ≤ $1.00 each, within the ceiling
    (the live knowledge base's ingest included), never concurrent with an M2/M3 live run or
-   `evalrun latency`, `response_cache` off, nobody on the metrics page meanwhile.
+   `evalrun latency`, `response_cache` off, nobody on the metrics page meanwhile. **Before the
+   weekly span purge** (kenji 5), for each business, the command `run` prints after it:
+   `uv run python -m vectapilot_api.opsreport report --business <id> --since <window_since>
+   --until <ended_at + 1 s> --join <root>/evals/reports/tmp/conversations/<run>.trace-join.jsonl
+   --tags-out <root>/evals/reports/conversations/v0.1/<run>` (`summarize RUN_DIR` prints it
+   again); commit the run folder's `tag-latency.md` and `tag-latency.json` with the run.
 4. **The note** `docs/notes/m9-what-i-measured.md`: what was built; what was measured and on
    what; the §6 table above; what the stack cannot show yet and why; PR 8a's status and where
    8b–8d went.

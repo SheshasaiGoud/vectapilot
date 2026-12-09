@@ -127,13 +127,39 @@ _Member = tuple[str, float, bool]
 _Key = tuple[str, str]
 
 
+def _turn_member(turn: Turn) -> _Member:
+    return (_session_key(turn.session_id, turn.trace_id), turn.latency_ms, turn.timed_out)
+
+
+def _confirm_member(confirm: ConfirmRequest) -> _Member:
+    return (_session_key(confirm.session_id, confirm.trace_id), confirm.latency_ms, False)
+
+
 def _turn_cells(turns: Sequence[Turn]) -> list[tuple[_Key, list[_Member]]]:
     groups: dict[_Key, list[_Member]] = defaultdict(list)
     for turn in turns:
-        member = (_session_key(turn.session_id, turn.trace_id), turn.latency_ms, turn.timed_out)
+        member = _turn_member(turn)
         for key in _keys(turn):
             groups[key].append(member)
     return sorted(groups.items(), key=lambda item: _order(item[0]))
+
+
+def grouped_cells(
+    dimension: str,
+    groups: Sequence[tuple[str, Sequence[Turn], Sequence[ConfirmRequest]]],
+    interval: IntervalFn | None,
+) -> dict[str, LatencyCell]:
+    """Cells over groups the caller chose (the ops report's design-tag join, kenji 5): the same
+    members, `_cell` and interval state as `latency_section`, so there is one latency computation.
+    Each group is `(value, turns, confirm requests)`, its turns in `Traffic`'s order; a group with
+    no request gets no cell. A confirm request is never timed out (as in its own cells)."""
+    state = _IntervalState(interval)
+    cells: dict[str, LatencyCell] = {}
+    for value, turns, confirms in groups:
+        members = [_turn_member(t) for t in turns] + [_confirm_member(c) for c in confirms]
+        if members:
+            cells[value] = _cell((dimension, value), members, state)
+    return cells
 
 
 def _keys(turn: Turn) -> Iterable[_Key]:
@@ -154,7 +180,7 @@ def _keys(turn: Turn) -> Iterable[_Key]:
 def _confirm_cells(confirms: Sequence[ConfirmRequest]) -> list[tuple[_Key, list[_Member]]]:
     groups: dict[_Key, list[_Member]] = defaultdict(list)
     for confirm in confirms:
-        member = (_session_key(confirm.session_id, confirm.trace_id), confirm.latency_ms, False)
+        member = _confirm_member(confirm)
         groups["confirm", "all"].append(member)
         groups["confirm_outcome", confirm.outcome].append(member)
     return sorted(groups.items(), key=lambda item: _order(item[0]))
