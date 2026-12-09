@@ -41,9 +41,9 @@ Merged on `main`:
 
 | Piece | Who | Branch | PR | Status |
 |---|---|---|---|---|
-| H2 `session_latency_interval`: the p95's interval, resampling sessions (D8 (a)) | Claude at shesha's request (D16 (a)), written 2026-12-08 | `m9/latency-interval` | #107 | merged 2026-12-09 (d5687cb); §5 decided by shesha 2026-12-09; explain-back due |
-| The per-tag latency join (kenji 5): `opsreport report ... --join FILE [--tags-out RUN_DIR]` | noah | `m9/tag-latency` | *to fill* | built, not yet a PR |
-| The reason-pin follow-up (noah 5, from PR 6) | noah | `m9/reason-pin` | *to fill* | built, not yet a PR |
+| H2 `session_latency_interval`: the p95's interval, resampling sessions (D8 (a)) | Claude at shesha's request (D16 (a)), written 2026-12-08 | `m9/latency-interval` | #107 | merged 2026-12-09 (d5687cb); reviewed by kenji-ml and noah-evals, mutation-checked (guide §4); §5 decided by shesha 2026-12-09; explain-back due |
+| The per-tag latency join (kenji 5): `opsreport report ... --join FILE [--tags-out RUN_DIR]` | noah | `m9/tag-latency` | #109 | open (2026-12-09); `DRIVER_VERSION` `convo-driver.3` |
+| The reason-pin follow-up (noah 5, from PR 6) | sofia | `m9/reason-pin` | #108 | open (2026-12-09) |
 | H1 `conversation_costs` | shesha (`[HAND-WRITE]`) | `m9/conversation-costs` | *to fill* | pending |
 | Both "pending" seams removed (H1's and H2's, decided 2026-12-09) | — | — | *to fill* | after H1 |
 | PR 8a | diego, noah | — | — | waits for M3's last live answer run (D18 (a)) |
@@ -67,7 +67,7 @@ Merged on `main`:
   `support_qa`, `intents`, `tool_calls`, `doc_extraction`. Checked by maya on 2026-12-08: empty
   for f629c06 (#96), 9cb81f9 (#97), 350a97d (#98), 636910b (#99), 4785031 (#100), d341546 (#101),
   c751e65 (#103), 20e4b20 (#102), 36aa8fe (#104), 51e04b6 (#105) and 191908b (#106); and by
-  maya on 2026-12-09: empty for d5687cb (#107). The tag-latency PR and PR 9 — *to fill*.
+  maya on 2026-12-09: empty for d5687cb (#107). The tag-latency PR (#109) and PR 9 — *to fill*.
 - The goldens and the M3 hybrid tests with tracing off and on (`tests/trace/
   test_trace_on_replays.py` in the `api` job) — passed *to confirm* from the close-out PR's CI
   run; run id *to fill*.
@@ -181,10 +181,10 @@ turns) — *not measured yet*.
   (decided 2026-12-07).
 - D17's knowledge base: (k2), one paid reindex of the sample ids, instead of (k1) (decided
   2026-12-08, PR 5's rule-7 finding).
-- **[proposal, PR 9, awaiting shesha's yes]** The public roadmap card: model routing moved out
-  of M9 (8d), and the cache is built and off, so the card's summary would say so instead of
-  question 8's "caching, model routing". Keep this line only if shesha says yes on the PR;
-  otherwise delete it.
+- The public roadmap card (decided by shesha 2026-12-09, PR 9): model routing moved out of M9
+  (8d), and the cache is built and off, so the card's summary says "Traces, latency and cost
+  reports, staff metrics, a response cache built and off" instead of question 8's "caching,
+  model routing".
 - — *shesha: any other, with its date*
 
 ## Open follow-ups and known gaps

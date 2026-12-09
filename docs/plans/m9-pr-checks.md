@@ -482,8 +482,8 @@ and refused for health types). Each keeps its conditions below for the milestone
   - **The roadmap's "caching, model routing"**: under D10 (a) and D12 (a) M9 delivers the cache
     store built and off, and static per-operation routing measured by alias; switching either on
     moves out of M9. The public card says "Traces, latency and cost reports, caching, model
-    routing" (question 8, decided; sofia 15). **[proposal, PR 9 (2026-12-08), for shesha's yes
-    on the PR]:** at close-out the card reads "Traces, latency and cost reports, staff metrics,
+    routing" (question 8, decided; sofia 15). **Decided by shesha (2026-12-09), PR 9:** at
+    close-out the card reads "Traces, latency and cost reports, staff metrics,
     a response cache built and off", with the pending note "H1, PR 8a, scenarios and live
     runs pending" (H2 merged in #107, 2026-12-09), since per-intent routing went to 8d and
     the cache is off; reverting to question 8's wording is one line in `roadmap.ts`.

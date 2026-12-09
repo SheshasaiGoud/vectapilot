@@ -7,17 +7,17 @@
 > dry driver (#105), PR 6 staff metrics (#106), H2 `session_latency_interval` (#107, merged
 > 2026-12-09; written by Claude at shesha's request, D16 (a), on `m9/latency-interval` on
 > 2026-12-08; its guide's §5 decided by shesha 2026-12-09). The per-tag latency join
-> (kenji 5) is built on `m9/tag-latency` (noah) and **lands in its own PR** (PR *to fill*), not
-> in this one. The reason-pin follow-up (noah 5, from PR 6) is on `m9/reason-pin` (PR *to
-> fill*).
+> (kenji 5) is built on `m9/tag-latency` (noah) and **lands in its own PR** (#109, open), not
+> in this one. The reason-pin follow-up (noah 5, from PR 6) is on `m9/reason-pin` (#108,
+> open).
 >
-> **Pending:** H1 `conversation_costs` (shesha's `[HAND-WRITE]`); the join PR; the scenario
+> **Pending:** H1 `conversation_costs` (shesha's `[HAND-WRITE]`); the join PR (#109); the scenario
 > review and freeze (D23 (a)); the $0 dry run on `make up`; the live runs (D17 (a), (c) and
 > (k2), $2.00 ceiling, ≤ $1.00 per run, shesha's alone); PR 8a (after M3's last live answer run,
 > D18 (a)); the note; the explain-backs (H2's included: due), the study PDF and the quiz. M9
 > closes as "Code done" with a pending note (D18 (a)).
 >
-> Prepared by maya on `m9/close-out-prep` from the plan's PR 9 and the code at 191908b (CLIs,
+> Prepared by maya on `m9/close-out` (built as `m9/close-out-prep`) from the plan's PR 9 and the code at 191908b (CLIs,
 > Makefile, compose and migrations read on 2026-12-08; re-checked at d5687cb on 2026-12-09:
 > #107 changed no CLI flag, Makefile, compose file or migration), with the report's interval
 > text as merged in #107 (d5687cb) and the per-tag command as built on `m9/tag-latency`, both
@@ -67,7 +67,7 @@ can help and what it needs first. `make` runs from the repository root; `uv run`
 ```
 Now, in parallel:  1 CI green on this PR · 2 H1 (yours, 2 h) · 3 H2: merged in #107 (recorded)
                    · 5 read the scenarios · 10's explain-backs H2, O3, O4, O9, O10
-Gate:              the per-tag join PR (m9/tag-latency, noah) merged → before step 4 only if
+Gate:              the per-tag join PR (#109, m9/tag-latency) merged → before step 4 only if
                    you want the dry run to exercise the join (4f), and before any live run
 Then ($0):         4 dry run on `make up` (plumbing; numbers in this PR only) → back to 0005
 Dataset:           5 review → freeze (after support_qa questions and intents eval rows exist,
@@ -280,7 +280,7 @@ Output: `evals/reports/tmp/opsreport/<business>/<UTC>/summary.md` and `summary.j
   conversation says "pending H1" until step 2.
 
 ### 4f. Latency per design tag (needs the join PR merged first)
-**Skip this step until the join PR (`m9/tag-latency`, PR *to fill*) is merged:** before that,
+**Skip this step until the join PR (`m9/tag-latency`, #109) is merged:** before that,
 `opsreport report` has no `--join` and the driver prints no per-tag command. Then run the second command the driver printed (also printed by `uv run python -m
 vectapilot_api.convoeval summarize <run folder>`):
 ```bash
@@ -503,9 +503,10 @@ and 6 only; step 4's numbers stay in this PR's description (question 6). The con
 5. PR 5's open questions 4 (keep the `abstain` tag and the design target), 5 (Telugu in v0.2
    after D6's reviewer) and 7 (the `--crisis` working-copy refusal, already built).
 6. PR 6's follow-up: pin M8's `REASONS` words to `HandoffReason` in the fixture guard (noah 5);
-   built on `m9/reason-pin`, PR *to fill*.
-7. `DRIVER_VERSION` stays `convo-driver.2` after the join lines gained `business_id`
-   (`m9/tag-latency`): bump it or not (the tag-latency builder left it to the lead).
+   built on `m9/reason-pin`, #108 (shesha 2026-12-09: the safety reasons' words stay pinned,
+   `isReason` stays in `widget/api/types.ts`).
+7. `DRIVER_VERSION` is `convo-driver.3` since the join lines gained `business_id`: bumped in
+   #109 (decided by shesha 2026-12-09), so nothing is left to decide here.
 8. **H2's deferred decisions** (its guide's §5, decided 2026-12-09; recorded here so they are not
    lost, nothing to decide now): a run-time cap for the bootstrap on large cells, decided in M10
    with real numbers; a session floor for the interval and its k, after the first live run (step
