@@ -23,11 +23,21 @@ produce, and a change to a response model that the widget has not followed fails
   it must *not* validate against the route's success model, so it cannot drift into a real case.
 - **Routes**: each file's `route` is a registered widget route, and each case's status is one it
   declares (`none` cases excepted).
+- **The widget's vocabularies** (m9/reason-pin): `PRIORITIES` in `src/widget/api/types.ts` equals
+  the values of `HandoffResponse.priority`'s enum. The parser refuses any other priority, so a new
+  one the widget has not learned would turn every hand-off that carries it into the unknown turn.
+  The widget has no words per reason; the codes it acts on by name (`ACTED_ON_REASONS`: `safety`
+  marks a hand-off urgent, `not_covered_language` adds a status line) must each be a
+  `HandoffResponse.reason` value, and no widget source compares a reason with a bare string
+  (zara's review: a renamed code would otherwise silently never match). They go through
+  `isReason`, whose code parameter TypeScript types by that list.
 
-The red proof (`test_the_guard_refuses`) runs the same check on broken copies of real cases.
+The red proofs (`test_the_guard_refuses_*`) run the same check on broken copies of real cases
+and sources.
 """
 
 import copy
+import enum
 import inspect
 import json
 import re
@@ -61,6 +71,11 @@ from vectapilot_api.widget.models import (
 
 API_ROOT: Final = Path(__file__).resolve().parents[2]
 FIXTURES: Final = API_ROOT.parent / "web" / "fixtures" / "widget"
+TYPES_TS: Final = API_ROOT.parent / "web" / "src" / "widget" / "api" / "types.ts"
+WIDGET_SOURCES: Final = (
+    API_ROOT.parent / "web" / "src" / "widget",
+    API_ROOT.parent / "web" / "src" / "app" / "widget",
+)
 
 # The fixtures this guard was written against (2026-11-25): a glob that finds fewer is a moved
 # folder or a deleted file, never a silent pass.
@@ -492,3 +507,132 @@ def test_the_guard_refuses_an_unknown_route() -> None:
     _, case = _case("handoffs:created")
     with pytest.raises(AssertionError):
         check_case("POST /v1/widget/handoff", case)
+
+
+# ── The widget's vocabularies (m9/reason-pin) ─────────────────────────────────────────────────
+
+VOCABULARIES: Final[dict[str, tuple[type[BaseModel], str]]] = {
+    "PRIORITIES": (HandoffResponse, "priority"),
+}
+"""Each list in the widget's `types.ts` and the API model field whose enum it must equal."""
+
+SUBSETS: Final[dict[str, tuple[type[BaseModel], str]]] = {
+    "ACTED_ON_REASONS": (HandoffResponse, "reason"),
+}
+"""Each list in the widget's `types.ts` whose every value must be one of the field's enum."""
+
+
+def enum_values(model: type[BaseModel], field: str) -> list[str]:
+    """The values of the enum `model.field` is typed with (the API's own, never retyped)."""
+    annotation = model.model_fields[field].annotation
+    assert isinstance(annotation, type) and issubclass(annotation, enum.Enum), annotation
+    return [str(member.value) for member in annotation]
+
+
+def ts_list(source: str, name: str) -> list[str]:
+    found = re.search(rf"export const {name} = \[([^\]]*)\] as const;", source)
+    assert found is not None, f"types.ts has no `export const {name} = [...] as const`"
+    return re.findall(r'"([^"]*)"', found.group(1))
+
+
+def check_vocabularies(types_source: str) -> None:
+    for name, (model, field) in VOCABULARIES.items():
+        assert sorted(ts_list(types_source, name)) == sorted(enum_values(model, field)), (
+            f"widget types.ts {name} != {model.__name__}.{field}"
+        )
+    for name, (model, field) in SUBSETS.items():
+        values = ts_list(types_source, name)
+        assert values, f"widget types.ts {name} is empty"
+        assert len(set(values)) == len(values), f"widget types.ts {name} repeats a value"
+        unknown = set(values) - set(enum_values(model, field))
+        assert not unknown, (
+            f"widget types.ts {name}: {sorted(unknown)} not in {model.__name__}.{field}"
+        )
+
+
+BARE_REASON_COMPARISON: Final = re.compile(
+    r"""\breason\s*[!=]==?\s*["'`]|["'`]\s*[!=]==?\s*[\w.?]*\breason\b"""
+)
+"""`reason === "x"` or `"x" !== notice.reason`: a code compared outside `isReason`."""
+
+
+def widget_sources() -> Iterator[Path]:
+    for root in WIDGET_SOURCES:
+        for path in sorted(root.rglob("*.ts*")):
+            if "tests" not in path.relative_to(root).parts and path.suffix in {".ts", ".tsx"}:
+                yield path
+
+
+def check_no_bare_reason(source: str, name: str) -> None:
+    found = BARE_REASON_COMPARISON.search(source)
+    assert found is None, f"{name} compares a reason with a bare string: use isReason ({found})"
+
+
+def test_the_widget_vocabularies_are_the_api_enums() -> None:
+    check_vocabularies(TYPES_TS.read_text(encoding="utf-8"))
+    # The parser reads the pinned list itself, never a copy of its own.
+    parse_ts = TYPES_TS.with_name("parse.ts").read_text(encoding="utf-8")
+    assert re.search(r'^import \{[^}]*\bPRIORITIES\b[^}]*\} from "\./types\.ts";', parse_ts, re.M)
+    assert not re.search(r"\bconst PRIORITIES\b", parse_ts), "parse.ts retypes PRIORITIES"
+
+
+def test_no_widget_source_compares_a_bare_reason() -> None:
+    sources = list(widget_sources())
+    # The files that act on a reason today and the list's own: fewer is a moved folder.
+    assert {path.name for path in sources} >= {"controller.ts", "view.ts", "types.ts"}
+    for path in sources:
+        check_no_bare_reason(path.read_text(encoding="utf-8"), path.name)
+
+
+BARE_REASON_BROKEN: Final[list[tuple[str, str, str, str]]] = [
+    (
+        "a bare safety check",
+        "core/controller.ts",
+        'isReason(reason, "safety")',
+        'reason === "safety"',
+    ),
+    (
+        "a bare language check, reversed",
+        "core/view.ts",
+        'isReason(notice.reason, "not_covered_language")',
+        '"not_covered_language" === notice.reason',
+    ),
+    ("a bare inequality", "core/controller.ts", 'isReason(reason, "safety")', "reason !== `x`"),
+]
+
+
+@pytest.mark.parametrize(
+    ("file", "old", "new"),
+    [row[1:] for row in BARE_REASON_BROKEN],
+    ids=[row[0] for row in BARE_REASON_BROKEN],
+)
+def test_the_guard_refuses_a_bare_reason(file: str, old: str, new: str) -> None:
+    source = (WIDGET_SOURCES[0] / file).read_text(encoding="utf-8")
+    check_no_bare_reason(source, file)
+    assert source.count(old) == 1, old
+    with pytest.raises(AssertionError):
+        check_no_bare_reason(source.replace(old, new), file)
+
+
+VOCABULARY_BROKEN: Final[list[tuple[str, str, str]]] = [
+    ("a missing priority", '"urgent", ', ""),
+    ("an extra priority", '"normal"] as const', '"normal", "low"] as const'),
+    ("a renamed priority", '"high"', '"elevated"'),
+    ("a renamed acted-on reason", '["safety", ', '["safety_flag", '),
+    ("an acted-on reason the API lacks", '"not_covered_language"]', '"not_covered_language", "x"]'),
+    ("a repeated acted-on reason", '"not_covered_language"]', '"not_covered_language", "safety"]'),
+    ("no acted-on reason", '["safety", "not_covered_language"]', "[]"),
+]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [row[1:] for row in VOCABULARY_BROKEN],
+    ids=[row[0] for row in VOCABULARY_BROKEN],
+)
+def test_the_guard_refuses_a_drifted_vocabulary(old: str, new: str) -> None:
+    source = TYPES_TS.read_text(encoding="utf-8")
+    check_vocabularies(source)
+    assert source.count(old) == 1, old
+    with pytest.raises(AssertionError):
+        check_vocabularies(source.replace(old, new))

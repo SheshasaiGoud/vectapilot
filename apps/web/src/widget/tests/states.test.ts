@@ -645,6 +645,35 @@ describe("S8, D11: honest hand-offs", () => {
     assert.equal(h.api.calls.filter((call) => call.path.includes("/actions/")).length, 0, "its token went with the session");
   });
 
+  // m9/reason-pin (zara's review, M13): the `safety` code alone makes the hand-off urgent, as a
+  // last line if a priority ever disagrees; the `other` row is the control (same body otherwise).
+  for (const [reason, urgent] of [["safety", true], ["other", false]] as const) {
+    test(`a '${reason}' hand-off at priority normal is ${urgent ? "urgent by its reason" : "not urgent"}`, async () => {
+      const reply = fixture("messages", "handoff-safety");
+      const body = reply.body as {
+        turn: { reason: string; priority: string; guidance: string[] };
+        handoff: { follow_up: boolean };
+      };
+      body.turn.reason = reason;
+      body.turn.priority = "normal";
+      body.turn.guidance = [];
+      body.handoff.follow_up = true;
+      const api = withSession()
+        .on(ROUTE.message, reply)
+        .always(ROUTE.status(HANDOFF_ID), fixture("handoff-status", "open"));
+      const h = await openWidget({ api, config: fixture("config", "sunrise-clinic-follow-ups") });
+      await h.say("Hello");
+      assert.equal(h.view().notice?.kind, "handoff");
+      assertHeading(h, urgent);
+      assert.deepEqual(h.view().notice?.followUp, {
+        text: urgent ? URGENT_FOLLOW_UP : HANDOFF_FOLLOW_UP,
+        lang: "en",
+      });
+      await h.timers.advance(5_000);
+      assert.equal(h.api.count(ROUTE.status(HANDOFF_ID)), urgent ? 0 : 1, "polling only when not urgent");
+    });
+  }
+
   test("not_covered_language: the guidance and the reason, in the UI's language", async () => {
     const h = await handoff("handoff-not-covered");
     assertGuidanceFirst(h);

@@ -482,7 +482,11 @@ and refused for health types). Each keeps its conditions below for the milestone
   - **The roadmap's "caching, model routing"**: under D10 (a) and D12 (a) M9 delivers the cache
     store built and off, and static per-operation routing measured by alias; switching either on
     moves out of M9. The public card says "Traces, latency and cost reports, caching, model
-    routing" (question 8, decided; sofia 15).
+    routing" (question 8, decided; sofia 15). **Decided by shesha (2026-12-09), PR 9:** at
+    close-out the card reads "Traces, latency and cost reports, staff metrics,
+    a response cache built and off", with the pending note "H1, PR 8a, scenarios and live
+    runs pending" (H2 merged in #107, 2026-12-09), since per-intent routing went to 8d and
+    the cache is off; reverting to question 8's wording is one line in `roadmap.ts`.
 
 ## Facts this plan relies on (checked 2026-12-01 on `m9/plan` at 74adf82)
 - **Trace ids.** `retrieval/search.py:437` (`new_trace_id`, W3C, never all zeros);
@@ -1760,6 +1764,14 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
     **Follow-ups:** (1) pin M8's hand-off-reason words (`REASONS` in `core/words.ts`) to
     `HandoffReason` in the fixture guard (noah 5); (2) M10: one per-business `RetentionFor` on
     `app.state`, read by both the trace writer and this route (e).
+    Follow-up (1) done on `m9/reason-pin`: `HANDOFF_REASONS` in `src/staff/api/types.ts` types
+    `REASONS` and is pinned to `QueueItem.reason`'s `HandoffReason` in the staff guard (red proofs:
+    a missing, an extra and a renamed reason); the widget's `PRIORITIES`, equal but unpinned, is
+    pinned the same way in the widget guard, and the two codes the widget acts on by name
+    (`ACTED_ON_REASONS`, compared only through `isReason`) must be `HandoffReason` values, with no
+    bare reason comparison in its sources (zara's review). shesha decided on 2026-12-09 to keep
+    the unit test that pins the six safety reasons' staff words, and `isReason` beside the pinned
+    list in `widget/api/types.ts`.
   - **The lead's run (2026-12-08, at 36aa8fe + this branch):** the first full `RUN_INTEGRATION=1`
     errored in `tests/canary/test_staff_metrics_routes.py`'s setup (an interval bound as a string,
     which asyncpg refuses; the file had never run against Postgres). Fixed in the test (a
@@ -2036,6 +2048,9 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
 5. **Explain-backs** (H1, H2, O3, O4, O9, O10), the M9 study PDF and the quiz.
 - **Done when** "How we will know M9 worked" holds for the core, ADR 0020 is accepted and built,
   and the site shows M9 with its pending note (PR 8a and live runs).
+- **Runbook and note (2026-12-08, maya):** shesha's ordered steps with commands, signals and what
+  to record are in [`m9-close-out.md`](m9-close-out.md); the note's skeleton is
+  `docs/notes/m9-what-i-measured.md`. Nothing in either is a result.
 
 ## Review notes (2026-12-01)
 ### Round 1: maya's reconciliation of noah's and diego's targets
