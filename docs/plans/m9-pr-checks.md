@@ -1726,6 +1726,12 @@ and `ci.yml` change (sofia 13). **MCP:** after migration M9-a, `make mcp-test-in
     **Follow-ups:** (1) pin M8's hand-off-reason words (`REASONS` in `core/words.ts`) to
     `HandoffReason` in the fixture guard (noah 5); (2) M10: one per-business `RetentionFor` on
     `app.state`, read by both the trace writer and this route (e).
+    Follow-up (1) done on `m9/reason-pin`: `HANDOFF_REASONS` in `src/staff/api/types.ts` types
+    `REASONS` and is pinned to `QueueItem.reason`'s `HandoffReason` in the staff guard (red proofs:
+    a missing, an extra and a renamed reason); the widget's `PRIORITIES`, equal but unpinned, is
+    pinned the same way in the widget guard, and the two codes the widget acts on by name
+    (`ACTED_ON_REASONS`, compared only through `isReason`) must be `HandoffReason` values, with no
+    bare reason comparison in its sources (zara's review).
   - **The lead's run (2026-12-08, at 36aa8fe + this branch):** the first full `RUN_INTEGRATION=1`
     errored in `tests/canary/test_staff_metrics_routes.py`'s setup (an interval bound as a string,
     which asyncpg refuses; the file had never run against Postgres). Fixed in the test (a

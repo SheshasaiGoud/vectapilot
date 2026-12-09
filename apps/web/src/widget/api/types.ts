@@ -19,7 +19,24 @@
  * Every string in these bodies is untrusted text: rendered as React text, never as HTML (S9).
  */
 
-export type Priority = "urgent" | "high" | "normal";
+/** The hand-off priorities (`intents.policy.Priority`, the type of `agent.responses.
+ * HandoffResponse.priority`; the widget fixture guard checks they are equal, m9/reason-pin).
+ * The parser refuses any other value, so a new priority unpinned here would turn every hand-off
+ * that carries it into the unknown turn. */
+export const PRIORITIES = ["urgent", "high", "normal"] as const;
+export type Priority = (typeof PRIORITIES)[number];
+
+/** The hand-off reasons the widget acts on by name (each one an `agent.responses.HandoffReason`
+ * value; the widget fixture guard checks it, m9/reason-pin). A reason is compared only through
+ * `isReason`, never as a bare string (the guard refuses one), so a renamed code fails the type
+ * check here or the guard there instead of silently never matching. */
+export const ACTED_ON_REASONS = ["safety", "not_covered_language"] as const;
+export type ActedOnReason = (typeof ACTED_ON_REASONS)[number];
+
+/** `reason` (any code the API sent, kept a plain string) is the acted-on `code`. */
+export function isReason(reason: string | null, code: ActedOnReason): boolean {
+  return reason === code;
+}
 
 export interface WidgetTexts {
   language: string;
@@ -105,6 +122,8 @@ export interface ConfirmationTurn {
 export interface HandoffTurn {
   kind: "handoff";
   trace_id: string;
+  /** `HandoffReason`'s value, kept a plain code: one the widget does not know is still a
+   * hand-off. Compared only through `isReason`. */
   reason: string;
   priority: Priority;
   intent: string | null;

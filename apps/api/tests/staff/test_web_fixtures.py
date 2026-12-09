@@ -58,7 +58,9 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   `core/validate.ts` with the same files, so dashboard → fixture → API is one chain.
 - **The dashboard's vocabularies** (zara's and noah's PR 5 reviews): each `export const X = [...]
   as const` list in `src/staff/api/types.ts` equals the values of the enum the API's model field
-  uses (the metrics page's `METRICS_WINDOWS` included, M9 PR 6), `METRICS_KIND_SOURCES` is
+  uses (the metrics page's `METRICS_WINDOWS` included, M9 PR 6; `HANDOFF_REASONS` is
+  `QueueItem.reason`'s `HandoffReason`, m9/reason-pin: `core/words.ts` is typed by it, so a new
+  reason cannot show as "Reason code: x" unnoticed), `METRICS_KIND_SOURCES` is
   `opsreport.traffic.KindSource` itself, in its order (a `Literal` the response's codes are not
   typed with, so nothing else pinned it: PR 3 added `turn` and the page fell back to a code), and
   `REPLY_MAX` / `VALUE_MAX` in
@@ -1233,6 +1235,7 @@ def max_length(model: type[BaseModel], field: str) -> int:
 
 VOCABULARIES: Final[dict[str, tuple[type[BaseModel], str]]] = {
     "PRIORITIES": (QueueItem, "priority"),
+    "HANDOFF_REASONS": (QueueItem, "reason"),
     "HANDOFF_STATUSES": (QueueItem, "status"),
     "ORIGINS": (QueueItem, "origin"),
     "LABELS": (ResolveRequest, "label"),
@@ -1295,6 +1298,14 @@ VOCABULARY_BROKEN: Final[list[tuple[str, str, str, str]]] = [
     ("a renamed label", "types", '"not_needed"', '"not-needed"'),
     ("an extra label", "types", '"unsure"]', '"unsure", "partly"]'),
     ("a missing priority", "types", '"urgent", ', ""),
+    ("a missing handoff reason", "types", '  "budget",\n', ""),
+    (
+        "an extra handoff reason",
+        "types",
+        '"not_covered_language",\n] as const',
+        '"not_covered_language",\n  "new_reason",\n] as const',
+    ),
+    ("a renamed handoff reason", "types", '"step_cap"', '"step_limit"'),
     ("an extra handoff status", "types", '"resolved"]', '"resolved", "closed"]'),
     ("a renamed origin", "types", '"button"', '"press"'),
     ("an extra role", "types", '"admin"]', '"admin", "owner"]'),
