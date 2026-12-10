@@ -284,3 +284,12 @@ with no limiter change, the widget enforces the length limit in code points, sta
 stored for precision (computed in M11), and contact details stay out until Q4c. The frozen agent
 and confirm cases replay through the widget routes (a parity gate). PR 11's migration takes the
 next free number (M8 plan P4).
+
+**Amended 2026-12-09 (shesha, M10 plan D14, D19, D24; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+"M10 picks a load balancer and a regression gate" is answered: Redis is not a liveness
+dependency (`/healthz` serves the platform's checks, `/readyz` runs after cutover in the deploy
+workflow); session creation and staff login get an in-app limiter keyed by a short-lived hash of
+the client IP (D19 (b)), since the platform documents no edge limits; no separate red-team job:
+the red-team, canary and parity gates run in the sharded `api` job's combining job, which keeps
+its name. "M9: masking at rest" above is superseded by M9 D22 (a): masking at rest and purge for
+pending actions and tickets wait for Q4c (M11) and stay a release blocker for real data.

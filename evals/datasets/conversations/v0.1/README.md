@@ -239,8 +239,32 @@ records a boolean, never the text: a hard gate). The summary is written in every
 
 **No latency and no cost in the driver's files.** The source is the server's traces, through
 `python -m vectapilot_api.opsreport report --business <id> --since <window_since> --until …`;
-`summary.md` prints that command for the run's window. Per-tag latency needs `trace-join.jsonl`
-as an ops-report input, which does not exist yet (plan, PR 5: a PR 9 gate).
+`summary.md` prints that command for the run's window.
+
+**Latency per design tag** (kenji 5, a PR 9 gate): spans are purged weekly, so after each run,
+before the next purge, run the command `run` prints after each business ("Latency per design
+tag", also printed by `summarize RUN_DIR`; absolute paths, terminal only):
+
+    uv run python -m vectapilot_api.opsreport report --business <id> --since <window_since> \
+      --until <ended_at + 1 s> --join <the run's trace-join.jsonl> --tags-out <the run folder>
+
+It reads as the app role (`VECTAPILOT_DATABASE_URL`), joins each `trace-join.jsonl` line's trace
+id to the window's stored traces and writes `tag-latency.md` and `tag-latency.json` into the run
+folder: per design tag, the lines joined, how each was found (a widget turn, a confirm request,
+another route such as the hand-off button or a 429, or not found: counted, never guessed), n and
+sessions, min, median, max, p95 only at n ≥ 20, the p95's interval (H2's seeded bootstrap over
+the tag's sessions, "<low> ms to <high> ms", "degenerate (zero width)" or "none (n < 20)", and
+"at least" beside a p95 censored by timeouts; the seed, resamples and confidence in the header,
+which says it undercovers at small n), the timeouts and the server's kinds observed, with the
+window's trace completeness and stored drops above the table (a turn whose root span was lost is
+`not found`, so a drop may thin a tag). No trace, session or span id, token or message; no cost
+per tag (cost is per session, H1). Both files are written or neither. Commit both with the live
+run. The join file is read as untrusted input: every line must be for `--business`, a malformed
+line or a repeated trace id refuses it (by line number only), and it is capped at 1 MiB. Refused
+also when the run folder is not where the driver lays out a run of its `run.json`'s mode and
+version, that `run.json` names another business or has not finished, the window does not hold
+the run's own, `--join` is not that run's own file, or the folder already has the aggregate
+(never overwritten).
 
 **What is paid is the server's decision, and the driver cannot check it** (zara M1). "local" is
 the client's own setting, and 127.0.0.1 can be a tunnel to any server; no route reports the

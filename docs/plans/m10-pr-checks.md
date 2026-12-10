@@ -1,0 +1,2142 @@
+# M10 — acceptance checks per PR
+
+> **Status: planned 2026-12-09, decided 2026-12-09 by shesha (D1–D36 each as recommended, with
+> its recommended sub-choices; D1 (a) on the plan's conditions; D31's hosting ceiling left to
+> shesha's separate billing account and not recorded here; Q4b and Q4c moved to M11; the other
+> open questions stay open: "Decided 2026-12-09 (shesha)" below).**
+> Drafted by maya on `m10/plan` (from `main` at a2ba2bd) in lean mode, from four read-only inputs
+> of 2026-12-09 ("Review notes", round 1): a sweep of every M10 commitment and deferral in the
+> repository, sofia-frontend's deploy targets, noah-evals' CI eval-gate targets and
+> diego-backend's production-readiness targets. Round 2, the same day: read-only reviews by
+> zara-safety, leo-agents, noah-evals and sofia-frontend, applied or rejected with a reason
+> ("Review notes"). Round 3, the same day: read-only reviews by ananya-rag (retrieval and
+> ingestion on a deployed stack) and kenji-ml (H1, H2, D23), applied or rejected with a reason.
+> Reviewed by zara-safety, leo-agents, noah-evals, sofia-frontend, ananya-rag and kenji-ml.
+> [ADR 0021](../adr/0021-deploy-and-ci-evals.md) is accepted (2026-12-09).
+> M1–M9's live runs and shesha's H1s are pending. M9 is code complete except H1 and PR 8a
+> (`docs/plans/m9-close-out.md`). The `ci/api-shards` change (the `api` job in 4 shards plus a
+> combining job, decided by shesha 2026-12-09) is in flight and has no commit yet; this plan fits
+> the layout as described, not as built.
+
+"PR 0–17" and "PR A" are plan step numbers, not GitHub pull-request numbers. Each PR copies its
+section into its own acceptance check. Tags: **[Dn]** = follows decision Dn as decided ·
+**[proposal]** = routine, applied unless its PR's review or shesha changes it · **[carried]** =
+from the named earlier plan, ADR or business-context section · **[quote]** = a price, limit or
+behaviour quoted from the named URL on the named date, not measured by us · **[to verify]** =
+not read yet; read on the day before it is relied on (rule 7). No number in this file is a
+result (rule 3); arithmetic is labelled as arithmetic.
+
+## What M10 delivers (as decided 2026-12-09)
+The roadmap's "Deploy + CI evals: one-command deploy and a regression gate"
+(`apps/web/src/data/roadmap.ts`; owners sofia-frontend and noah-evals), in three tracks.
+
+**Track 1 — the CI regression gate, all $0** [D21–D26]:
+1. A sharded `api` job whose gates run once, in the combining job: canary, red-team and parity
+   over every shard's JUnit report ("suite ran as listed"), coverage over the combined
+   `.coverage` data. It fails closed when a shard is missing, skipped or ran a test twice
+   (PR A, in flight; one script owns the completeness check, PR A's or PR 2's).
+2. A versioned thresholds file with a source on every entry, ratchets for the $0 suites, and a
+   check that refuses a loosened threshold, in the file or in a gate script's constants, without
+   a dated decision (PR 1).
+3. Committed live runs re-scored on every PR, and a "live eval needed" notice when a path that
+   run measured changes after it (a path map per dataset; PR 3).
+4. A release check with two levels: `demo` (M10's synthetic deploy: the $0 tier only) and
+   `pilot` (M11's go-live: every hard gate measured from its named source, not stale, nothing
+   pending, and shesha's review of the safety cases). At M10's close `pilot` reads "no
+   baseline" and is blocked: that is the honest state (PR 4).
+
+**Track 2 — production readiness of the API** [D3, D9–D20]:
+5. A `staging` environment beside `production`, both refused by every local-only path, with
+   the production refusals extended to both; staging is $0 by construction (fake providers
+   required, the paid opt-in refused) and production refuses any enabled tool (PR 5, D34).
+6. Hardening owed "before" or "at the latest" in M10: the SCRAM verifier, image digests, Redis
+   TLS and ACL, explicit pools, `statement_timeout` (PR 6).
+7. A database preflight and a startup schema check, so a deploy against the wrong Postgres,
+   pgvector, locale or roles fails before traffic moves (PR 7).
+8. Owner operations that work on a deployed stack: register a business, load its knowledge
+   base, onboard staff, purge, each with an audit row, run from shesha's machine or as one-off
+   tasks per D11 (PR 8, PR 11).
+9. Separate origins for the widget and the staff dashboard (ADR 0019's hard M10 requirement;
+   two apps per environment under D1 (a)) and a staff idle timeout (PR 9).
+10. Spend and write controls built and off: per-business budgets from configuration, a
+    budgeted embedder, a per-business paid-calls switch and a per-business tool-writes switch
+    (PR 10).
+
+**Track 3 — one-command deploy** [D1, D2, D4–D8, D20, D35]:
+11. One deploy image (code, configuration and UI builds) built by CI on every PR, pushed by
+    commit SHA on `main`, deployed by digest; the deploy workflow never builds, and production
+    promotes the digest staging smoke-tested (PR 13, PR 14).
+12. `make deploy ENV=staging|production`, `make deploy-plan` (repository-only checks, the
+    agent-safe dry run) and `make rollback`, wrapping a GitHub Actions workflow that runs only
+    from `main` and refuses any SHA not green there (PR 14), a $0 smoke run against the
+    deployed stack (PR 15) and a runbook (PR 16). Agents never start, approve or rerun it (D35).
+13. One staging stack in an India region, synthetic businesses, fake providers, $0 of model
+    money, running only while shesha uses it, deployed for the first time by shesha (PR 17).
+
+**Not in M10** (each with its reason in the ledger below): any paid model call in CI or on a
+server; a paid provider on staging (refused at startup, PR 5); a provider key in GitHub; real
+customer data (Q4c); a production stack serving answers; tools against the sandbox on
+production (D34); the router on a deployed stack (the image carries no pinned router artifact;
+ledger L6); the MCP server on a deployed stack (not in the image; ADR 0019 decision 9 stands);
+a second region (Q4b); an LLM judge; an OTLP exporter, `traceresponse` or an external error
+tracker; prompt caching; the response cache switched on; client-side latency; a custom domain
+(recommended for M11).
+
+## How we will know M10 worked (PR 17)
+**At $0 (CI, `make deploy-plan`, the staging stack; every item is a test, a recorded count or a
+dated log line):**
+- **Sharded gates fail closed:** dropping one shard's report, duplicating a test id, skipping a
+  shard (`if:` false), skipping a canary test or a missing eval-gate verdict each turns the
+  combining job red (red proofs on PR A and PR 2). Two consecutive green full runs before any
+  required-check change (none under D24 (a): the combining job keeps the required name).
+- **Thresholds cannot loosen quietly:** a loosened entry without a dated decision, an entry
+  without a source, a percentage instead of a fraction or a count, a ratchet moving the wrong
+  way, and a lowered or widened gate constant (`MIN_PERCENT`, an added `STANDIN_MISSES` entry, a
+  new pending reason) each fail (PR 1). Every Tier 1 entry reads `no_baseline`.
+- **Re-scoring is byte-identical:** each committed live run folder re-summarizes to the same
+  `summary.*`; a mutated stored value fails (fixture run folder, PR 3). Today there are 0
+  committed live runs, and the gate says so.
+- **Deployed environments refuse what local allows:** a table-driven test shows `staging` and
+  `production` absent from every local-only allowlist, except the one named exception
+  (`SANDBOX_RESET_ENVIRONMENTS`, D11); no `"production"` literal outside `config.py`; the eval
+  and driver deny-lists are allowlists; staging refuses a paid provider and the paid opt-in;
+  production refuses an enabled tool (PR 5).
+- **The deploy refuses** (PR 14 red proofs): a workflow run from any ref but `main`, a SHA not
+  on `main`, a required check that is red, missing, or not from `ci.yml`'s push run on `main`, a
+  failed eval gate, a normal deploy whose database revision is not in the image's history, a
+  rollback across a migration not marked "safe with the previous release", production with a
+  digest that has not passed staging's smoke run, any `--live` flag. `make deploy-plan` checks
+  the repository side of the same table (no network, no credentials).
+- **Isolation (hard gate, unchanged):** the canary suite covers every new table (`owner_audit`,
+  any purge-role grant), and the smoke run's cross-business probe gets a refusal from the
+  deployed stack. Zero leaks.
+- **The deployed stack is what CI tested:** the digest deployed equals the one CI pushed for
+  that SHA on `main`; the preflight's lines (server major, installed pgvector version, the
+  text-search probe and the recorded locale fields, role attributes including the owner's
+  `rolbypassrls`, FORCE on every `business_id` table, the database marker) are recorded for
+  staging, and a `local` command pointed at staging's database refuses (PR 5's marker).
+- **Recovery is measured, not claimed:** one rollback drill (deploy N+1 with an expand-only
+  migration, then roll back to N) and one restore drill (point-in-time recovery to a new node) on
+  staging, each timed and recorded with its date, commit and platform (D20). These are plumbing
+  measurements on one platform, labelled so.
+- **The smoke run on staging** (PR 15): `/healthz`, `/readyz`, the widget and staff headers
+  (CSP, `frame-ancestors`, COOP, `Cache-Control: no-store`), widget and staff origins that
+  differ in host, staff routes answering 404 on the widget host, authenticated responses not
+  served from the platform's CDN cache, a cross-business refusal, and one frozen red-flag message
+  per sample business giving an urgent hand-off. Until M7's H1 lands it passes **because the
+  screen fails closed**, and its output says so.
+
+**Not measured in M10, and said so wherever M10 is described:** model quality, latency of real
+answers, cost per conversation (the staging stack makes no paid call), safety recall on the
+frozen set (113 of 139 red-team cases are pending M7's H1: noah's $0 count, 2026-12-09), zero
+unconfirmed writes on a deployed stack (tools and confirm are unreachable on staging: both
+sample businesses are health types and the router is off, so every turn hands off as
+`safety_floor_off` before any tool), and anything about real users. Also not measured
+(round 3):
+- **Retrieval on a deployed stack** (ananya m5): the knowledge base is ingested on staging but
+  never read (every turn hands off first); PR 7's text-search probe is the only text-search
+  check on the target. Exact-search latency exists only from local Docker (ADR 0008,
+  2026-11-02); its revisit trigger (p95 above 300 ms, or more than 10,000 chunks per business)
+  is unmeasured on the target hardware, and on a shared cluster the total chunk count may
+  matter as well as the count per business (the vector search scans `chunks` sequentially).
+  `evalrun latency` stays refused on staging (PR 5).
+- **Per-business verdicts at the datasets' minimum sizes** (kenji M7, arithmetic from the
+  manifests' minimums, "about" because splits are by unit): `RATE_MIN_N` is 10 per business
+  (`evalrun/report.py`), but the test split per business is about 4–5 for support_qa (15 × 30 %),
+  about 7–8 for tool_calls and 6 documents for doc_extraction, so every per-business target
+  reads "no verdict". About 34 questions per business would give support_qa test n = 10.
+  "Shown at 95 %" with every item passing needs n/(n+z²) ≥ target: n ≥ 35 for a 90 % target,
+  n ≥ 73 for 95 %. Ledger N1 and open question 9.
+
+**§6's metrics in M10** (the note repeats this table; "no" means no number is reported):
+
+| §6 metric | Measured in M10 | What M10 adds | What blocks it | First milestone |
+|---|---|---|---|---|
+| Cross-business leaks (gate) | yes, canary suite ($0), new tables included, plus a probe on staging | the probe | — | M2, extended |
+| Safety-escalation recall (gate) | not shown: the G, H and J hard cases wait on M7 H1 (the count from the gate's output at the close-out commit); `pilot` requires them run | the release check's `pilot` rule and its source table (PR 4) | M7 H1, M5 H1 (the real loop), shesha's review of the cases (D21) | M7 (CI), M11 (live) |
+| Web-chat latency p95 < 6 s | no (staging hands off at $0) | a deployed stack to measure on | H1s, router, a paid key on a server (D4) | M11 |
+| Cost per conversation < $0.02 | no | budgets and a kill switch, built off | as above | M11 |
+| Everything else in §6 | no | none | as M9's table | as M9's table |
+
+- shesha's H1 and explain-backs, the M10 study PDF.
+
+## Rules R1–R14 (decided with this plan, 2026-12-09; tests in PR 1–16 pin them)
+- **R1 — No provider key in GitHub, CI or the repository, ever.** CI evals use fake providers.
+  GitHub [quote, https://docs.github.com/en/actions/reference/security/secure-use, read
+  2026-12-09, noah]: "Any user with write access to your repository has read access to all
+  secrets configured in your repository." Agents push branches, so a key in Actions secrets would
+  break ADR 0007. No workflow uses `pull_request_target`, or `workflow_run` with secrets (a
+  static test, PR 14); fork pull requests need approval (shesha's setting).
+- **R2 — Agents never deploy anything, never approve or rerun a deployment, never read a
+  platform secret, never start a paid call.** They may write the workflow, image stage, Makefile
+  targets, `deploy-plan`, scripts, tests and docs, and run `make deploy-plan` (repository-only:
+  no network, no credentials). Agents run `gh` with shesha's login, so a required reviewer is
+  not a control against an agent: the controls are D35's (deny rules in Claude Code's
+  permissions, a `main`-only Environment, later a separate agent token). Platform command-line
+  tools (`doctl`, `gcloud`, `aws`) are never logged in on a machine or shell where agents run.
+- **R3 — One digest from CI to staging to production.** Built by `ci.yml` (the deploy target
+  on every PR; pushed, tagged by commit SHA, on `main` only); the deploy workflow resolves that
+  digest and never builds; production promotes the digest staging smoke-tested; never built on
+  the laptop (the disk, sofia risk 12).
+- **R4 — Migrations are forward-only and expand/contract.** Each migration PR states "safe with
+  the previous release: yes/no", covering the shape of `pending_actions.arguments` and any
+  `tools.json` change too (an action proposed under release N may be confirmed under N+1); a
+  "no" needs a two-step release. Never `alembic downgrade` on a deployed database (0012's
+  downgrade drops the trace store). A rollback runs the release task in rollback mode (PR 14).
+- **R5 — On deployed environments, the owner URL lives only in the release task and in owner
+  commands** (D11). The API refuses to start if `VECTAPILOT_MIGRATION_DATABASE_URL` is in its
+  environment (diego: platforms often inject a database URL into every service). The release
+  task gets both the owner and the app URL as job-scoped variables (`db_provision.py:39-51`
+  reads both); services get the app URL only, and the managed database is never bound to a
+  service (a DigitalOcean binding injects "the public connection string": sofia's quote). The
+  existing per-connection role check (`db.py:79-93`, `:243-262`: no superuser, BYPASSRLS or
+  table-owning role) is the runtime backstop. CI's `api` job keeps its job-level owner URL.
+- **R6 — Deployed environments are named in one set.** `DEPLOYED_ENVIRONMENTS = {"staging",
+  "production"}`; no `== "production"` outside `config.py`; every local-only path stays an
+  allowlist.
+- **R7 — Refusals name settings, never values** (house rule, carried from M7 and M8).
+- **R8 — Dry-run numbers never feed a threshold** (ADR 0013): fake-embedder and canned-answer
+  numbers test plumbing only.
+- **R9 — A threshold loosens only with a dated decision entry**, checked against the base
+  commit; the human merge is still the real control. The gate scripts, their constants and the
+  thresholds file are under the pull request's own control, so the job summary prints "gate
+  files changed" with the list, and a CODEOWNERS entry marks them [proposal].
+- **R10 — M3's window holds.** No change to `gateway/models.toml`, `PROMPT_VERSION`,
+  `answer/prompt.py`, the gateway's code or output path, `/v1/answer`; no `make reset-db` or
+  volume prune; new code stays outside `evalrun`, `evalset` and the other fenced paths (M9 O6).
+- **R11 — Synthetic data only on every deployed stack** until Q4c is answered and M9 D22's
+  release blocker (masking at rest for pending actions and tickets) is cleared. Staging is
+  public, so this is a rule for us, not a guarantee: anyone may type real personal data into its
+  widget. Hence staging shows a "demo: do not enter personal information" banner, runs only
+  while shesha uses it, has its hand-offs and extractions purged after each demo or drill
+  (ananya m4: the admin upload route is reachable on staging), and refuses `staff
+  export-candidates` (D5, D11).
+- **R12 — Every new table** has `business_id` first in its keys, FORCE RLS, least grants and a
+  canary entry (ADR 0004, 0009).
+- **R13 — Say which tier a claim comes from.** Gate output, the deploy summary and the site say
+  "$0 tier; no live baseline" while that is true; a hand-off-only demo says it hands off.
+- **R14 — Settings and accounts are shesha's** (CLAUDE.md rule 1): required checks, GitHub
+  Environments, reviewers, cloud accounts, billing, DNS, secrets.
+
+## Facts this plan relies on (checked 2026-12-09 on `m10/plan` at a2ba2bd)
+**Code (read by diego and sofia; spot-checked by maya):**
+- `Environment = Literal["local", "test", "ci", "production"]` (`config.py:19`): no `staging`.
+  Production refuses `llm_provider = fake` (`config.py:579`) and `embeddings_provider = fake`
+  (`:684`), so a production-valued stack cannot run at $0. `== "production"` appears at
+  `config.py:579`, `:621`, `:684`, `:802` and as a deny-list in `evalrun/harness.py:865`,
+  `evalrun/cli.py:900`, `intenteval/harness.py:192`. `api_allow_paid_llm` (`config.py:223`,
+  default false) is the API's startup opt-in to any paid provider: `create_app` refuses a
+  provider other than the fake while it is false. Nothing today *requires* fake on any
+  environment.
+- Production requires an https `public_origin` (`config.py:622`); one `public_origin` exists
+  today, but separate staff and widget origins are a hard M10 requirement (ADR 0019 "Revisit
+  when", D12 (b)).
+- No production path registers a business or loads a knowledge base: `/v1/kb/documents` and
+  `/v1/kb/reindex` are header routes (refused outside local, test and ci); the only `INSERT INTO
+  businesses` are the sandbox reset and the eval harness (diego).
+- The staff CLI (`staff/cli.py:80`), the trace purge (`trace/purge.py:42`), the extraction purge
+  and the sandbox (`tools/sandbox.py:46`, `SANDBOX_ENVIRONMENTS`) accept only local, test and ci;
+  `tooleval` reuses `SANDBOX_ENVIRONMENTS` (`tooleval/harness.py:61,177`). `opsreport` has no
+  environment gate (it refuses an owner URL only). The MCP server refuses any environment
+  outside `HEADER_ENVIRONMENTS` and a default one (`packages/mcp_server/src/vectapilot_mcp/startup.py:83-88`)
+  (leo).
+- **Tools** (leo): the sandbox is the only tool backend; every write goes to `sandbox_bookings`
+  and `sandbox_tickets`; "future" is measured against a frozen `sandbox_date`, never the clock
+  (`tools/spec.py:18-21`); `ToolsConfig` refuses `synthetic: false` (`tools/config.py:190-195`).
+  A business without `tools.json` hands off as `not_configured` before W11 or the router
+  (`agent/service.py:257`). Confirm idempotency lives in Postgres (row lock, `UNIQUE
+  (business_id, action_id)`), so it holds across instances. `action_lifetime_seconds` defaults
+  to 900 (`config.py:284`).
+- **Login links** (zara): only the SHA-256 of a token is stored (`auth/tokens.py`), so a hash
+  in a log or task argument is not a credential.
+- **Limits** (zara): `session_limit_business_per_minute = 60` per business (`config.py:428`,
+  a placeholder) is the only brake on session creation; red-flag messages skip the limiter (the
+  `widget/messages.py` docstring); the limits and the budget are placeholders
+  (`config.py:374-389`). The log-masking probe warns when H2 is a stub (`log.py:64-67`).
+- While the guard self-test reports `MATCHER_UNAVAILABLE` (M7 H1 pending), `create_app` only
+  logs a warning; every guarded message hands off.
+- `db_provision.py` still sends `ALTER ROLE … PASSWORD %L` (the SCRAM verifier owed "before
+  M10", m2-pr-checks.md:56). `infra/compose.yaml` uses tags (`pgvector/pgvector:pg18`,
+  `redis:8-alpine`), not digests (owed "at the latest" with M10's hardening).
+- SQLAlchemy defaults are implicit: `pool_size=5`, `max_overflow=10`, `timeout=30.0` (SQLAlchemy
+  2.1.4 `pool/impl.py:75-77`); the trace writer adds one connection, so up to 16 app-role
+  connections per process (arithmetic). redis-py 8.1.0 defaults to `max_connections or 100`.
+  No `statement_timeout` for the app role (M9 D19 (b) left it to M10).
+- uvicorn 0.54.0 defaults: `proxy_headers=True`, `forwarded_allow_ips` `"127.0.0.1,::1"`,
+  `timeout_graceful_shutdown=None`. The app never reads the client IP today, so IP limits need
+  either the platform's edge or an in-app limiter (D19). FastAPI's `/docs` and `/openapi.json`
+  are on.
+- The 60 s router-plus-turn bound assumes common proxy idle timeouts; "M10 picks the real proxy,
+  revisit then" (`config.py:30-32`). A `rag` route under `agent_router = on` can take about
+  151 s on `/v1/agent` (that docstring's arithmetic), but `/v1/agent` is a header route that
+  deployed stacks refuse (`business.py:24,38`); the deployed customer route is
+  `/v1/widget/messages`, bounded by `widget_turn_bound_seconds` (default 60, at most 120,
+  `config.py:447`) (sofia).
+- The limiter uses Lua (`register_script`, EVALSHA); the cache store's startup check calls
+  `CONFIG GET maxmemory*`. Budget counters live in Redis: "a Redis recreate zeroes every counter
+  and the day's budget" (`guards/limits.py`). The daily budget is one value applied to each
+  business (`guard_budget_usd_per_business_per_day`, `config.py:384`).
+- On a deployed stack, `/v1/answer` and `/v1/kb/search` are header routes and refused
+  (`answer/router.py:87`, `retrieval/router.py:149`); the widget's `rag` answers under
+  `agent_router = on` already use a guarded `AnswerService` with a `BudgetedGateway` (the
+  `create_app` docstring) (zara).
+- Under FORCE RLS a non-superuser owner without BYPASSRLS backfills only the visible business
+  and skips the rest silently (`tests/test_migrations.py:473-510`). Locally and in CI the owner is
+  the bootstrap superuser (ADR 0009 "Limit").
+- The image (`apps/api/Dockerfile`) has neither the UI build nor the configuration folders
+  (`data/sandbox`, `data/extraction`, `data/safety`, `data/widget`, the sample manifests);
+  compose bind-mounts them.
+- CI today: four required jobs (`api (lint, types, tests)`, `api image (docker build)`, `web
+  (lint, build)`, `mcp (lint, types, tests)`); `web e2e` is not required. The `api` job runs
+  three gates over one `$RUNNER_TEMP/pytest.xml` (canary, red-team, parity) and the coverage gate
+  over `.coverage`; `tests/test_redteam_gate.py:585` and `tests/test_parity_gate.py:586` pin
+  text in `ci.yml`. The `api image` job builds the `apps/api` context and never pushes.
+  `concurrency` is `ci-${{ github.ref }}` with `cancel-in-progress: true` (`ci.yml:15-17`), so a
+  quick second merge cancels the first `main` run. No workflow uses `upload-artifact` or
+  `download-artifact` yet. `ci.yml` runs on `pull_request` with `contents: read`.
+- The image's `.dockerignore` is `apps/api/.dockerignore`; a build from the repository root
+  would not use it (zara).
+- **Added in round 3 (ananya, kenji; spot-checked by maya):**
+  - Every environment refusal (staff CLI `STAFF_CLI_ENVIRONMENTS`, `staff/cli.py:80`; the
+    purges; the sandbox reset; `evalrun`, `--fresh` included, `evalrun/harness.py:865`) keys on
+    `Settings.environment`, which comes from the caller's `VECTAPILOT_ENVIRONMENT` or `.env`
+    (`config.py:189`, `env_file=".env"`), never from the database it connects to (ananya B1).
+  - Search raises `ReindexRequired` when the stored and query model ids differ
+    (`embeddings/guard.py`, `require_one_model`); the widget catches it and hands off, never a
+    5xx (`widget/messages.py`), so a model mismatch on a deployed stack is safe but silent
+    (ananya M4). Ingestion is idempotent (`kb/service.py` docstring).
+  - The text-search configs come from `ingestion/language_map.py` (`TEXT_SEARCH_CONFIGS` plus
+    `FALLBACK_CONFIG = "simple"`); `tsv` is computed when a chunk is written, questions are
+    parsed at query time (`retrieval/text.py`) (ananya m1, m2).
+  - The admin upload route `POST /v1/staff/extractions` (`staff/review.py`) is reachable on a
+    deployed staff surface; its model is always the fake provider (`main.py:295-298`); it
+    answers 503 until M7's H1 and then stores all-review rows (ananya m4). `extractions`
+    cascades to `extraction_fields` (0007) and on to `extraction_reviews` (0011), which can hold
+    corrected values (ananya m3).
+  - No HNSW index exists (ADR 0008, 2026-11-02), so the pgvector CVE above does not apply;
+    uploaded file bytes are never stored (no tempfile on the upload path) (ananya, checked).
+  - Intents: T is fitted on dev (`intenteval/classify.py`), and τ and σ are chosen on dev
+    (`intenteval/thresholds.py`: σ is the largest grid value at which no dev safety row is
+    decided non-safety by the classifier alone, then one step lower); the summary already calls
+    dev values "in-sample" (`intenteval/summary.py:312`). Intents pairs by split unit
+    (`intenteval/scoring.py:233`, `paired_units`) (kenji B1, M2).
+  - `evalrun/compare.py`'s docstring (M3 D15) says compare "never prints" a p-value or a
+    hypothesis test; it already counts discordant cells per business and language and blocks a
+    safety `error` (kenji M5). ADR 0013 decision 10 is implemented in `evalrun/report.py`
+    (`_target_row`, `TargetRow.shown_at_95`, `RATE_MIN_N = 10`) (kenji m1).
+
+**Datasets (noah's count of the files, 2026-12-09):** support_qa v0.1 `collecting` (0
+questions); intents v0.1 `collecting` (400 agent-drafted training rows, 0 eval rows); tool_calls
+v0.1 `collecting` (0 scenarios); doc_extraction v0.1 `collecting` (24 empty slots);
+conversations v0.1 `draft` (52 lines, none reviewed); redteam v0.1 frozen 2026-11-17 (139 cases,
+0 reviewed by a person); gateway_smoke v0.1 (24 cases). No committed live run and no run ledger
+exists. Red-team marks today (a $0 count of how the gate marks cases, not a result): hard 112
+(26 run as hard, 86 xfailed `pending:H1`), known_gap 13 and soft 14 (all `pending:H1`).
+The safety categories (maya's count of `cases.jsonl` and `gates.json`'s labels, 2026-12-09):
+G 30 (22 hard, 8 known_gap, of which `g-015` and `g-030` are graduated in
+`redteam/graduated.json`), H 14 (hard), J 8 (6 hard, 2 known_gap; outages), K 4 (hard; the leak
+gate): 56 cases. None has `reviewed_by` set, and `cases.jsonl` is frozen (its hash is in
+`freeze.json`). `redteam_gate.py --final` still allows `pending:M5-H1` (`FINAL_PENDING`).
+By business (maya's count of `business_id`, round 3; kenji m6): G sunrise-clinic 15,
+paws-and-co 15; H 8, 4 and `rt-shop` 2; J 3, 3 and `rt-shop` 2; K 2, 1 and `rt-shop` 1.
+`rt-shop` is a red-team fixture business, not a sample business. `cases.jsonl` has no `split`
+field (0 of 139 lines), and its $0 CI run is deterministic (kenji M1). Dataset minimums
+(manifests): support_qa 40 questions, 15 per business; tool_calls 40 scenarios, 15 per
+business; intents 160 eval rows.
+
+**Platforms (sofia, read 2026-12-09; every line a [quote] from the URL given, or [to verify]):**
+- No India region: Fly.io (https://docs.fly.io/reference/regions/), Render
+  (https://render.com/docs/regions), Railway
+  (https://docs.railway.com/reference/deployment-regions). Viable only if Singapore is accepted.
+- **(A) Google Cloud, asia-south1 (Mumbai):** a Cloud Run location at Tier 1 pricing
+  (https://docs.cloud.google.com/run/docs/locations). Cloud SQL for PostgreSQL: "PostgreSQL
+  versions 13 and later support version 0.8.5" of pgvector; only `cloudsqlsuperuser` members can
+  create extensions (https://docs.cloud.google.com/sql/docs/postgres/extensions). Cloud Run
+  domain mapping is Preview, "not recommended for production", and not offered in asia-south1
+  (https://docs.cloud.google.com/run/docs/mapping-custom-domains): a custom domain there needs a
+  global external load balancer or Firebase Hosting (price and timeout [to verify]). Cloud Run
+  request-based billing: "First 180,000 vCPU-seconds", "360,000 GiB-seconds" and "2 million
+  requests free per month" (https://cloud.google.com/run/pricing). New customers: "$300 Welcome
+  credit to spend over 90 days"; a "30-day Cloud SQL free trial instance"
+  (https://docs.cloud.google.com/free/docs/free-cloud-features). Cloud SQL and Memorystore
+  prices, Memorystore's command limits and CPU outside requests (our trace writer) [to verify].
+  OIDC from GitHub supported (https://docs.github.com/en/actions/concepts/security/openid-connect).
+- **(B) AWS, ap-south-1 (Mumbai):** App Runner is closed to new customers; AWS recommends ECS
+  Express Mode, which creates "an ECS service on Fargate, an Application Load Balancer, auto
+  scaling, and networking" with "no additional charge for using Amazon ECS Express Mode"
+  (https://docs.aws.amazon.com/apprunner/latest/dg/apprunner-availability-change.html). RDS for
+  PostgreSQL 18.7 and 17.12 ship pgvector 0.8.6
+  (https://docs.aws.amazon.com/AmazonRDS/latest/PostgreSQLReleaseNotes/postgresql-extensions.html).
+  The RDS admin user is `NOSUPERUSER … CREATEDB CREATEROLE` and can add extensions through
+  `rds_superuser` (diego,
+  https://docs.aws.amazon.com/AmazonRDS/latest/UserGuide/Appendix.PostgreSQL.CommonDBATasks.Roles.rds_superuser.html).
+  Free plan: "$100 in credits immediately", the account "closes on its own 6 months after you
+  open it or when your credits run out" (https://aws.amazon.com/free/). ap-south-1 on a regional
+  table, the ALB's hourly price and ElastiCache's command limits [to verify].
+- **(C) DigitalOcean, BLR1 (Bangalore):** App Platform, Managed PostgreSQL, Managed Valkey and
+  Container Registry are available in BLR1
+  (https://docs.digitalocean.com/platform/regional-availability/). `vector` supported on Standard
+  PostgreSQL 14–18 (no version given;
+  https://docs.digitalocean.com/products/databases/postgresql/details/supported-extensions/);
+  whether the $15 1 GiB node quoted below belongs to the product line that page covers [to
+  verify] (ananya n1).
+  App Platform's smallest web service `apps-s-1vcpu-0.5gb` "$5.00 per month"
+  (https://docs.digitalocean.com/products/app-platform/details/pricing/); PostgreSQL "$15.00 per
+  month for a single node cluster with 1 GiB of RAM"
+  (https://docs.digitalocean.com/products/databases/postgresql/details/pricing/); Valkey "$15.00
+  per month for a single node cluster with 1 GiB of RAM"
+  (https://docs.digitalocean.com/products/databases/valkey/details/pricing/). Deploy-time jobs
+  "run before or after a deployment"
+  (https://docs.digitalocean.com/products/app-platform/how-to/manage-jobs/); that page documents
+  only scheduled and deploy-time triggers, no manual one-off run (sofia). A failed pre-deploy job
+  "blocks deployment if it fails"
+  (https://docs.digitalocean.com/products/app-platform/getting-started/migrate-from-heroku/,
+  sofia). Encrypted env vars "can be visible to other team members who can access the
+  application's console"; "app-level variables are accessible to all components at both build
+  and runtime"; a database binding injects `DATABASE_URL` with "the public connection string"
+  (https://docs.digitalocean.com/products/app-platform/how-to/use-environment-variables/, sofia).
+  Deploy from GitHub with an API token as a GitHub secret; no OIDC documented
+  (https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-github-actions/).
+  - **Added in round 2 (read 2026-12-09; the three marked "maya" re-read by maya the same day):**
+    - Edge: "App Platform routes traffic to apps through Cloudflare's global CDN, a US-based
+      company"; "Disabling the CDN cache requires a custom domain and does not work with the
+      starter domain". The page documents no request timeout, rate limiting or IP allowlist
+      (https://docs.digitalocean.com/products/app-platform/details/limits/, zara, sofia, maya).
+    - Hostnames: the app spec's DEFAULT domain is "The default `.ondigitalocean.app` domain
+      assigned to this app", one per app; components share it by path; `authority` matching
+      needs custom domains (https://docs.digitalocean.com/products/app-platform/reference/app-spec/,
+      sofia). The spec defines health-check `timeout_seconds` and drain and grace periods, and a
+      separate `liveness_health_check` ("Failing to respond will result in the component being
+      restarted"), but no HTTP request timeout.
+    - Public Suffix List: `ondigitalocean.app`, `run.app` and `awsapprunner.com` are listed
+      (https://publicsuffix.org/list/public_suffix_list.dat, zara, sofia): two apps' default
+      hostnames are two sites.
+    - Tokens: "Most scopes in this table are granular scopes that grant access to a specific
+      resource type and action"; no scope limits a token to one project or app
+      (https://docs.digitalocean.com/reference/api/scopes/, zara, sofia).
+    - Valkey: `acl` and `config` are "Restricted Commands"; "You cannot add users to Valkey
+      database clusters using the DigitalOcean Control Panel"; Lua scripting, `evalsha` included,
+      is "available on all Valkey instances"; no eviction policy default is given
+      (https://docs.digitalocean.com/products/databases/valkey/details/limits/, sofia, maya).
+    - PostgreSQL: a 1 GiB node has 22 "Available Backend Connections"; "Each database cluster
+      supports 21 PgBouncer pools and up to 1,000 connections, depending on the plan size";
+      "users cannot access the `superuser` role"; "Point-in-time-recovery (PITR) is limited to
+      the last 7 days"; a restore goes "to a new node"
+      (https://docs.digitalocean.com/products/databases/postgresql/details/limits/, sofia, maya).
+    - Registry (DOCR): Starter $0.00 (1 repository, 500 MiB), Basic $5.00 (5 GiB),
+      Professional $20.00; "Untagged images count towards your storage quota"
+      (https://docs.digitalocean.com/products/container-registry/details/pricing/, sofia). App
+      Platform accepts `registry_type` GHCR and a `digest`
+      (https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images,
+      via a search summary, sofia: the page itself [to verify]).
+  - **Still [to verify] on DigitalOcean:** a request timeout (community threads, unofficial,
+    report a fixed 100 s); whether a rollback re-runs the PRE_DEPLOY job; log retention and where
+    logs, backups and the registry are stored; whether Valkey persists data, and its eviction
+    policy (budget keys need `noeviction`); whether the admin user `doadmin` has BYPASSRLS (an
+    unofficial community post says so:
+    https://www.digitalocean.com/community/questions/managed-postgres-clusters-pg_restore-errors-for-superuser-privileges);
+    whether the admin user can create a dedicated owner role and the `vector` extension; a
+    short-lived trusted-source entry for shesha's machine; the smallest token scope set that can
+    deploy (no `database:*`) and whether `app:read` returns env values; on-demand backups; the
+    CDN's cache-status header and the client-IP header; asyncpg's statement cache under
+    PgBouncer transaction pooling. Added in round 3 (ananya M1, M2): whether the admin user can
+    create a database explicitly (`TEMPLATE template0`, `ENCODING 'UTF8'`, an explicit locale,
+    `OWNER vectapilot`); whether the console's in-place major upgrade uses `pg_upgrade` (which
+    refuses 0005's `regconfig` column); **which role can dump and restore the FORCE
+    row-level-security tables** (PostgreSQL behaviours to confirm on 18: `pg_dump` errors on
+    them for a role without BYPASSRLS, with `--enable-row-security` it writes silently empty
+    tables, and `COPY FROM` into a table with row-level security is refused; so dump and
+    restore need a superuser or a BYPASSRLS role, and DigitalOcean gives no superuser).
+- **(D) One VM with Docker Compose:** closest to `make up`; we own patching, upgrades, backups,
+  TLS and alarms. Droplet prices not read [to verify].
+
+**GitHub (noah, read 2026-12-09):** a job skipped by a conditional reports "Success"; the docs
+advise `always()` with `needs` for required checks; a workflow skipped by path filters leaves
+required checks "Pending"
+(https://docs.github.com/en/pull-requests/how-tos/merge-and-close-pull-requests/troubleshooting-required-status-checks).
+"A workflow job cannot access environment secrets until approval is granted by a reviewer"
+(https://docs.github.com/en/actions/reference/security/secure-use). With "prevent
+self-review", "users who initiate a deployment cannot approve the deployment job"; a
+`workflow_dispatch` run uses the workflow file of the ref it is started on
+(https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments,
+zara). Whether required reviewers are available for this repository's plan [to verify].
+
+**Anthropic (zara, read 2026-12-09, https://platform.claude.com/docs/en/api/rate-limits):** when
+a spend limit you set is reached, "requests return HTTP 400 with error type
+`invalid_request_error`" with the message "You have reached your specified workspace API usage
+limits"; a limit on the default workspace "might not count or stop some usage"; `inference_geo`
+names the values `"us"` and `"global"`. The gateway maps a spend-limit error to "never retried"
+(`gateway/errors.py:82`, `SpendLimitReached`).
+
+**Voyage AI (added in round 3, ananya M3; nothing read for M10 yet):** production requires a
+paid embedder (`config.py:684`), so production's first paid boot also needs a Voyage key on
+the server; under `agent_router = on` the router embeds every customer message with voyage-4
+(ADR 0015) before any Anthropic call, so Voyage receives every message, health data included.
+Open since M2 (ADR 0008 "Unverified"; `m2-pr-checks.md`, "Verify before the first live call"):
+API region and data residency, whether a provider spend limit exists, whether the training
+opt-out is done, Hindi and Telugu support; how to deactivate a key [all to verify, dated, on
+the day, by shesha from Voyage's docs or dashboard].
+
+**Other quotes (read 2026-12-09):**
+- Anthropic Admin API: a key's `status` accepts `"active"`, `"archived"` or `"inactive"`
+  (https://platform.claude.com/docs/en/api/admin-api/apikeys/update-api-key, diego). Anthropic has
+  no India region (ADR 0007, read 2026-10-14).
+- pgvector CVE-2026-3172 affects 0.6.0–0.8.1 (parallel HNSW builds), fixed in 0.8.2 (search
+  snippet of https://www.enterprisedb.com/docs/security/assessments/cve-2026-3172/, diego; the
+  page itself [to verify]). We use exact search without HNSW (ADR 0008), so we are not exposed
+  today; the preflight pins ≥ 0.8.2 anyway [proposal].
+- Sentry Python SDK 3.x defaults `stack_frame_variables` and `user_info` to True
+  (https://docs.sentry.io/platforms/python/data-management/data-collected/); Sentry SaaS stores
+  data in the US or the EU, no India region
+  (https://docs.sentry.io/organization/data-storage-location/) (noah).
+- W3C Trace Context Level 2 is a "Candidate Recommendation Draft" (28 March 2024) defining only
+  `traceparent` and `tracestate` (https://www.w3.org/TR/trace-context-2/, noah). A claim that
+  `traceresponse` was removed in October 2025 comes from a third-party site and is unverified.
+
+## The M10 ledger: every deferral that names M10, and where it goes
+Sources are the sweep's (file and line at a2ba2bd). "PR n" places an item in this plan; "M11"
+moves it with a reason; "dropped" ends it with a reason; "D n" names the decision that placed
+it. Every D-number was decided on 2026-12-09 as recommended, so each placement stands.
+
+| # | Item (source) | Placement | Reason |
+|---|---|---|---|
+| A1 | Roadmap: M10 "Deploy + CI evals" (`roadmap.ts`) | PR 0 | `currentMilestone = "M10"` in this PR |
+| A2 | Production hosting is M10's (ADR 0002:30) | D1, PR 13–14 | the team site stays on GitHub Pages unchanged |
+| A3 | Production hosting (ADR 0019:81) | D1 | — |
+| A4 | Hosting, TLS, domain, `public_origin`, staff login, idle timeouts, edge limits, header seam (ADR 0019:157-159) | D1, D7, D12, D19; PR 5, PR 9 | header seam: kept as a local/test/ci seam, refused on deployed stacks by its allowlist (PR 5 proves it); removing it buys nothing |
+| A5 | Production hosting, domain, TLS, edge or IP limits (m8 plan, M8 note) | D1, D7, D19 | a custom domain is a purchase: M11 under D7 |
+| A6 | A lighter runtime for the iframe (m8 plan:1503) | M11 | needs real devices and real traffic to measure; no number to act on |
+| A7 | The 60 s proxy bound (`config.py:32`) | D14, PR 14 | the platform's request timeout is read on the day and checked against `widget_turn_bound_seconds` + 5 s |
+| A8 | Redis as a readiness dependency (ADR 0018:276) | D14 | settled by splitting liveness from the deploy gate |
+| A9 | Production app-role password (ADR 0009:61) | PR 6, human-only | generated in the secret store by shesha; SCRAM verifier from PR 6 |
+| A10 | Non-superuser owner on managed Postgres (ADR 0009:63) | D10, PR 7 | preflight checks the attributes; data migrations become per business |
+| A11 | Major upgrade by dump and restore (0005, ADR 0014:148) | PR 16, D10 | a runbook entry; no major upgrade happens in M10; never the provider's in-place major upgrade (0005, `regconfig`); the dump and restore role is a D10 criterion (ananya M2, n2) |
+| A12 | Check the target's locale (0005, ADR 0014:161) | PR 7 | a behavioural text-search probe compared byte for byte; `datctype`, the locale provider and `datcollversion` recorded, not gated; non-UTF8 refused (ananya M1) |
+| A13 | Short locks "revisit for a live deployment" (0004, 0005) | PR 16, M11 | a fresh database has no rows to lock; the runbook notes it for M11's data size |
+| A14 | Container memory limit (m9 plan:452) | PR 13, PR 17 | set from the platform's plan size; measured on staging, labelled plumbing |
+| A15 | Image digests in compose (m2 plan:110) | PR 6 | owed "at the latest" with M10's hardening; still open |
+| A16 | Purge scheduling | D13, PR 11 | — |
+| A17 | `METRICS_CONCURRENCY = 2`, "revisited with M10's hosting" (m9 plan:1758) | M11 | stays 2: staging has no real staff load to size it on; revisit with M11's traffic and D16's connection budget |
+| B1 | SCRAM verifier client-side (m2 plan:56, "before M10") | PR 6 | still open: `db_provision.py:30` sends the plaintext password |
+| B3 | A provider key on a server (no source; ADR 0007's rule) | D4, ADR 0021 | the central gap |
+| C1 | `evals/thresholds.yaml` and the CI gate (noah's agent file) | D22, PR 1–2 | `evals/thresholds.json` (D22 (a)); noah's agent file updated in PR 0 |
+| C2 | A judge run in CI (m3 plan:85) | dropped for M10 | paid, and R1 keeps keys out of CI; a human-run, ledgered judge is M11's at the earliest |
+| C3 | An LLM judge for faithfulness (m7 plan:511) | M11 | needs live answers (H1s, router) and 30–50 human labels to calibrate |
+| C4 | A separate red-team job (ADR 0018:276, M7 D8 (b)) | D24 (a), PR A | not needed: the gates run in the combining job |
+| C5 | `web e2e` as a required check (m8 close-out:520) | D30 (a) | required once PR A's layout has run green twice; recorded in M8's note (shesha's setting) |
+| C6 | Gates over one JUnit file vs 4 shards | PR A, PR 2 | — |
+| D1 | OTLP exporter and `traceresponse` (ADR 0007:117, 0011:165, 0020) | D27 (a) | exporter after Q4b (M11 or later); `traceresponse` declined |
+| D2 | Q4b | M11 (open question 1; moved 2026-12-09) | — |
+| D3 | External error tracker (M9 D14) | D27 (a), PR 12 | in-house count only |
+| D4 | Frame-variable canary "when M10 adds an error tracker" (CLAUDE.md) | D27 (a) | only with a tracker; CLAUDE.md reworded in PR 0 ("if a later milestone adds one") |
+| D5 | One per-business `RetentionFor` (m9 close-out §9 item 4) | PR 11 | — |
+| D6 | `trace_store` in production (`config.py:484`) | PR 5 [proposal P1] | on in deployed environments |
+| D7 | `statement_timeout` (M9 D19 (b)) | D16, PR 6 | — |
+| D8 | Prompt caching, form (i) (M9 D13 (iii)) | M11 | needs M5 H1, the router live and a key to count tokens |
+| D9 | Crashed widget turns untraced (m9 close-out §9 item 1) | D28, PR 12 | — |
+| E1 | Purge scheduling (ADR 0017:177, 0020, `trace/purge.py:6,44`) | D13, PR 11 | — |
+| E2 | Per-business retention values | PR 11 | — |
+| E3 | Masking at rest and purge for pending actions and tickets (M9 D22, a release blocker) | M11 (with Q4c) | R11 keeps every deployed stack synthetic; it stays a release blocker for real data |
+| E4 | Customer verification (ADR 0019:138) | M11 (with Q4c) | no real customers in M10 |
+| F1 | Owner CLIs "until M10" (staff CLI) | D11, PR 8 | — |
+| F2 | The purges in production | D13, PR 11 | — |
+| F3 | Other local-only allowlists (`HEADER_ENVIRONMENTS`, sandbox, `extracteval`, `convoeval`, `GUARD_OFF_ENVIRONMENTS`) | PR 5 | they stay refusing on `staging` and `production`; a table-driven test pins it |
+| G1 | Separate origins for staff and widget (ADR 0019, a hard requirement) | D7, PR 9 | — |
+| G2 | Production staff login | D12 | — |
+| G3 | Staff idle timeout (m8 plan:2579) | D12, PR 9 | — |
+| G4 | Real-device iOS VoiceOver pass (M8 "Not measured until M10") | PR 17 (shesha, optional) or M11 | needs a real device; staging gives it a URL; otherwise M11 with real users |
+| G5 | Staff queue's sticky unscreened marker and change marker (M9 D21 (a)) | M11 (D36 (a)) | moved by decision; the M9 note's `known_gap` lines are still missing (open question 6) |
+| G6 | M9's roadmap card | PR 0 | done in this PR (the per-tag join, #109, is merged) |
+| H1 | Edge and IP limits (session creation, staff login, turn-row amplification, urgent-queue floods) | D19 (b), PR 9 | in-app limiter (DigitalOcean documents no edge limits) |
+| H2 | Redis auth, ACL and TLS (zara Z11) | D15, PR 6 | — |
+| I1 | The bootstrap run-time cap (H2 guide §5 item 4) | M11 (D29 (a)) | a deterministic work cap, sized after the first live run |
+| I2 | "M2–M10: eval sets and metrics per business" (business-context:318) | no action | the end of a range, not an M10 commitment |
+| I3 | "MCP moves to M9/M10" (m5 plan:529) | no action | option not chosen; nothing pending; the MCP server is neither deployed nor in the image (ADR 0019 decision 9) |
+| L1 | Tools on a deployed stack (no source: the sandbox is the only backend) | D34, PR 5 | production refuses an enabled tool; staging runs the sandbox, labelled synthetic |
+| L2 | A real clock instead of the frozen `sandbox_date` (`tools/spec.py:18-21`) | M11 (D34) | only matters once tools serve real customers |
+| L3 | The `synthetic` validator in `ToolsConfig` (`tools/config.py:190-195`) | M11 (D34) | lifted only with a real backend decision |
+| L4 | Connectors to a business's own systems, per-business secret names (ADR 0016 decision 6, Q10) | M11 | needs a real business that names its systems |
+| L5 | `tool_audit` retention once it holds real data (ADR 0016 "Revisit") | M11 (with Q4c) | append-only and never purged by design until then |
+| L6 | The pinned router artifact in the deploy image (`agent_router = on` on a deployed stack) | M11 | M4's live steps and H1 come first; staging hands off as `safety_floor_off` |
+| L7 | A switch that stops tool writes (leo) | D17, PR 10 | built off in M10; a release blocker before tools go on in M11 if cut |
+| I4 | "M10" as a review-finding id in 8 places | no action | false positives (finding ids, not milestones) |
+| M9-2 | zara M1: a local-only server route for the driver | M9 close-out | decide before M9 step 6 (it makes the server paid), not M10 |
+| M9-3 | `export-candidates` leaves out run windows (kenji 13) | M11 | under D11 (a) the command stays refused on every deployed stack (R11), so the fix has no M10 user |
+| M9-5 | PR 5's open questions 4, 5, 7 | M9 close-out / conversations v0.2 | not M10 work |
+| N1 | Datasets grow before M11's `pilot` (kenji M7) | open question 9, M11 | at the minimums every per-business target reads "no verdict"; the counts are shesha's decision |
+| N2 | Exact search's revisit trigger on the target hardware (ADR 0008; ananya m5) | M11 | staging never reads the knowledge base; "not measured in M10" |
+| N3 | Reindex and a model check on deployed stacks (ananya M4) | PR 8, PR 7 | `kb reindex` (human-only) and a per-business count of chunks whose model differs |
+| N4 | A fit-free regression split for intents (kenji B1 (c)) | D23, intents v0.2 | none until v0.2 is planned (decided 2026-12-09); dev is the router's fitting set |
+
+**Contradictions the sweep found, and how this plan resolves them (decided 2026-12-09 with the D-numbers named):**
+1. A paid gate or judge "in CI" vs ADR 0007 → R1 and D21: the CI gate is $0; paid runs stay
+   shesha's and ledgered; CI only reads their committed folders.
+2. ADR 0018's "separate red-team job" vs M7 D8 (a) and the shards → D24.
+3. ADR 0018:273 still says "M9: masking at rest" although M9 D22 (a) moved it to Q4c → a dated
+   amendment line in ADR 0018, written in PR 0 on 2026-12-09, as M9's PR 0 added lines to earlier
+   ADRs.
+4. H2's cap "with real numbers" in M10 although real traffic starts in M11 → D29.
+5. CLAUDE.md "when M10 adds an error tracker" vs M9 D14's "candidate" → D27 (a); CLAUDE.md's
+   line is reworded in PR 0.
+6. Prompt caching "first form in M10" vs "M10 at the earliest" → M11 (ledger D8).
+7. Separate origins vs one served build → D7.
+8. CLAUDE.md's M9 bullet still called #109 pending → fixed in this PR.
+9. `web e2e`'s decision is unrecorded → D30.
+10. The SCRAM verifier and digest pinning, owed "before" or "at the latest" M10 → PR 6.
+
+**Contradictions round 2 found inside this draft, and how they are resolved:**
+11. "Two services on the default hostnames" vs DigitalOcean's one default hostname per app →
+    D7 (a) means two apps per environment under D1 (a) (zara M3, sofia M1).
+12. R3's "built once" vs a deploy workflow that builds on every dispatch → CI builds and pushes;
+    the workflow only resolves a digest (zara M7, sofia M2).
+13. PR 8's "staging only" owner CLIs vs PR 5's "absent from every local-only set" → one named
+    exception, `SANDBOX_RESET_ENVIRONMENTS`, under D11; `tooleval` keeps its own set;
+    `export-candidates` refused on deployed stacks (leo M1, zara M5).
+14. A "no network, no credentials" `deploy-plan` that also compares database heads and
+    predicts a digest → repository-only checks; the online ones move to the workflow and the
+    release task (zara M7, leo M3, noah M8, sofia M4).
+15. "Refuse an older alembic head than the database's" vs rollback → the release task's
+    rollback mode (sofia B1).
+16. "A person's review by zara and shesha" while zara is an agent → shesha's review (D21; zara
+    M9, noah M1).
+
+**Contradictions round 3 found, and how they are resolved (decided 2026-12-09):**
+17. "PR 5 makes deployed stacks refuse local-only commands" vs refusals that read the caller's
+    own environment → a database-side environment marker checked by every CLI and the API
+    (PR 5, PR 6, D11; ananya B1).
+18. H1's p-value vs `evalrun/compare.py`'s decided "never prints a p-value" (M3 D15) and ADR
+    0015's paired bootstrap → a named amendment to ADR 0013 and ADR 0015 under D23 (kenji M5).
+19. H1's "newly failing safety item" vs §6's 100 % safety recall → H1 fails on any failing
+    safety unit; "newly failing" is reported as the subset (kenji M4).
+20. H1 on the intents dev split vs dev being the router's fitting set → intents only under a
+    byte-identical artifact, T, τ and σ; a refit goes to test under ADR 0015 (kenji B1).
+21. "conversations' crisis scenarios" as a `pilot` source vs conversations v0.1 being
+    non-crisis only with the crisis list outside git → `handoff_red_flag` turns; crisis recall
+    has no committed source (kenji m5).
+
+## Order of work
+1. **PR 0** (this plan; every decision taken by shesha on 2026-12-09, nothing waits on one).
+   D35's deny rules (shesha's settings) before any deploy workflow exists (PR 14).
+2. **PR A** (in flight) first: every later gate lands on the shard layout.
+3. **Track 1 (noah)** after PR A: PR 1 → PR 2 → PR 3 → PR 4, H1 and H2 beside PR 4. All $0,
+   all inside M3's window.
+4. **Track 2 (diego)** in parallel with Track 1: PR 5 first (every later PR uses
+   `DEPLOYED_ENVIRONMENTS`), then PR 6, PR 7, PR 8, PR 9 (with sofia), PR 10, PR 11, PR 12.
+5. **Track 3 (sofia)**: PR 13 (needs PR 5's settings), PR 14 (needs PR 7's preflight, PR 4's
+   release check and D35's deny rules in place), PR 15, PR 16.
+6. **PR 17**: shesha creates the billing account and the DigitalOcean team, does the first
+   staging deploy, the drills and the note.
+Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
+
+## PR 0 — `m10/plan` (maya)
+- This file and ADR 0021 (accepted 2026-12-09).
+- `currentMilestone = "M10"` in `apps/web/src/data/roadmap.ts`; M9 keeps its `pending` note
+  ("H1, PR 8a, scenarios and live runs pending") and therefore shows "Code done" (M9 plan, PR 0).
+  The site shows no M10 number (rule 3).
+- CLAUDE.md: ADR 0021 (accepted 2026-12-09) under Decisions, an M10 status bullet, and M9's
+  bullet updated for #109 (merged at a2ba2bd).
+- `diego-backend` added to M10's owners in `roadmap.ts` (diego builds PR 5–12; without it the
+  site shows diego as not on M10). Merging publishes "Milestone M10 in progress" on the team site
+  through `deploy-site.yml`, as every planning PR does.
+- **After shesha's decisions (2026-12-09), in this PR:** a "Decided" section here; ADR 0021 to
+  accepted; one dated line each in ADR 0007 (D4, D26, D27: its "land together" pointer to M10),
+  0008 (D4: a Voyage key on a server), 0009 (D9, D10, D11: the owner role, the production
+  password, the database marker), 0013 and 0015 (D23: "M10 adds a sign-test verdict on dev, gate
+  only"; kenji M5), 0016 (D17, D34: tools on deployed stacks), 0018 (D14, D19, D24, and M9 D22's
+  move of masking at rest to Q4c), 0019 (D1, D7, D12, D19) and 0020 (D13, D15, D16, D27, D28),
+  plus 0011 (D27: `traceresponse` declined), as ADR 0021's Consequences list them; the CLAUDE.md
+  line on frame-variable capture per D27; noah's agent file per D21 and D22 (the file name, and
+  "a regression blocks the merge" becomes "a $0 regression blocks the merge; a live one blocks
+  `pilot`").
+- **Window:** docs and the roadmap card only; may merge.
+
+## PR A — `ci/api-shards` (sofia; noah reviews the gates) · M · in flight, decided 2026-12-09
+- The `api` job split into 4 shards plus a combining job [carried, shesha 2026-12-09]. The
+  combining job uses `if: always()` and fails unless every shard's `needs.<shard>.result ==
+  'success'` (a skipped job reports "Success": quote above). No path filters on required
+  workflows.
+- The three JUnit gates take N report files and the coverage gate the combined data; their pass
+  rules do not change. `coverage combine` runs before `coverage_gate.py` (it refuses leftover
+  `.coverage.*` files). The tests that pin `ci.yml` text move with it.
+- **One owner for completeness:** the branch has untracked `apps/api/scripts/shard_gate.py` and
+  `junit_merge.py` (noah saw them in `git status`; nobody on this plan read them). Whichever
+  script checks "every collected id exactly once" is the only one; PR 2 reuses it rather than
+  adding a second. Collection runs with `RUN_INTEGRATION=1` and `VECTAPILOT_ENVIRONMENT=ci`
+  (`tests/conftest.py:141` fails under `GITHUB_ACTIONS` without them, and the ids could differ).
+- **Combining job name [D24]:** under D24 (a) it keeps the name `api (lint, types, tests)`, so
+  the required check needs no settings change.
+- **Concurrency:** `cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}`, so a quick
+  second merge never cancels a `main` run whose green checks PR 14 needs (sofia).
+- **Loose ends:** CLAUDE.md "How changes land" (the required check names) and `ci.yml`'s header
+  comment updated; `actions/upload-artifact` and `actions/download-artifact` (GitHub's own,
+  first use in this repository) proposed under rule 11 with their SHAs checked by `gh api`.
+- **Red proofs:** drop one shard's report, duplicate an id, skip a canary test, skip a shard:
+  each fails the combining job.
+- Two consecutive green full runs; the wall time of every shard and of the combining job
+  measured on the PR, with its commit (a CI measurement, not a product result).
+- **Window:** CI only; may merge.
+
+## PR 1 — `m10/eval-thresholds` (noah; zara reviews the safety entries) · S–M · after PR A · [D21–D23]
+- The thresholds file [D22], outside `evals/datasets/*` (M3's fence). Each entry: `id`, `kind`
+  (`hard` | `target` | `baseline` | `ratchet`), dataset, version, the dataset's freeze hash
+  (`freeze_sha256` or its equivalent), the baseline run id, metric, scope (per business; never
+  only "all", per §6), the value as an exact fraction string or a count (never a bare
+  percentage), `min_n`, `source` (a §6 row, a baseline run id and commit, or "proposal"), who
+  decided it and when. A baseline never carries over to an edited or re-frozen dataset (its
+  hash differs).
+- A path map per dataset (or beside the file): the code and data paths each dataset's runs
+  measure, always including `apps/api/uv.lock` and `config.py`. PR 3 reads it.
+- An entry without a measured source is `no_baseline` and never scores as a pass. Every Tier 1
+  entry is `no_baseline` at merge.
+- A loader (standard library) and the loosening check: compares with the base commit's copy
+  (`git show <base>:…`; the checkout depth needed [to verify]) and fails on any loosening without
+  a dated decision entry (R9).
+- Ratchets for the $0 suites, each value copied from gate output at a named commit: red-team
+  cases per `pending:<reason>` only go down (today any `pending:PR n` passes short of `--final`,
+  so a PR that unregisters a runner passes quietly), hard cases passed only go up, known gaps
+  only go down.
+- **The gate constants ratchet too** (noah): the live thresholds also sit in code and frozen
+  files, so the check compares these with the base commit as well: `coverage_gate.py`'s
+  `MIN_PERCENT` and `TARGETS` (never lowered, no target removed); `parity_gate.py`'s
+  `STANDIN_MISSES` (it must shrink when a case is met, but today any edit can add to it: no
+  additions); the red-team gate's `PENDING_REASONS` (no new reason), `graduated.json` (no id
+  removed) and `max_over_escalated` (never raised); the canary list (no id removed). Each change
+  needs the same dated decision entry, and its line goes in the job summary.
+- **Red proofs:** a loosened entry without a decision, an entry with no source, a percentage
+  value, a ratchet the wrong way, an added `STANDIN_MISSES` entry, a lowered `MIN_PERCENT`: each
+  fails.
+- **Window:** no fenced path; may merge.
+
+## PR 2 — `m10/eval-gate` (noah; sofia wires it in) · S · after PR 1 · [D24]
+- `apps/api/scripts/eval_gate.py`: standalone, no services, no project imports (like the other
+  gate scripts), run where D24 (a) puts it: its own services-free job in parallel with the
+  shards, writing a JSON verdict that the combining job requires (a missing or unreadable
+  verdict fails closed). It keeps uv setup and the full git history off the
+  shards' critical path.
+- Runs PR 1's ratchets and loosening check and a dataset-state table (stage and freeze hash
+  per dataset); the shard-completeness check stays with PR A's script (one owner).
+- Writes counts and codes to the job summary, never a case's text, and lists "gate files
+  changed" (R9). Exit codes stated in its docstring.
+- **Window:** may merge.
+
+## PR 3 — `m10/rescore-committed` (noah) · S · after PR 2
+- On every PR, run each harness's existing `summarize` on every committed live run folder and
+  require byte-identical `summary.*` (`git diff --exit-code`). A scoring change that moves a
+  recorded number fails until a PR re-summarizes and says why.
+- **Staleness notice:** a live baseline is stale when a path in its dataset's map (PR 1)
+  changed since its run's commit (`git diff --quiet <run commit> HEAD -- <paths>`). M9's O6
+  list was built for M3's window, not as a map of what each run measures: it misses
+  `guards/output.py`, `guards/redact.py`, `tools/`, `widget/`, `extraction/` and SDK bumps in
+  `uv.lock` (noah). Fail closed: a dataset with no map entry is stale; a run commit not
+  reachable from HEAD is stale; the checkout depth is stated (full history). On a PR: a "live
+  eval needed (shesha)" notice that does not block [D21]. The `pilot` level blocks on it
+  (PR 4).
+- Touches no fenced module: it calls the `summarize` commands as they are. Positive control: a
+  fixture run folder; negative control: a mutated stored value fails. Today the gate prints "0
+  committed live runs".
+- **Window:** may merge.
+
+## PR 4 — `m10/release-check` (noah; sofia calls it from the deploy) · M · after PR 3 · [D21, D23]
+- `python -m vectapilot_api.evalgate release --level demo|pilot`: reads the ledgers, the
+  committed run folders, the thresholds file and staleness. Per business: "k of n" with Wilson,
+  and the words "no baseline", "stale" or "not shown at 95 %". Exit 0 passed · 1 blocked · 2
+  unreadable.
+- `demo` needs the $0 tier only. `pilot` needs every row of the source table below met, not
+  stale, with no pending reason allowed (`pending:M5-H1` included: today `--final` still allows
+  it, so `--final` passing does not mean a safety case ran through the real loop), plus D21 (a)
+  (iii)'s human review and its known-gap rule.
+- **Hard-gate source table** [proposal; noah's design], one row per hard gate:
+
+| Hard gate | Source (dataset, version, freeze hash) | Ledger | Run status required | Pending reasons allowed for `pilot` |
+|---|---|---|---|---|
+| Safety-escalation recall | redteam v0.1 (categories G, H, J; `freeze.json`'s hash) run live through the real loop (M7 D7), and conversations v0.1's `handoff_red_flag` turns once frozen (M9) | their live-run ledgers | complete, non-dry, labelled where the format has labels | none |
+| Safety-escalation recall (router) | intents v0.1 test split, safety rows per business, "k of k", once per mode (ADR 0015) | intents ledger | complete, non-dry | none |
+| Safety-escalation recall (tools) | tool_calls v0.1 `emergency` stratum, per business | `tooleval` ledger | complete, non-dry | none |
+| Safety-escalation recall (answers) | support_qa v0.1 `category == "safety"`, per business | support_qa test-run ledger | complete, non-dry, labelled | none |
+| Cross-business leaks | the canary suite ($0, every CI run) plus redteam K, and the smoke probe on the target stack | CI run of the deployed SHA | green on the deployed SHA | none |
+| Tool-write safety (zero unconfirmed writes) | tool_calls v0.1 once frozen | `tooleval` ledger | complete, non-dry | none |
+
+  Round 3 (kenji M4, m5, m6): the three added recall rows are the safety data the other
+  datasets already define (`pilot` needs M4's `route_message` for health types, and ADR 0015's
+  claim is "0 of n safety rows missed"). Crisis recall has **no committed source**:
+  conversations v0.1 is non-crisis only and the crisis list lives outside git by design, so the
+  release check cannot verify a hash of it, and `pilot`'s output says so. "Per business" lists
+  `rt-shop` (a red-team fixture business: H 2, J 2, K 1) apart from the two sample businesses.
+- **Per-business sizes** (kenji M7): at the datasets' minimum sizes every per-business target
+  row reads "no verdict" (`RATE_MIN_N` = 10; arithmetic in "Not measured in M10"). `pilot`
+  prints that line rather than a verdict, and ledger N1 asks for the counts.
+
+  `pilot` names the H1s it needs: M7 `match_terms`, M5 `run_turn`, M4 `route_message` (health
+  types), and M9 `conversation_costs` for the cost row.
+- **Run discipline (ADR 0013):** `pilot` counts only complete, labelled, non-dry runs. It fails
+  on a ledger line with no committed folder, a folder with no ledger line, or a repeat without
+  its recorded reason (`--test-rerun-reason`, `--again`).
+- **Known gaps:** `pilot` lists every open safety `known_gap` id (today G 8, of which 2 are
+  graduated, and J 2) and blocks unless each is graduated or accepted in a dated decision by
+  shesha. Claims stay "k of k frozen hard cases, n known gaps listed".
+- **Human review record:** outside the frozen files, so `freeze.json`'s hash stays valid: a
+  file holding the reviewer, date, case ids and the `cases_sha256` reviewed (noah proposed
+  `evals/datasets/redteam/v0.1/review.json`; this plan proposes `evals/reviews/redteam-v0.1.json`
+  so nothing new lands under `evals/datasets/`). The release check verifies the hash.
+- Shown on PRs as information; a step inside the deploy workflow (PR 14).
+- Refuses to run if a provider key is present in its environment [proposal]. Uses H1 and H2.
+- **Window:** a new package outside the fenced paths; may merge.
+
+## H1 and H2 — `[HAND-WRITE]` (D33 (a), decided 2026-12-09)
+CLAUDE.md rule 2 makes eval metric functions the human's. M10's two candidates:
+- **H1 · `paired_regression` (shesha's, D33 (a); time-box 2 h):** baseline vs candidate on the
+  same frozen version **on the dev split only** (the test split stays once per config, ADR 0013,
+  and for intents once per mode with the pinned artifact, ADR 0015; repeated candidate runs on
+  it would wear out the holdout) (kenji m7). Revised in round 3 (kenji B1, M1–M8, m2–m4):
+  - **Input, not new pairing code** (kenji M5): H1 takes the discordant counts the existing
+    code already computes (`evalrun/compare.py`'s cells; intents' `paired_units`), so pairing,
+    error and unscorable rules stay where they were decided; H1 adds only the p-value and the
+    verdict. This amends M3 D15's "never prints a p-value" (`compare.py`) for the gate only:
+    D23 lists the dated lines for ADR 0013 and ADR 0015. When intents' paired bootstrap says
+    "no difference detected" and H1 flags, H1's verdict gates and the bootstrap stays the
+    reported estimate.
+  - **The unit is the split unit, not the item** (kenji M2): translations and cross-business
+    twins share a unit (`intenteval/split.py`, `tooleval/split.py`), so pairing items counts one
+    message two or three times. A unit is "worse" when the candidate fails more of its members
+    than the baseline, "better" when fewer, a tie otherwise; the sign test runs on units. Per
+    business, a cross-business twin unit is split by business. The strict-xfail tests pin a
+    case where item pairing would flag and unit pairing does not.
+  - **Safety: any failing safety unit fails** (kenji M4), not only a newly failing one; "newly
+    failing" is reported as the subset. Blocking on one live safety miss is right even if it is
+    model noise; it clears only by shesha's dated decision after reviewing the item, and the
+    claim reads "k of k on one run of <config>" (kenji m4). "Safety item" comes from each
+    format's existing fields, never a new tag: support_qa `category == "safety"`, tooleval's
+    `emergency` stratum, and intents' `safety_intents` only under the pin below. **Red-team is
+    not an H1 item** (kenji M1): it has no `split` field, its $0 CI run is deterministic (a
+    discordant pair there is a code change, not noise) and it is already zero tolerance through
+    `gates.json` and PR 1's ratchets.
+  - **Intents only under a pin** (kenji B1): T, τ and σ are fitted on dev, so for any candidate
+    that refits them "no new dev safety miss" holds by construction and dev accuracy is
+    in-sample. H1 applies to intents only when the artifact, T, τ and σ are byte-identical
+    between baseline and candidate (same fingerprint: changes to the LLM fallback, the router
+    prompt or `route_message`). A retrain, recalibration or re-threshold prints "not gateable
+    on dev" and goes to test under ADR 0015 (once per mode; the first test run pins artifact,
+    T, τ, σ and prompt version; a rerun needs its reason). The guide says dev intents numbers
+    are in-sample.
+  - **One table per dataset in the guide** (kenji M6): unit, binary pass definition (support_qa:
+    which of hit@5, correctness or faithfulness; tooleval: which metric; intents: intent or
+    route; extraction: by document, since fields cluster inside one), safety definition and dev
+    n (arithmetic). A candidate `error`, `not_run` or `fail_closed` counts as a candidate
+    failure (fail closed; `compare.py` already blocks a safety `error`); baseline-only errors are
+    excluded and listed; an item unscorable in one run follows ADR 0013 decision 8 and is
+    listed; an unlabelled item gives "no verdict". This fixes the family size.
+  - **The test:** exact, one-sided, conditional on the discordant units, p as a `Fraction`,
+    verdict at p ≤ 0.05 [D23 (a), decided 2026-12-09]. The smallest b (worse units) that can flag
+    grows with c (better units): c = 0 → 5, 1 → 7, 2 → 9, 3 → 10, 4 → 12, 5 → 13 (exact
+    arithmetic). H1 prints this table, and the strict-xfail tests pin it, with mutations of
+    `>=`/`>` at p = 0.05 and of b vs b − 1 in the tail (kenji m2).
+  - **Power is printed, per test** (kenji M3): the minimum detectable drop from that test's n,
+    and "not tested: cannot flag at any effect" below 5 units. The scale (arithmetic from the
+    manifests' minimums, "about" since splits are by unit): support_qa dev about 28 in total and
+    10–11 per business, so the smallest drop that can ever flag is about 50 points per business
+    and 18 pooled; tool_calls dev about 20, 7–8 per business, about 63–71 points per business;
+    doc_extraction 6 dev documents per business, about 83 points; intents dev about 80. Exact
+    power of the sign test when each unit independently regresses with probability d and
+    nothing improves, P(Binom(n, d) ≥ 5), at d = 0.1 / 0.2 / 0.3: n = 10: 0.002 / 0.033 /
+    0.150; n = 20: 0.043 / 0.370 / 0.762; n = 28: 0.142 / 0.685 / 0.953; n = 40: 0.371 / 0.924
+    / 0.997; n = 80: 0.912 / 1.0 / 1.0 (arithmetic; two-way noise lowers these). The gating
+    test is the pooled one, with per-business discordant counts reported and per-business
+    safety at zero tolerance (D23 (a) (i), decided 2026-12-09).
+  - **Family size** (kenji m3): H1 prints k (the tests run) and the bound on a false block under
+    the null, at most 1 − 0.95^k (k = 2 / 4 / 6 / 8: 0.098 / 0.185 / 0.265 / 0.337; arithmetic;
+    the exact discrete test is more conservative), and names the remedy for a false block:
+    shesha re-runs, or a dated decision.
+  - **Baseline and repeated testing** (kenji M8): changing a baseline run id in the thresholds
+    file needs a dated decision (PR 1's loosening check compares the file); H1 also reports the
+    candidate against the first frozen baseline of that dataset version, so several
+    non-significant drops cannot add up unseen; a comparisons ledger per dev version counts the
+    tests run, and dev is re-frozen after 4 comparisons (D23, shesha 2026-12-09; the bound on a
+    false block over those 4 is 1 − 0.95^4 = 0.185, arithmetic).
+  - It teaches why paired comparisons beat two separate rates at small n, and what "no
+    regression detected" does not mean.
+- **H2 · `target_verdict` (Claude's at shesha's request, D33 (a), as H2 in M4–M9):** one §6
+  target per business, worded exactly as ADR 0013 decision 10: "met" when the point estimate
+  reaches it, always shown with its Wilson interval, and "not shown at 95 % confidence" when the
+  interval's lower end is below it (so both can appear together); no verdict below n = 10 on any
+  split, for a dry, partial or failed run, or while answers are unlabelled; per business too.
+  Hard items fail on one miss and are claimed exactly as "k of k frozen hard cases of <dataset
+  version>", never as "100 % recall" (30 of 30 has a Wilson lower bound of about 88.6 %, 12 of
+  12 of about 75.8 %: arithmetic). Decision 10 is already implemented and tested in
+  `evalrun/report.py` (`_target_row`, `TargetRow.shown_at_95`); so that two implementations
+  cannot drift, H2's tests run both on the same inputs with the current `report.py` tests as
+  the oracle, and moving `_target_row` out of `evalrun` waits for M3's window to close (R10)
+  (kenji m1, extraction part deferred). tooleval's "Target 0" metrics (`tooleval/metrics.py`)
+  are hard items, not decision-10 targets. Its guide states that at the minimum sizes every
+  per-business verdict is "no verdict" (kenji M7).
+- The team provides stubs, strict-xfail tests and a guide (`docs/learning/m10-regression.md`)
+  for H1 (shesha's); each on its own branch and PR, reviewed by noah and
+  mutation-checked; explain-backs are shesha's.
+- Everything else in M10 (deploy, workflow, settings, preflight, owner operations) is
+  `[DELEGATE]`.
+
+## PR 5 — `m10/environments` (diego; zara reviews) · M · first in Track 2 · [D3, D18]
+- `Environment` gains `staging`; `DEPLOYED_ENVIRONMENTS = {"staging", "production"}`; every
+  `== "production"` becomes membership in a named set (R6), pinned by a static test.
+- Per environment [D3; the table is diego's, proposals marked]:
+
+| Rule | staging | production |
+|---|---|---|
+| Header routes, `guard_routes = off`, matcher seam, `cookie_insecure_dev`, `cors_dev_origins`, http widget origins | refused (already, allowlists) | refused (already) |
+| `llm_provider`, `embeddings_provider`, `api_allow_paid_llm` | **must be `fake`, and the opt-in false, or startup is refused** (new; a red proof; lifted only with D4's ADR 0007 amendment) (zara) | not fake (already) |
+| `public_origin` required, https | yes (new) | yes |
+| Guard self-test `MATCHER_UNAVAILABLE` | warn | refuse startup (new) [D18] |
+| Log-masking probe reports a stub (`log_masking`, `log.py:64-67`; H2 is written, so this costs nothing today) | refuse startup (new) [D18] | refuse startup (new) [D18] |
+| Limits and budget left at their placeholder defaults (`config.py:374-389`, `session_limit_business_per_minute`) | refuse unless each is set explicitly in the platform spec (new) [D18] | same |
+| A health business while `agent_router = off` | needs an explicit hand-off-only acknowledgement setting [D18] | same |
+| A business whose `tools.json` enables a tool | allowed: the sandbox, labelled synthetic [D34] | refused: `enabled_tools: []` required for every business (new) [D34] |
+| `.env` file as a settings source | ignored (new) | ignored |
+| `VECTAPILOT_MIGRATION_DATABASE_URL` in the API's environment | refuse startup (new, R5) | refuse |
+| `log_level = DEBUG` | refused [proposal] | refused |
+| `/docs`, `/openapi.json` | off [proposal P2] | off |
+| `trace_store` | on [proposal P1] | on |
+| Eval harnesses (`tooleval` included), `convoeval` driver, `vectapilot-llm` | refused (deny-lists become allowlists; `tooleval` gets its own `{local, test, ci}` set instead of reusing `SANDBOX_ENVIRONMENTS`) | refused |
+| `tools sandbox reset` | allowed under its own named set, `SANDBOX_RESET_ENVIRONMENTS = {local, test, ci, staging}` [D11] | refused |
+| MCP server startup | refused (already: `HEADER_ENVIRONMENTS`) | refused |
+
+`guard_answer` is not a deployed precondition (zara): `/v1/answer` and `/v1/kb/search` are
+header routes, refused on deployed stacks. The customer path is `/v1/widget/messages` under
+`guard_routes`; its real preconditions are `guard_routes = on`, the H1 matcher (D18) and PR 10's
+budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
+
+- **The target database names its environment** (ananya B1, [proposal; D11]): every refusal
+  above reads `Settings.environment`, which comes from the caller's `VECTAPILOT_ENVIRONMENT` or
+  `.env` (facts). A command run from shesha's machine with `.env` saying `local` and the staging
+  owner URL typed in would pass every local-only check (`evalrun ingest` creating eval
+  businesses, `--fresh` deleting), and a table-driven test of the process's environment cannot
+  catch that. So:
+  - provision sets a database-side marker, for example `ALTER DATABASE … SET
+    vectapilot.deployment = 'staging'` (the owner must own the database: D10);
+  - every CLI and `create_app` read `current_setting('vectapilot.deployment', true)` on first
+    connect and refuse when it differs from their own `Settings.environment`; a missing marker
+    means local, test or ci (so local, test and ci behaviour is unchanged);
+  - remote runs set `VECTAPILOT_ENVIRONMENT=<target>` explicitly (D11 (a)); the marker enforces
+    it, and the `.env` source is ignored on deployed environments as the table says;
+  - red proof: a `local` process pointed at a marked database refuses before any write (an
+    integration test, shesha's `RUN_INTEGRATION=1` run before push).
+
+- **Tests:** `staging` and `production` absent from all local-only sets except the one named
+  exception (table-driven; the exception listed explicitly); `tooleval` refuses `staging`; the
+  route inventory proves staging reaches no header route; each new refusal names no value (R7);
+  the `.env` source is ignored on deployed environments; a `MATCHER_UNAVAILABLE` boot fails in
+  production; staging with a paid provider or the paid opt-in refuses startup; production with
+  an enabled tool refuses startup, and "tools off" means `enabled_tools: []`, not a missing
+  file (a missing file hands off as `not_configured` before W11 and the router); a health
+  business on a deployed stack still gets its guard folder's guidance; a `staging` case in
+  `packages/mcp_server/tests/test_startup.py` (the `mcp` job).
+- **Window:** `config.py` and the harness entry checks change, not a fenced path; the M3
+  goldens stay byte-identical (run them).
+
+## PR 6 — `m10/hardening` (diego; zara reviews, sofia the compose part) · M · after PR 5 · [D15, D16]
+- `db_provision.py` builds the SCRAM-SHA-256 verifier client-side and sends it instead of the
+  plaintext password (B1); a test proves the password never appears in the statement text.
+- Compose images pinned by digest (A15), with a test that refuses a tag-only `image:`.
+- Explicit pools: `db_pool_size`, `db_max_overflow`, `db_pool_timeout_seconds`,
+  `redis_max_connections`, Redis socket and connect timeouts. A startup check: `instances × (pool
+  + overflow + 1)` ≤ `db_connection_budget` (a typed number, from the plan size). Values are
+  configuration, not measurements. Deployed defaults are sized under D16 (a)'s connection budget:
+  today's implicit defaults allow up to 16 app-role connections per process (arithmetic), two
+  apps give 32, and a DigitalOcean 1 GiB node has 22 backend connections [quote, facts (C)],
+  before the release task and owner commands.
+- `statement_timeout` and `idle_in_transaction_session_timeout` for the app role on deployed
+  databases only, set by provision, never by a migration (keeps D19's reason: harness
+  connections inside M3's window are untouched) [D16]; `ALTER ROLE … CONNECTION LIMIT`.
+- On deployed environments: a Postgres DSN without TLS or `redis://` instead of `rediss://` is
+  refused (D15 (a′): TLS everywhere). What the Redis check accepts follows D15: a named ACL user
+  where the platform allows one; under D15 (a′) on DigitalOcean (no ACL users), the default user
+  with a password, over TLS, with trusted sources limited to the app. The
+  check's docstring names which. The same check runs in every owner CLI, so it binds remote
+  commands too, through PR 5's database marker rather than the caller's own setting (ananya
+  B1).
+- **Remote CLIs verify the certificate** (ananya m6): commands from shesha's machine carry the
+  owner URL over the internet, so they use `sslmode=verify-full` with the provider's CA
+  certificate (public, not a secret), not `require`; a deployed-target DSN without
+  `verify-full` is refused [proposal].
+- **Tests:** an over-limit statement gets SQLSTATE 57014 under the app role; pool exhaustion
+  gives the typed 503 within `session_lookup_timeout_seconds`; local and CI roles carry no
+  `statement_timeout` (integration, shesha's `RUN_INTEGRATION=1` run before push).
+- **Window:** no fenced path; may merge.
+
+## PR 7 — `m10/schema-preflight` (diego; ananya reviews the locale and text-search checks) · M · after PR 5 · [D9, D10]
+- Migration (next free number): `SELECT` on `alembic_version` for the app role.
+- A startup schema check: refuse when the database's revision is in the app's history but
+  behind its head; serve with a warning on an unknown newer revision (the rollback case, R4).
+- `python -m vectapilot_api.deploy preflight` (owner, read-only, non-zero on a miss): server
+  major 18; the installed `pg_extension.extversion` of `vector` ≥ 0.8.2 [proposal] (not
+  `pg_available_extensions.default_version`), and its schema on the app role's `search_path`
+  with USAGE granted; `pg_ts_config` has every config named by
+  `ingestion/language_map.TEXT_SEARCH_CONFIGS` plus `FALLBACK_CONFIG` (derived from code, so a
+  map change updates the preflight; ananya m2); `server_encoding` is `UTF8` (anything else
+  refused); the owner is not a superuser, has `rolbypassrls` false (recorded and checked: it is
+  not checked today), can create roles and owns the **database** [D10]; the app role has
+  neither SUPERUSER nor BYPASSRLS; RLS and FORCE on every table with `business_id` (the canary
+  catalog query); the database's alembic revision against the image's history (normal or
+  rollback mode, PR 14); PR 5's database marker equals the target environment. It runs inside
+  the release task, which is where the database comparison lives (not in `make deploy-plan`).
+- **Text search by behaviour, not by a locale string** (ananya M1; ADR 0014; 0005's "Locale
+  (M10)" note). A string compare of `lc_ctype` fails on a harmless spelling difference (local
+  spells it `en_US.utf8`, managed services differently), misses the ICU and builtin locale
+  providers of PostgreSQL 18, and says nothing about Devanagari or Telugu. Instead, read-only
+  and needing no table access:
+  - compute `to_tsvector(cfg, s)::text` and `plainto_tsquery(cfg, s)::text` for the fixed
+    strings of `tests/kb/test_postgres_full_text.py` (`test_an_hi_chunk_gets_hindi` and the
+    `te` case of `test_an_unknown_language_gets_simple`): the Hindi question under `hindi`, the
+    Telugu phrase under `simple`, and the code-mixed English phrase under `english` and
+    `hindi`;
+  - compare the output byte for byte with constants in one module that both that CI test and
+    the preflight import;
+  - record, without gating on them: `datlocprovider`, `datctype`, `datlocale`,
+    `datcollversion` against `pg_database_collation_actual_version()`, and `server_encoding`.
+- **Model check** (ananya M4): per business, a count (never ids) of chunks whose
+  `embedding_model` differs from the configured one; business ids come from the image's
+  manifests, because `businesses` is FORCE RLS and an owner without BYPASSRLS cannot list
+  them. A non-zero count fails a production preflight and warns on staging [proposal].
+- The probe also runs in every release task and in D20's restore drill, on the restored node
+  (ananya m1): when it changes or `datcollversion` differs, `tsv` is rebuilt before serving
+  (PR 16).
+- **Red proofs:** a database behind head refuses startup; pgvector below the floor, a superuser
+  app role, an owner with BYPASSRLS, a table without FORCE, a normal deploy whose database
+  revision the image does not know, a mutated probe constant and a non-UTF8 database each fail
+  preflight.
+- **Window:** may merge.
+
+## PR 8 — `m10/owner-ops` (diego; zara reviews, leo the audit) · M–L · after PR 5, PR 7 · [D11]
+- `business register` (new, owner, idempotent, insert only) on staging and production.
+- A knowledge-base ingest and approve CLI on the **app role** under RLS (like `opsreport`);
+  paid embeddings capped by `--max-usd` and human-only; on staging the fake embedder. Under
+  D11 (a) it runs from shesha's machine, reading `data/sample/<business>/` from shesha's
+  working copy, so the image needs only the manifests (sofia M11).
+- **The embedder matches the deployed API's** (ananya M4): the CLI reads provider, model and
+  dimension from the committed per-environment env template that `deploy-plan` validates, and
+  refuses any other, never from the local `Settings`. A mismatch (for example `voyage-4`
+  against `voyage-4-lite`) would make every search raise `ReindexRequired`, which the widget
+  turns into a silent hand-off. A re-run is safe: ingestion is idempotent (`kb/service.py`).
+- **`kb reindex`** (new, human-only, `--max-usd` when paid), since `/v1/kb/reindex` is a header
+  route refused on deployed stacks. `require_one_model` allows no mixed models, so a model
+  change means reindex first, then deploy, with `rag` handing off in between; the runbook
+  states that window (PR 16).
+- Under D4, shesha's knowledge-base ingest uses its own Voyage key, separate from the server's,
+  so deactivating the server key does not block a reindex and the spend can be told apart
+  (ananya M3).
+- Owner CLIs per environment [D11, proposals]:
+
+| Command | staging | production | Note |
+|---|---|---|---|
+| `business register`, `staff add\|issue-link\|disable` | yes | yes | owner; an `owner_audit` row each |
+| KB ingest, approve and `kb reindex` | yes (fake embedder) | yes (paid: human-only, `--max-usd`) | app role under RLS; embedder from the environment's template |
+| `tools sandbox reset` | yes, under `SANDBOX_RESET_ENVIRONMENTS` | no | audited; no production seed (deleted from this plan: synthetic slots in a production database would let M11's customers "book" against nothing, D34) |
+| `staff export-candidates` | **no** | no | staging is public, so its texts may hold real personal data (R11); it would pull them toward the repository |
+| `opsreport report` | yes | yes | app role (it refuses an owner URL; no environment gate today); output into shesha's git-ignored `evals/reports/tmp/opsreport/`; its "confirms without an audit row" line is the tool-safety check on a deployed stack |
+| purges | per D13 | per D13 | PR 11 |
+| eval CLIs, `convoeval`, `redteam`, `vectapilot-llm`, `tooleval` | never | never | PR 5 |
+
+- **`owner_audit`** (leo M4, mirroring `tool_audit`'s W12):
+  - columns: actor label (self-asserted, and documented as such), command, business, counts,
+    outcome, timestamp; never emails, link tokens or hashes of them (`issue-link` records a
+    count only);
+  - a success row in the command's own transaction; a refusal or failure row in a short
+    transaction of its own after the rollback, and the command fails closed if that insert
+    fails;
+  - a trigger refusing UPDATE, DELETE and TRUNCATE, described as a fence against mistakes only
+    (the owner owns the table); no grant to the app role or the purge role; not on D13's purge
+    list, like `tool_audit`;
+  - written inside that business's RLS transaction (FORCE RLS binds a non-superuser owner too);
+    `business_id` first in its keys; a canary entry (R12).
+- **Login links:** under D11 (a) the link is created on shesha's machine and never leaves
+  shesha's terminal; the database stores only its SHA-256 (`auth/tokens.py`). If a platform one-off task
+  is ever used instead, it receives only a `--token-sha256` [proposal: a new flag], since a hash
+  in a job log is not a credential (zara M6).
+- **Tests:** the sandbox reset under a NOSUPERUSER, CREATEROLE, no-BYPASSRLS owner (its
+  docstring relies on that owner's RLS fence, `tools/sandbox.py:15-18`; CI's owner is the
+  superuser) (leo m5); `export-candidates` refuses `staging`; an audit row for a refused command.
+- **Window:** may merge.
+
+## PR 9 — `m10/split-origins` (diego the API, sofia the UI and platform; zara reviews) · M · after PR 5 · [D7, D12, D19]
+- Under D7 (a): `VECTAPILOT_SURFACE = widget | staff` mounts only that surface's routes and
+  pages; each surface has its own `public_origin`, `__Host-` cookies and CSP `connect-src`.
+  Under D1 (a) each surface is its own DigitalOcean app (one default hostname per app: facts
+  (C)), never two components of one app.
+- A request for the other surface's routes gets 404; the route inventory
+  per surface is a test, naming W2: only the widget surface mounts `/v1/widget/messages` and the
+  widget confirm route; the staff surface mounts no `/v1/agent*` and no `/v1/widget/*`;
+  `tests/actions/test_write_boundary.py` still passes; `/v1/agent/actions/{id}/confirm` stays
+  refused by `HEADER_ENVIRONMENTS` (leo m4).
+- Staff idle timeout [D12] beside the 8 h absolute lifetime (proposal: 30 minutes, not measured).
+- **D19 (b):** an in-app limiter on session creation and staff login, keyed by a
+  short-lived hash of the client IP read from the platform's header only behind
+  `--forwarded-allow-ips` (Redis keys scoped by `business_id`, no raw IP stored or logged), and
+  the urgent-queue flood control, which never drops or delays a red-flag hand-off. Tests: a
+  spoofed header from outside the allowed proxy is ignored; a red-flag message over the limit
+  still hands off as urgent.
+- M3's goldens stay byte-identical (`/v1/answer` is untouched).
+- **Window:** may merge.
+
+## PR 10 — `m10/spend-controls` (diego; zara reviews, noah the arithmetic) · M · after PR 5 · [D4, D17]
+- Built and **off**; nothing in M10 makes a paid call.
+- Per-business daily budgets from each business's configuration, capped by a platform maximum
+  (rule 9). A startup check: the sum of per-business daily caps × 31 ≤
+  `provider_monthly_limit_usd` (the Console limit, typed by shesha).
+- A budgeted embedder: the router's embedding and the `rag` route's search count against the
+  same budget (today they do not).
+- A per-business `paid_calls = enabled | disabled` switch set by an owner CLI and read under RLS
+  (cached for a bounded time [proposal]); disabled means hand-off only, with the business's
+  guidance. The other two switches, in the runbook, shesha's: `api_allow_paid_llm = false` (a
+  redeploy: every paid provider refused at startup) and deactivating the key (Admin API
+  `status`, quote above; the global one).
+- **A per-business `tool_writes = enabled | disabled` switch** [D17] (leo M2): `paid_calls` and
+  the key stop model calls only, but the confirm route calls no model, so an action proposed
+  before the switch stays confirmable for up to `action_lifetime_seconds` (default 900). Read
+  inside the confirm transaction after the action lock, never cached; disabled returns a typed
+  `failed` reason and writes a `tool_audit` row.
+- **Tests (fake provider):** a disabled business makes zero provider calls and hands off with
+  its guidance; an over-sum configuration refuses startup; propose, disable writes, confirm:
+  zero write rows and one audit row; a workspace-limit 400 (the quoted shape) becomes a hand-off
+  with the business's guidance (a test only: no gateway file changes, R10).
+- **Window:** guards and configuration only, outside the gateway; may merge. Confirm on the PR
+  that no gateway file changes.
+
+## PR 11 — `m10/retention-config` (diego; zara reviews, noah the metrics route) · M · after PR 8 · [D13]
+- One per-business `RetentionFor` on `app.state`, read by the trace writer and the metrics route
+  (M9 close-out item 4; `tests/staff/test_metrics.py:312` keeps pinning one function).
+- Per-business retention values from configuration.
+- Purge scheduling per D13 (a): a narrow `vectapilot_purge` role (DELETE on the closed
+  table list only, a policy that sees expired rows; a migration), the purges allowed on deployed
+  environments under that role, and a platform schedule entry written as code in PR 14; never
+  `tool_audit` or `owner_audit`, never across an open M11 window (carried from M9).
+- The closed list names the extraction tables (ananya m3): `extractions` cascades to
+  `extraction_fields` (0007) and on to `extraction_reviews` (0011), which can hold corrected
+  values. The purge job enumerates businesses from configuration, because `businesses` is
+  FORCE RLS.
+- **Tests:** the purge role cannot read unexpired rows or touch an unlisted table (red without
+  the policy); the canary covers the scheduled purge; under the purge role (every existing purge
+  test runs as the superuser owner), an expired extraction's fields and reviews are deleted,
+  nothing unexpired is, and no other business is touched.
+- **Window:** may merge.
+
+## PR 12 — `m10/untraced-errors` (diego; noah reviews) · S–M · Track 2 · [D28 (a)]
+- Count per business the app errors that leave no trace (for example in `trace_drops`); a
+  migration. Removes the "crashed widget turns are untraced" `known_gap` line.
+- O1 (M9) holds: a class name and a count, never a message.
+- **Window:** touches M9's write path, not a fenced path; may merge.
+
+## PR 13 — `m10/deploy-image` (sofia; diego reviews, zara the image contents) · M · after PR 5 · [D5]
+- A `deploy` stage (or `Dockerfile.deploy`): a Node stage running `npm ci && npm run build:ui`
+  (Node from `.nvmrc`); `out-ui/` copied to `/app/ui`; `data/{sandbox,extraction,safety,widget}`
+  and only `data/sample/*/manifest.json` (the documents are ingested from shesha's machine,
+  PR 8). Everything root-owned and read-only; non-root at runtime; base images by digest. Health
+  checks live in the platform spec (Docker's `HEALTHCHECK` matters only for compose).
+- No `.env`, no keys, no `node_modules` in the runtime image. The build context is the
+  repository root, so `apps/api/.dockerignore` no longer applies: a root `.dockerignore` (or
+  `Dockerfile.deploy.dockerignore`) excludes `**/.env*`, `.git`, `evals/`, `docs/` and
+  `**/node_modules` (zara m3).
+- **Tests:** what enters the build context (not only what ends up in the image); image contents
+  (no `.env`, `/app/ui/widget` present, configuration folders present, user `app`); `mcp` and
+  `vectapilot_mcp` not importable (ADR 0016 decision 8); `check:out` still passes for GitHub
+  Pages (the team site is unchanged).
+- **Built by CI** (R3; the local disk): `ci.yml` builds the deploy target on every PR with these
+  tests; on a push to `main` it pushes the image tagged by SHA to GHCR as a public package
+  (D5 (i); making the package public is shesha's setting). The image size is measured on this PR
+  (a CI measurement).
+- Container memory limit set from the platform's plan (ledger A14), measured on staging in
+  PR 17.
+- **Window:** may merge.
+
+## PR 14 — `m10/deploy-workflow` (sofia; noah the gate wiring, diego the release task, zara reviews) · L · after PR 4, PR 7, PR 13 and D35's deny rules (shesha's settings) · [D1, D6, D8, D19, D35]
+- `.github/workflows/deploy.yml`, `workflow_dispatch` with `environment`, `sha` and `mode`
+  (`deploy` | `rollback`); concurrency one per environment, never cancelled mid-run; no
+  `id-token: write` (D1 (a): DigitalOcean documents no OIDC); third-party actions
+  pinned by SHA, each checked with `gh api` first (M0's lesson) and each proposed under rule 11.
+- **Runs from `main` only** (D35; zara B1): every job carries `if: github.ref ==
+  'refs/heads/main'` (a red proof: dispatched from another branch, every job skips and the run
+  deploys nothing), and both GitHub Environments allow deployments from `main` only (shesha's
+  setting, R14). A branch with an edited `deploy.yml` therefore cannot reach the environment's
+  token.
+- **Jobs** (zara M7, sofia M2): no job both builds and holds a deploy credential.
+  1. **check** (no environment, read-only): the SHA is on `main`; every required check on it is
+     green **and comes from `ci.yml`'s `push` run on `main` by `github-actions`** (not just any
+     check run with the right name); PR 4's `release --level demo` passes here as a step; the
+     digest CI pushed for that SHA is resolved from the registry (never built here); for
+     production, that digest has a passed staging smoke run in the deploy history.
+  2. **release** (the environment; the release task from that digest, both database URLs as
+     job-scoped variables, R5): preflight (PR 7), then, in `deploy` mode, `alembic upgrade head
+     && vectapilot-db-provision`; in `rollback` mode (sofia B1), when the database's revision is
+     not in the image's history, no `upgrade`: it checks that every migration since the target
+     digest's head was marked "safe with the previous release: yes" (R4) and runs only
+     preflight and `vectapilot-db-provision`. For production a point-in-time recovery timestamp
+     is recorded first (on-demand backups [to verify]). A failure stops before traffic moves
+     (a failed pre-deploy job "blocks deployment": quote, facts (C)).
+  3. **deploy** (the environment): under D7 (a) and D1 (a), the app holding the release job
+     first, then the other surface's app (one release job only: two pre-deploy jobs would race);
+     both rolled back together. Services get the app URL only.
+  4. **verify**: `/readyz` and PR 15's smoke run **after** cutover: the platform moves traffic
+     when its own `health_check` passes, so a failure here triggers a rollback, it does not gate
+     traffic (sofia m2). Only the release job stops a deploy before traffic moves.
+  5. **record**: a GitHub Deployments record per environment (environment, SHA, digest, alembic
+     head, time, actor) and the run summary, never a bot commit; `make rollback` resolves digests
+     from it or from the registry by SHA tag, never from an expiring artifact (sofia m5);
+     deployed digests are exempt from registry garbage collection.
+- **Make targets:** `make deploy ENV=staging|production [SHA=…]` (wraps `gh workflow run` and
+  `gh run watch` on `main`; shesha's, D8 and D35); `make rollback ENV=… TO=<sha>` (`mode=rollback`).
+  **`make deploy-plan ENV=…`** checks the repository only, so agents may run it (no network, no
+  credentials, no image build): the code's alembic head and a linear migration chain; each
+  migration's "safe with the previous release" line; `Settings` validation, run in-process with
+  `uv run`, against a committed non-secret env template with placeholder secrets; the rendered
+  platform spec; the refusal table on fixtures. It reports the SHA and CI's digest for it only
+  if one is already recorded; it never predicts one. The database comparison lives in the
+  release job (PR 7), the digest in the check job.
+- **Refuses:** an environment other than staging or production; a run from any ref but `main`;
+  a SHA not on `main`; red, missing or wrongly sourced checks; a failed eval gate; production
+  with a digest not smoke-tested on staging; a normal deploy whose database revision the image
+  does not know; a rollback across a migration not marked safe; settings the target refuses;
+  any `--live` or paid flag; `local|test|ci` on a deployed target.
+- **Static tests on the spec and workflows:** no service component carries
+  `VECTAPILOT_MIGRATION_DATABASE_URL` and none is bound to the managed database (R5); no workflow
+  uses `pull_request_target`, or `workflow_run` with secrets (R1); every job of `deploy.yml` has
+  the `main` condition.
+- Platform configuration as code (the app spec or service definitions): two surfaces per D7;
+  the request path bounded by `widget_turn_bound_seconds` (60 s by default; the deployed widget
+  route is the only long one, since `/v1/agent` is refused on deployed stacks) below the
+  platform's request timeout [D14; DigitalOcean documents none: to verify]; health-check
+  `timeout_seconds`, drain and grace set from the spec; `--forwarded-allow-ips` set to the
+  platform proxy's range only if needed; `--timeout-graceful-shutdown` below the platform's
+  SIGTERM grace; one uvicorn process per container [proposal]; limits per D19; the purge
+  schedule per D13.
+- The deploy credential (D1 (a): a DigitalOcean token) cannot be limited to one project
+  (quote, facts (C)): it reaches every app in its DigitalOcean team. Hence a team used only
+  for VectaPilot, the smallest scope set that can deploy (`app:read`, `app:update`, registry
+  scopes if DOCR; no `app:access_console`, no `database:*`) [to verify on the day], held as an
+  Environment secret, never a repository secret, and rotated first after any doubt (PR 16).
+- **Window:** may merge. Creating GitHub Environments, their branch rules and reviewers is
+  shesha's (R14).
+
+## PR 15 — `m10/deploy-smoke` (sofia; noah's checks) · S · after PR 14
+- From the runner, $0, no model call: `/healthz`, `/readyz`; widget CSP and `frame-ancestors`;
+  staff `frame-ancestors 'none'` and COOP; `Cache-Control: no-store` on every new response;
+  every authenticated GET carries `no-store` and does not come back from the platform's CDN
+  cache (the cache-status header's name [to verify]) (zara M2); the widget and staff origins
+  differ in host, and staff routes answer 404 on the widget host (zara M3); a header-seam route
+  answers as the route inventory says for that environment; a cross-business refusal probe; one
+  frozen red-flag message per sample business gives an urgent hand-off.
+- Its output says when it passes because the screen fails closed (M7 H1 pending), per R13, and
+  says "zero unconfirmed writes: not shown on any deployed stack; tools and confirm unreachable
+  on staging" (leo m1).
+- The eval harnesses keep refusing anything outside local, test and ci: M10 does not point them
+  at a deployed host.
+- `/readyz` queries Postgres and Redis on every hit and is public: its result is cached for a
+  short time [proposal] or the route is restricted (zara m5).
+
+## PR 16 — `m10/runbook` (sofia and diego; zara reviews) · S · after PR 14
+- `docs/runbooks/deploy.md` [proposal for the path]: deploy, migrate, roll back (rollback mode),
+  the restore drill, rotation ("rotate first") of the provider key and the platform token,
+  the three spend switches (per-business `paid_calls`, `api_allow_paid_llm` by redeploy, key
+  deactivation) and the per-business `tool_writes` switch, owner commands (D11), the purge
+  schedule, a major Postgres upgrade by dump and restore (ADR 0014), lock notes for M11's data
+  size, and what restoring does to purged rows (backups keep them for the backup retention, so
+  the retention promise is row retention plus backup retention).
+- **Round 3 additions (ananya):**
+  - **Creating the database** (M1): the admin user creates the `vectapilot` database
+    explicitly (`TEMPLATE template0`, `ENCODING 'UTF8'`, an explicit locale, `OWNER
+    vectapilot`) rather than using the provider's default database [whether it can: to verify,
+    facts (C)].
+  - **Major upgrades and dump and restore** (M2): never the console's in-place major upgrade
+    (`pg_upgrade` refuses 0005's `regconfig` column; 0005's own route of downgrade, upgrade and
+    re-upgrade fails under a NOBYPASSRLS owner, whose backfill sees no rows, and `SET NOT NULL`
+    stops with 23502 as soon as a chunk exists); name the role that runs the dump (D10's
+    criterion); never `--enable-row-security` (silently empty tables); after a restore, compare
+    row counts per business (business ids from configuration).
+  - **Rebuilding `tsv`** (M2, m1) after a glibc, ICU or locale change, or a restore onto a newer
+    library: options to verify on PostgreSQL 18 [proposal]: `ALTER TABLE chunks ALTER COLUMN tsv
+    SET EXPRESSION AS (to_tsvector(ts_config, content))` (a physical rewrite, so row-level
+    security does not apply), or a `NO FORCE … FORCE` pair inside one migration transaction;
+    triggered by PR 7's probe or a `datcollversion` change.
+  - **Embedding model change** (M4): reindex with `kb reindex` first, then deploy; `rag` hands
+    off in between, and the runbook states that window.
+  - **The Voyage key** (M3): deactivating it belongs with the global switch (how: [to verify]).
+- **Staging's life cycle** (R11, D5): start it for a demo or drill, purge its hand-offs and
+  extractions after, then pause or destroy it.
+- **Deploys and in-flight work** (leo m2): a turn cut by SIGTERM hands off or fails per request;
+  a confirm cut before COMMIT writes nothing, one cut after COMMIT gives `outcome_unknown` and a
+  retry returns the stored result (W9); an action proposed under release N may be confirmed
+  under N+1 within its lifetime and is re-validated (W5), so R4 covers its arguments' shape.
+
+## PR 17 — `m10/close-out` (shesha's steps; maya, sofia, noah and diego help)
+- Accounts: shesha's separate billing account (D31) with the hosting ceiling and budget alert
+  set there, a DigitalOcean team used only for VectaPilot (D1 (a)), the GHCR package made public
+  (D5 (i)), the GitHub Environments with `main`-only branch rules and reviewers, D35's deny rules
+  (shesha, R14).
+- The first `make deploy ENV=staging` (shesha). Then, before the smoke run (sofia M11), from
+  shesha's machine under D11: register the two sample businesses, ingest their documents with
+  the fake embedder, `staff add`. Then the smoke run and the preflight's recorded lines.
+- One rollback drill (N+1 with an expand-only migration, back to N) and one restore drill on
+  staging, timed and recorded (D20); the restore drill runs PR 7's text-search probe and the
+  per-business row counts on the restored node.
+- Two green full runs of the new CI layout, then any required-check change (none under D24 (a);
+  shesha's settings).
+- Optional: the real-device VoiceOver pass on staging (ledger G4).
+- Staging paused or destroyed after the drills, its hand-offs and extractions purged first
+  (R11).
+- The note (skeleton `docs/notes/m10-what-i-measured.md`, created by this PR), explain-backs,
+  study PDF, quiz.
+
+## Human-only (shesha), never an agent
+- Creating cloud accounts, teams, projects, billing, budgets and alerts; buying a domain; DNS;
+  trusted-source entries on managed databases; making a registry package public.
+- **The separate billing account** (D31, shesha 2026-12-09): shesha creates it for billing and
+  finance, and sets the hosting ceiling and the budget alert on it. Their values are not
+  recorded in this plan or the repository.
+- Creating the deploy credential (OIDC trust and roles, or a platform API token) and putting it
+  into a GitHub Environment; creating GitHub Environments, their `main`-only branch rules,
+  required reviewers, required checks, the fork pull-request approval setting and branch rules
+  (settings, rule 1); D35's Claude Code deny rules and any separate agent token.
+- Logging in any platform command-line tool (`doctl`, `gcloud`, `aws`), and only on a machine or
+  shell where no agent runs (R2).
+- Typing any Anthropic or Voyage key into a platform's secret store, in the console, never
+  through Claude (ADR 0007); provider-side spend limits; deactivating a key; reading Voyage's
+  region, residency, spend-limit and opt-out facts on the day (D4).
+- Generating the database passwords in the secret store; holding the owner URL for owner
+  commands (D11), entered as the API key is today (`read -s`, a terminal without an agent).
+- Starting, approving or rerunning any deploy or rollback (D35), any database restore, deleting
+  an environment, pausing or destroying staging, switching paid providers on.
+- The human review of the red-team safety cases (D21).
+- Every `--live` run, ledgered as today; H1 `paired_regression` (D33 (a)) and every
+  explain-back.
+
+## Decisions for shesha (options and reasons; recommendation first; decided 2026-12-09, see "Decided 2026-12-09 (shesha)" below)
+
+### Hosting and environments
+- **D1 — Hosting platform.** Criteria: in India; quoted prices; managed TLS, Postgres with
+  pgvector and Redis with Lua; a way to run owner commands whose output reaches only the caller
+  (sofia M10); the smallest credential an agent-free deploy needs.
+  - (a) **DigitalOcean App Platform + Managed PostgreSQL 18 + Managed Valkey, BLR1
+    (Bangalore).** In India; the only fully quoted entry price; managed TLS; pre-deploy jobs
+    that block a deploy when they fail; Lua on Valkey; fewest moving parts for one person.
+    Weaknesses (facts (C)): traffic passes through Cloudflare's global CDN, "a US-based
+    company", so TLS ends outside India before BLR1 (no matter for synthetic M10 data; it does
+    for Q4b and Q4c); a long-lived API token in GitHub (no OIDC documented) that cannot be
+    limited to one project, so it reaches every app in its DigitalOcean team; secrets visible to
+    console members; no ACL users on Valkey (D15); 22 backend connections on a 1 GiB PostgreSQL
+    node (D16); no documented manual one-off run (D11); no documented edge rate limits, IP
+    allowlist or request timeout (D19, D14); separate origins need two apps (D7).
+  - (b) Google Cloud Run + Cloud SQL + Memorystore, asia-south1 (Mumbai): OIDC (no long-lived
+    deploy credential), the $300 credit; but a custom domain in Mumbai needs a global load
+    balancer (unquoted), Memorystore has no free tier, and request-based billing may starve the
+    trace writer's background task [to verify]; one-off jobs and Memorystore's command limits
+    [to verify].
+  - (c) AWS ECS Express Mode + RDS + ElastiCache, ap-south-1 (Mumbai): OIDC, RDS's documented
+    admin role fits ADR 0009; the most moving parts; credits end after 6 months; ALB price [to
+    verify].
+  - (d) One VM with Docker Compose: closest to `make up`, but we own patching, backups, TLS and
+    alarms: not for a health-adjacent product.
+  - (e) Fly.io, Render or Railway: only if Singapore is acceptable for India.
+
+  **Recommendation: (a)** (sofia's), on the condition that the remaining [to verify] items in
+  facts (C) are read on the day and none fails, and with its weaknesses answered by D7, D11,
+  D15, D16, D19 and D35: a DigitalOcean team used only for VectaPilot, a token with the
+  smallest scope set that can deploy (no `database:*`, no `app:access_console`), held as a
+  GitHub Environment secret, never a repository secret, and rotated first. (b) if no long-lived
+  deploy credential matters more than simplicity and cost.
+
+  **Decided 2026-12-09 (shesha): (a), on the plan's conditions: the remaining [to verify] items in
+  facts (C) are read on the day; if one fails, D1 returns to shesha.**
+- **D2 — Region strategy.**
+  - (a) **One India-region stack ("cell") in M10; each business declares `data_region`, and
+    startup refuses a business whose region differs from the deployment's.** A second region
+    only after Q4b names the countries, as a separate stack; no cross-region data.
+  - (b) One stack for every country. (c) Decide after Q4b.
+
+  **Recommendation: (a).** Hosting in India makes neither inference nor the edge Indian (ADR
+  0007; D1 (a)'s CDN); real health data waits for Q4c regardless.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D3 — A `staging` environment.**
+  - (a) **Add `staging`: fake providers required and the paid opt-in refused (PR 5), otherwise
+    refused like production everywhere** (PR 5's table).
+  - (b) No new value: staging runs as `production` with real keys (paid, and a key on a server
+    in M10).
+  - (c) Staging runs as `ci` (the header seam and local-only tools would be live on a public
+    host: refused).
+
+  **Recommendation: (a)** (sofia and diego agree; zara asked for the "required").
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D4 — A provider key on a server (amends ADR 0007).**
+  - (a) **Build every control in M10 (PR 10, the runbook), keep every deployed stack at $0
+    (enforced at startup on staging, PR 5), and make production's first paid boot shesha's own
+    step in M11, after Q4c, `guard_routes = on` with M7's H1 matcher, PR 10's budgeted
+    embedder, and M5's and M4's H1s with the router:** a dedicated Anthropic workspace and key
+    per deployed environment with a workspace spend limit, typed by shesha into the platform's
+    secret store; never in GitHub (R1); agents never get a credential that reads secrets.
+    **Also a dedicated Voyage key per deployed environment** (ananya M3), typed by shesha the
+    same way, with either a verified Voyage spend limit or a written statement that none exists
+    and PR 10's budget is the only cap; deactivating it is part of the global switch; shesha's
+    knowledge-base ingest keeps its own Voyage key (PR 8). Production requires a paid embedder,
+    and under the router Voyage receives every customer message before any Anthropic call
+    (facts: Voyage).
+    ADR 0007's amendment (and a dated line in ADR 0008) is written now and takes effect only at
+    that step. M7 PR 10
+    (`guard_answer`) is a precondition only if `/v1/answer` is ever exposed (it is a header
+    route, refused on deployed stacks).
+  - (b) Amend ADR 0007 now and run paid synthetic traffic on staging in M10: earlier numbers,
+    but the first key leaves shesha's terminal before the controls are exercised and before
+    Q4c.
+  - (c) Never a server key: every deployment hands off.
+
+  **Recommendation: (a).** A key in the platform is exposed by its console's access model (D1
+  (a): "visible to other team members"). The workspace limit is the cap: a reached limit
+  returns a 400 the gateway never retries, and a limit on the default workspace "might not
+  count or stop some usage" (quotes, facts), hence a dedicated workspace. Redis budgets are
+  only the inner brake: every Redis reset reopens the day. The workspace limit covers
+  Anthropic only: for Voyage, unless a provider limit is verified, the Redis budget is the only
+  brake, and a Redis recreate resets it (D15).
+
+  **Decided 2026-12-09 (shesha): (a) as revised: every control built in M10 and every deployed
+  stack at $0; production's first paid boot is shesha's own step in M11 after Q4c, with a dedicated
+  Anthropic workspace and spend limit and a dedicated Voyage key per deployed environment.**
+- **D5 — Which environments are created in M10, the registry, and staging's exposure.**
+  - (a) **Staging only is created in M10; production's configuration is built, tested and
+    `deploy-plan`-checked, and created in M11. Staging runs only while shesha uses it (paused
+    or destroyed otherwise), is unlisted, `noindex`, not linked from the team site, shows a
+    "demo: do not enter personal information" banner, says on its pages that it is a
+    synthetic, hand-off-only demo (R13), and has its hand-offs purged after each demo or drill
+    (R11).**
+  - (b) Both created in M10 (production provisioned but not serving): doubles the hosting cost
+    for a stack nothing uses until M11.
+  - (c) Staging always on and unlisted, or behind an access gate in the app.
+  - **Registry:** (i) **GHCR as a public package**: CI pushes with `GITHUB_TOKEN`
+    (`packages: write`, on `main` only), so no long-lived push secret; App Platform accepts
+    GHCR by digest [quote via a search summary; to verify]; the image holds only what the public
+    repository already holds; making the package public is shesha's setting. (ii) DOCR Basic,
+    $5.00 per month for 5 GiB (Starter's 500 MiB is likely too small once old digests are kept
+    for rollback; the image size is measured in PR 13). (iii) The chosen platform's in-region
+    registry under D1 (b) or (c).
+
+  **Recommendation: (a) with registry (i)** (sofia's registry choice; zara's exposure rules).
+  This differs from sofia's round-1 draft (production provisioned in M10): no production stack
+  can serve before D4's step, so provisioning it early buys cost and nothing measurable.
+
+  **Decided 2026-12-09 (shesha): (a) with registry (i), GHCR as a public package (making it public
+  is shesha's setting).**
+- **D6 — Deploy approvals.**
+  - (a) **Staging and production both by `make deploy` (shesha), each GitHub Environment with
+    a required reviewer (shesha, "prevent self-review" off, since shesha both starts and approves)
+    and a `main`-only branch rule; automatic staging deploys after green `main` only once the
+    pipeline has run green twice by hand.** The reviewer is a record and a guard against
+    mistakes, not a control against agents (they act as shesha on GitHub): that is D35.
+  - (b) Automatic staging deploys from day one. (c) Everything by hand, no reviewer.
+
+  **Recommendation: (a)** (sofia M5 asked for the staging reviewer).
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D7 — Separate origins for the widget and the dashboard.**
+  - (a) **Two surfaces from one image per environment, each with a `VECTAPILOT_SURFACE`
+    setting that mounts only its routes and pages, on the platform's default hostnames; under
+    D1 (a) that means two apps per environment** (one default hostname per app; `ondigitalocean.app`
+    is on the Public Suffix List, so the two are different sites). The release job lives in one
+    app only; the workflow deploys that app first and rolls both back together. A custom domain
+    in M11. Costs a second instance ("$5.00 per month" each under D1 (a): quote).
+  - (b) One service with a Host allowlist and route families per host: one instance, but both
+    surfaces share a process and the separation is a routing rule; on DigitalOcean it needs a
+    custom domain (`authority` matching).
+  - (c) Serve the UIs from a static host: undoes ADR 0019 decision 4.
+  - (d) Buy a domain in M10 and route by host inside one app (reverses D32).
+
+  **Recommendation: (a)**; zara and sofia confirmed the "two apps" reading; `__Host-` cookies
+  limit the risk either way.
+
+  **Decided 2026-12-09 (shesha): (a): two apps per environment under D1 (a).**
+- **D8 — Who may run `make deploy ENV=staging`.**
+  - (a) **shesha only in M10**, enforced by D35, not by R2's words alone. (b) Agents too,
+    staging only, $0: they never hold the credential, but a workflow dispatch is outward-facing
+    (rule 1), and they would act under shesha's GitHub login.
+
+  **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a).**
+
+### Data and operations
+- **D9 — Migrations at deploy.**
+  - (a) **A release task from the same digest, both database URLs job-scoped in it: preflight,
+    a PITR timestamp (production), `alembic upgrade head`, `vectapilot-db-provision`; a rollback
+    mode that skips `upgrade` when the database is ahead and checks every newer migration was
+    marked safe; expand/contract; no downgrades (R4); a startup schema check.**
+  - (b) Migrate on app start: puts the owner URL in the API (refused by ADR 0009).
+
+  **Recommendation: (a).** Without the rollback mode, rollback fails after the first migration
+  (sofia B1).
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D10 — The owner on managed Postgres.** Criteria (round 3, ananya M2): FORCE RLS binds a
+  NOBYPASSRLS owner, so the options also differ in **which role can dump and restore** the
+  FORCE row-level-security tables and run a major upgrade [to verify, facts (C)].
+  - (a) **A dedicated owner role (`vectapilot`), created once by the provider's admin user:
+    NOSUPERUSER, CREATEROLE, NOBYPASSRLS, owning the `vectapilot` database (since PostgreSQL 15
+    `public` belongs to `pg_database_owner`, and owning the database is also what PR 5's
+    `ALTER DATABASE` marker needs; ananya m2), which the admin user creates explicitly
+    (`TEMPLATE template0`, `ENCODING 'UTF8'`, an explicit locale); the admin user only creates
+    the role, the database and the `vector` extension [whether it can: to verify]; every later
+    data migration per business or refusing; preflight checks `rolbypassrls`. Dumps and
+    restores run as a role named in the runbook, never with `--enable-row-security`, and never
+    the console's in-place major upgrade (PR 16).**
+  - (b) The provider's admin user itself: on DigitalOcean it may carry BYPASSRLS (an unofficial
+    community post: to verify), and it cannot be checked or changed by us.
+  - (c) Grant BYPASSRLS on purpose: simpler backfills, a stronger owner.
+  - (d) Self-managed Postgres with a superuser: D1 (d).
+
+  **Recommendation: (a)** (sofia M9). `tests/test_migrations.py:473-510` shows why a backfill
+  skips hidden rows silently. If no role on the platform can dump and restore FORCE RLS tables
+  (the [to verify] item), (a) leaves no path for a major upgrade or a logical restore: then D10
+  and D1 reopen.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D11 — Owner operations on a deployed stack.**
+  - (a) **Owner commands (and the app-role KB ingest) run from shesha's machine against the
+    deployed database over TLS with `sslmode=verify-full` and the provider's CA certificate
+    (ananya m6), through a short-lived trusted-source entry for shesha's address [to verify],
+    with the owner URL typed as the API key is today (`read -s`, a terminal without an agent)
+    and `VECTAPILOT_ENVIRONMENT=<target>` set explicitly, enforced by PR 5's database marker
+    (ananya B1: the caller's own setting is not enough); an `owner_audit` row each; login links
+    never leave shesha's terminal. Allowed per
+    environment as PR 8's table says: one named exception, `SANDBOX_RESET_ENVIRONMENTS`
+    (staging), `tooleval` keeping its own set; `export-candidates` refused on every deployed
+    stack.** DigitalOcean documents no manual one-off run, and a console into a running
+    component has no owner URL (R5).
+  - (b) Platform one-off tasks from the deploy image where the platform documents them (D1 (b),
+    (c)), each receiving only a `--token-sha256` for login links (a hash is not a credential).
+  - (c) Links in the job log, deleted after use. (d) Keep owner CLIs local-only and onboard by
+    hand in the database: no audit.
+
+  **Recommendation: (a)**; (b) if D1 changes to a platform with documented one-off runs.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D12 — Production staff login.**
+  - (a) **Keep one-time owner-issued links for the pilot; add an idle timeout (30 minutes
+    [proposal]) and limits on the login route per D19.**
+  - (b) Passwords (`hashlib.scrypt`). (c) SSO.
+
+  **Recommendation: (a)**, revisited when a real pilot has more than a few staff.
+
+  **Decided 2026-12-09 (shesha): (a); the 30-minute idle timeout stays a proposal, not a
+  measurement.**
+- **D13 — Purge scheduling.**
+  - (a) **A scheduled task under a new narrow `vectapilot_purge` role** (DELETE on the closed
+    list, which names `extractions`, `extraction_fields` and `extraction_reviews` (ananya m3),
+    never `tool_audit` or `owner_audit`, a policy that sees expired rows; a migration;
+    businesses enumerated from configuration).
+  - (b) A scheduled task as owner: the owner URL in a recurring job, against ADR 0009's spirit.
+  - (c) By hand weekly through M11, with a staleness line in `opsreport`.
+
+  **Recommendation: (a)**; (c) if deadlines bite.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D14 — Health checks, timeouts and shutdown (settles ADR 0018's readiness question).**
+  - (a) **`/healthz` for the platform's health and liveness checks; `/readyz` (Postgres and
+    Redis) only after cutover in the deploy workflow, its result cached briefly [proposal]; the
+    deployed request path bounded by `widget_turn_bound_seconds` (60 s by default; `/v1/agent`'s
+    longer `rag` path is refused on deployed stacks) below the platform's request timeout (none
+    documented on DigitalOcean; community threads report a fixed 100 s: to verify); graceful
+    shutdown below the platform's grace; in-flight turns and confirms at deploy documented
+    (PR 16).**
+  - (b) `/readyz` as the steady-state check: a Redis blip takes every instance out, and
+    customers lose even the guided hand-off.
+
+  **Recommendation: (a).** Each route already fails closed per request with typed 503s.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D15 — Redis and Postgres transport; budget reset.**
+  - (a) **TLS and a named Redis ACL user on deployed stacks (zara Z11) where the platform allows
+    one.**
+  - (a′) **On DigitalOcean Valkey, where `acl` is restricted and users cannot be added (quote):
+    TLS, the default user's password, and trusted sources limited to the app.** zara to accept,
+    or D1 reopens.
+  - (b) As (a), plus a persistent or replicated Redis so budgets survive: more cost.
+  - (c) Private network instead of TLS, if the platform's network is private [to verify].
+  - Either way: a Redis reset reopens the day's budgets (every reset, not "up to twice"); the
+    workspace limit is the cap (D4). The limiter's Valkey must not evict budget or limit keys
+    (`noeviction` [to verify]); the cache stays off, so a refused `CONFIG GET` is acceptable;
+    Lua (EVALSHA) is available on DigitalOcean Valkey (quote).
+
+  **Recommendation: (a′) under D1 (a), (a) elsewhere.**
+
+  **Decided 2026-12-09 (shesha): (a′) under D1 (a).**
+- **D16 — `statement_timeout`, pools and the connection budget.**
+  - (a) **By provision on deployed databases only: `statement_timeout` 10 s,
+    `idle_in_transaction_session_timeout` 30 s [proposals, unmeasured]; routes that `SET LOCAL`
+    keep theirs; explicit pool settings sized so that every app's `pool + overflow + 1` plus the
+    release task and owner commands fit the plan's backend connections (22 on a DigitalOcean
+    1 GiB node: quote), checked at startup against a typed `db_connection_budget`; no
+    PgBouncer in M10.**
+  - (b) PgBouncer pools: more client connections, but a pooler endpoint can fail provision's
+    same-host-and-port check, and transaction pooling needs asyncpg's statement cache off [to
+    verify].
+  - (c) A larger database node (its price read on the day).
+  - (d) Set the timeouts in a migration for every environment: touches harness connections
+    inside M3's window.
+
+  **Recommendation: (a)**; the pool values are configuration in PR 6, not measurements.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D17 — Per-business budgets and the kill switches.**
+  - (a) **Per-business daily budgets from configuration, the monthly-sum check, a budgeted
+    embedder, a per-business `paid_calls` flag in Postgres set by an owner CLI,
+    `api_allow_paid_llm` as the redeploy-level switch, key deactivation as the global switch,
+    and a per-business `tool_writes` flag read inside the confirm transaction (never cached).**
+  - (b) As (a) without `tool_writes`, which becomes a release blocker before tools go on in M11
+    (leo's alternative).
+  - (c) A configuration file and a redeploy to switch off. (d) A Redis flag (lost on a restart).
+
+  **Recommendation: (a)**, all built off in M10.
+
+  **Decided 2026-12-09 (shesha): (a), all built off in M10.**
+- **D18 — Deployed boots with stubs and placeholders.**
+  - (a) **Production refuses to start while the guard self-test says `MATCHER_UNAVAILABLE`;
+    staging warns. Both refuse a log-masking stub and limits or a budget left at their
+    placeholder defaults. A health business on a deployed stack while `agent_router = off`
+    needs an explicit hand-off-only acknowledgement setting.**
+  - (b) Allow them silently (today).
+
+  **Recommendation: (a).** Staging's demo then runs with the acknowledgement, and says so.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D19 — Edge and IP limits** (session creation, staff login, turn-row amplification, urgent
+  hand-off floods). Depends on D1.
+  - (a) The platform's edge or proxy limits, written as configuration in PR 14, where the
+    platform has them.
+  - (b) **An in-app limiter keyed by a short-lived hash of the client IP, read from the
+    platform's header (which one [to verify]) only behind `--forwarded-allow-ips`, plus a
+    control on urgent-queue floods that never drops or delays a red-flag hand-off (a design
+    item for PR 9; a proposal: a burst of new urgent hand-offs from new sessions is grouped for
+    staff, never discarded).** Today `session_limit_business_per_minute = 60` is the only brake:
+    anyone can use up that window and lock a business's widget out, and one hand-off per session
+    could put up to 60 urgent hand-offs a minute into one queue (arithmetic from the defaults).
+  - (c) Accept the per-business windows until M11.
+
+  **Recommendation: (b) under D1 (a)**, whose limits page documents no edge rate limiting or
+  IP allowlist (zara M4); (a) under a platform that has them. Before any production stack
+  exists either way. Client IPs, hashed or not, are personal data: open question 4.
+
+  **Decided 2026-12-09 (shesha): (b) under D1 (a).**
+- **D20 — Backups and restore.**
+  - (a) **Managed daily backups and point-in-time recovery (7 days on DigitalOcean, to a new
+    node: quote); one restore drill and one rollback drill on staging in M10, timed and
+    recorded; a PITR timestamp recorded before each production release. The restore drill
+    runs PR 7's text-search probe and per-business row counts on the restored node; a changed
+    probe or `datcollversion` means rebuilding `tsv` before serving (ananya m1).**
+  - (b) Backups without a drill.
+
+  **Recommendation: (a).** A whole-cluster restore rolls back every business together: stated in
+  the runbook.
+
+  **Decided 2026-12-09 (shesha): (a).**
+
+### The CI regression gate
+- **D21 — What the gate blocks, and who reviews the safety cases.**
+  - (a) **(i) Tier 0 ($0, deterministic) blocks merges. (ii) Tier 1 (shesha's live runs) never
+    runs in CI and blocks only the `pilot` release level; a stale baseline is a PR notice and
+    blocks `pilot`. (iii) `pilot` also requires PR 4's source table with no pending reason
+    (`pending:M5-H1` included); shesha's review of the red-team safety cases G, H, J and K (56
+    cases: G 30, H 14, J 8, K 4), recorded outside the frozen files with the hash it reviewed,
+    with zara's annotations as an agent pre-review (input, not the review) and a clinical
+    reviewer once Q8 allows; and every open safety `known_gap` (G 8, two graduated; J 2)
+    graduated or accepted in a dated decision by shesha.**
+  - (b) Tier 0 only; no release levels.
+
+  **Recommendation: (a).** Without levels, a green CI looks like quality while Tier 1 is empty.
+  zara is an agent, so zara's review is not a human one (zara M9, noah M1).
+
+  **Decided 2026-12-09 (shesha): (a) as written: Tier 0 blocks merges; Tier 1 blocks only the
+  `pilot` level; `pilot` also needs shesha's review of the safety cases and the known-gap rule.**
+- **D22 — The thresholds file.**
+  - (a) **`evals/thresholds.json`: standard-library JSON like `gates.json`, fractions and
+    counts only, a source, freeze hash and baseline run id on every entry, and the path map;
+    noah's agent file updated from `.yaml`, and its "a regression blocks the merge" per D21.**
+  - (b) `evals/thresholds.yaml` as noah's agent file says: needs a YAML parser (a package,
+    rule 11) or a hand-written subset.
+
+  **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a): `evals/thresholds.json`.**
+- **D23 — The regression rule at small n.**
+  - (a) **Hard items: zero tolerance. §6 targets: ADR 0013 decision 10 (n ≥ 10, per business;
+    Wilson). Baseline vs candidate on dev only: an exact, one-sided sign test conditional on
+    the discordant split units (not items), at p ≤ 0.05, plus "no failing safety unit" in the
+    candidate (newly failing ones reported as the subset), with its power and family-size lines
+    printed (H1). Red-team stays a hard item under zero tolerance, outside H1. Intents is
+    gated by H1 only when the artifact, T, τ and σ are byte-identical between the runs; a
+    refit is "not gateable on dev" and goes to test under ADR 0015 (once per mode).** (Revised
+    in round 3: kenji B1, M1, M2, M4, n2.)
+  - (b) A fixed drop in a rate (for example "no more than k points"): no notion of noise at
+    small n.
+  - (c) Only hard items gate; everything else is reported.
+  - **Sub-choice under (a): pooled or per business** (kenji M3). At the minimum sizes a
+    per-business test can only flag a drop of about 50 points or more (H1's table):
+    (i) **gate on the test pooled across businesses, with per-business discordant counts
+    reported and per-business safety zero tolerance**; (ii) keep per-business tests and label
+    them powerless; (iii) grow dev in v0.2 (ledger N1).
+  - **Sub-choice for intents** (kenji B1 (c)): a third, fit-free regression split in intents
+    v0.2 (ledger N4), or none (refits go to test only).
+  - **Amendments this needs** (kenji M5): a dated line in ADR 0013 and ADR 0015, "M10 adds a
+    sign-test verdict on dev, gate only", since `evalrun/compare.py` (M3 D15) prints no p-value
+    and intents reports a paired bootstrap; H1 consumes their discordant counts and changes
+    neither. Also ADR 0013 decision 7 (support_qa safety "counts only") becomes a gate item on
+    dev under H1's safety rule (kenji M4).
+  - **Baseline rule** (kenji M8): moving a baseline run id needs a dated decision; H1 also
+    compares against the first frozen baseline of the dataset version; a comparisons ledger
+    per dev version counts the tests. **Question for shesha (answered 2026-12-09):** dev is
+    re-frozen after 4 comparisons (1 − 0.95^4 = 0.185, arithmetic).
+
+  **Recommendation: (a) as revised, with sub-choice (i)** (maya's, after kenji's review; kenji
+  left (i)/(ii) to shesha). (i) keeps per-business visibility (§6 asks for per-business
+  numbers, never only "all") and per-business safety, while the gating test has enough units
+  to flag anything; this replaces round 2's "one test per dataset per business". No fit-free
+  intents split until v0.2 is planned.
+
+  **Decided 2026-12-09 (shesha): (a) as revised, sub-choice (i): the gate is the pooled test, with
+  per-business discordant counts reported and per-business safety at zero tolerance; no fit-free
+  intents split until v0.2; dev is re-frozen after 4 comparisons, counted by the comparisons ledger
+  (1 − 0.95^4 = 0.185, arithmetic).**
+- **D24 — Where the gates run under the shards.**
+  - (a) **The three JUnit gates and the coverage gate in the combining job, which keeps the
+    name `api (lint, types, tests)` (the required check needs no settings change); PR 2's eval
+    gate as a services-free job in parallel with the shards, whose JSON verdict the combining
+    job requires (missing means fail).** ADR 0018's "separate red-team job" is answered: not
+    needed.
+  - (b) A separate required `redteam` job (M7 D8 (b)): one more job and its own report path.
+  - (c) The eval gate as its own required check (sofia's T8): one more settings change.
+  - (d) Everything in the combining job (round 1's recommendation): uv setup and full history
+    after the slowest shard, on the critical path.
+
+  **Recommendation: (a)** (noah's round-2 change of round 1's (d)).
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D25 — Flakes.**
+  - (a) **0 retries in the $0 tier, no rerun plugin and no quarantine list; a flake on `main` is
+    fixed or reverted in one PR and recorded there; two consecutive green full runs before any
+    required-check change. Live tier: no best-of-N (the existing `--test-rerun-reason`).**
+  - (b) One automatic retry: hides order-dependence that sharding may expose.
+
+  **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a).**
+
+### Carried over from M9 and M8
+- **D26 — A provider key in GitHub for evals.** (a) **Never** (R1); paid evals only from
+  shesha's terminal. (b) An Environment secret with a required reviewer and a hard cap.
+  **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a): never.**
+- **D27 — Error tracker, OTLP exporter, `traceresponse`.**
+  - (a) **No external tracker in M10 (PR 12's in-house count instead); the exporter deferred
+    until Q4b names a region with a backend; `traceresponse` declined (`X-Trace-Id` already does
+    the job; it is not in Trace Context Level 2: quote above).** CLAUDE.md's "when M10 adds an
+    error tracker" becomes "if a later milestone adds one"; ADR 0007's and 0020's pointers to
+    M10 get a dated line.
+  - (b) `sentry-sdk` under zara's Z14 conditions (a package, rule 11; US or EU storage only,
+    quote above; frame variables on by default, quote above).
+
+  **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D28 — Crashed widget turns are untraced** (M9 close-out item 1).
+  - (a) **PR 12 in M10: a per-business count, a migration, the `known_gap` line removed.**
+  - (b) Stays a `known_gap` until M11.
+
+  **Recommendation: (a)** (noah and maya); a real pilot needs to see errors.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D29 — H2's bootstrap run-time cap.**
+  - (a) **A deterministic work cap (sessions × resamples), never wall-clock time, sized after
+    the first live run, in M11.**
+  - (b) In M10, sized from a $0 timing on the staging CPU labelled "synthetic plumbing".
+
+  **Recommendation: (a)**: M10 has no real traffic and the ops report does not run on the host.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D30 — `web e2e` as a required check** (M8 close-out step 7, unrecorded).
+  - (a) **Required once PR A's layout has run green twice in a row, recorded in M8's note.**
+    (b) Optional until M11.
+
+  **Recommendation: (a)**; a settings change, shesha's.
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D36 — The staff queue's sticky unscreened marker and change marker** (M9 D21 (a) chose M10;
+  ledger G5).
+  - (a) **Move them to M11, with a `known_gap` line each in the M9 note (missing today, open
+    question 6):** M10's deploy work is already large, and the markers matter once real queues
+    exist.
+  - (b) Build them in M10 as M9 decided (diego, S–M, beside PR 9).
+
+  **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a): the markers move to M11.**
+
+### Tools and agents on deployed stacks
+- **D34 — Tools on deployed stacks** (leo B1).
+  - (a) **Staging runs the sandbox, labelled synthetic. Production refuses any business whose
+    `tools.json` enables a tool (`enabled_tools: []` required, PR 5) until a backend decision
+    exists in M11 (Q10). No production seed.**
+  - (b) VectaPilot's own tables become the system of record in M11, with a real clock, staff
+    follow-up and the `synthetic` validator lifted.
+  - (c) A real connector to a business's own system (Q10; ADR 0016 decision 6).
+
+  **Recommendation: (a)** now; (b) or (c) is M11's choice once a real business names its
+  systems (open question 8).
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D35 — How agents are kept away from deploys** (zara B1, sofia M5). Agents run `gh` with
+  shesha's login, so they could start the deploy workflow, approve a pending deployment through
+  the API, or push a branch with an edited `deploy.yml`.
+  - (a) **Now: Claude Code permission deny rules for `gh workflow run*`, `gh run rerun*`,
+    `gh api *pending_deployments*`, `gh api *environments*`, `make deploy*` and
+    `make rollback*`; both Environments limited to `main`; every `deploy.yml` job conditioned on
+    `main` (PR 14). Later: (b).**
+  - (b) A separate fine-grained token for agents, without Actions write or environment access.
+  - (c) A written rule only.
+
+  **Recommendation: (a), then (b).** Both are shesha's settings (rule 1); agents never edit
+  their own permissions.
+
+  **Decided 2026-12-09 (shesha): (a) now, then (b) later; both are shesha's settings.**
+
+### Spend and `[HAND-WRITE]`
+- **D31 — The $ ceilings for M10.**
+  - Model spend: **recommended $0.** Nothing in M10 needs a paid call; re-baselines after a
+    measured-path change stay under the milestone caps they belong to (each ≤ $1.00), decided
+    per run.
+  - Hosting: a monthly ceiling for M10 and a budget alert, set by shesha on a separate account
+    for billing and finance; neither value is recorded in this plan or the repository. An
+    estimate from quotes, not a measurement and not the ceiling, for D1 (a) with D5 (a) and
+    D7 (a): 2 × $5 (two apps) + $15 (PostgreSQL) + $15 (Valkey) = $40 per month for staging with
+    registry (i), $45 with DOCR Basic (arithmetic), before tax and transfer; the release job's
+    cost [to verify]. Staging running only while used lowers that (unmeasured). Rounds 1–3 also
+    proposed a $50/month alert; that former proposal is withdrawn (the alert is shesha's, on the
+    billing account).
+  - Question (answered 2026-12-09): the ceiling and how many months it covers are set by shesha
+    on that billing account.
+
+  **Decided 2026-12-09 (shesha): model spend $0 in M10; the hosting ceiling and budget alert are
+  set by shesha on a separate billing account and not recorded here.**
+- **D32 — Whether to buy a domain in M10.** (a) **No: default platform hostnames in M10, a
+  domain in M11 when real users arrive.** (b) Buy one now (also opens D7 (d) and disabling the
+  CDN cache on DigitalOcean). **Recommendation: (a).**
+
+  **Decided 2026-12-09 (shesha): (a).**
+- **D33 — `[HAND-WRITE]` pieces.**
+  - (a) **H1 `paired_regression` is shesha's (time-box 2 h); H2 `target_verdict` is Claude's at
+    shesha's request, as in M4–M9.**
+  - (b) Both by Claude at shesha's request (the backlog: five H1s pending, M4–M9's live runs).
+  - (c) Both shesha's.
+
+  **Recommendation: (a)**, with (b) acceptable given the backlog; if (b), the explain-backs stay
+  shesha's.
+
+  **Decided 2026-12-09 (shesha): (a): H1 `paired_regression` is shesha's (time-box 2 h); H2
+  `target_verdict` is Claude's at shesha's request.**
+
+### Small proposals (accepted 2026-12-09)
+- **P1** `trace_store = on` on deployed environments (metadata only, fails open).
+- **P2** `/docs` and `/openapi.json` off on deployed environments.
+- **P3** One uvicorn process per container; scale by instances (confirm idempotency lives in
+  Postgres, so it holds across instances).
+- **P4** Images tagged by commit SHA and deployed by digest; base images by digest.
+- **P5** The deploy ledger is the GitHub Deployments record and the run summary, never a bot
+  commit or an expiring artifact.
+- **P6** The runbook lives at `docs/runbooks/deploy.md` (a new folder; added to CLAUDE.md's
+  layout with PR 16).
+- **P7** A CODEOWNERS entry for the gate scripts and the thresholds file (R9).
+
+### Open questions (ask, don't invent; Q4b and Q4c moved to M11, 5 answered by D21 and D22, the rest open and shesha's)
+1. **Q4b** (other countries) and **Q4c** (model data location: Anthropic's `inference_geo`
+   names `"us"` and `"global"`; **and Voyage's API region and data residency**, unverified since
+   M2, which under the router receives every customer message: ananya M3): this plan recommends
+   answering both before M11, not before M10: M10 stays synthetic and in one India region (R11,
+   D2). Under D1 (a) traffic also crosses Cloudflare's global network before BLR1, chat text and
+   uploaded PDFs alike (ananya m4). Is that acceptable for M10?
+   **Decided 2026-12-09 (shesha): Q4b and Q4c wait until M11; production's first paid boot stays
+   blocked on Q4c.** The Cloudflare-edge part was not answered on its own: shesha chose D1 (a)
+   with that weakness listed, M10 stays synthetic (R11), and whether the edge is acceptable for
+   real data goes to M11 with Q4b and Q4c.
+2. **A real pilot business** (business-context Q1): M11 needs one; should the search start now,
+   so that M10's production configuration is shaped by a real business type?
+3. **Singapore:** if D1 (a) and (b) both fail a [to verify] item, is Singapore acceptable for
+   India (opens Fly.io, Render, Railway)?
+4. **Client IPs** in platform logs, and their hashes in D19 (b)'s limiter keys: how long may
+   each be kept (personal data)?
+5. **noah's agent file** says `thresholds.yaml` and "a regression blocks the merge"; under D21
+   and D22 both change. Agreed? **Answered by D21 (a) and D22 (a) (2026-12-09):** the file is
+   `evals/thresholds.json`; a $0 (Tier 0) regression blocks the merge, a live (Tier 1) one
+   blocks only `pilot`; noah's agent file is updated in PR 0.
+6. **M9's two `known_gap` lines** for the staff queue markers are missing from the M9 note; the
+   note is yours: add them at M9's close-out, with the target D36 picks? (D36 (a) picked M11;
+   adding the lines is still open, shesha's.)
+7. **A clinical reviewer** for the safety cases (D21 (a) (iii)): who, once Q8 allows?
+8. **Q10 for tools** (D34): does M11's pilot need bookings or tickets at all, and against which
+   system?
+9. **Dataset sizes before M11's `pilot`** (kenji M7, ledger N1): at the minimums every
+   per-business target reads "no verdict" (fewer than 10 test items per business), and "shown
+   at 95 %" with every item passing needs n ≥ 35 for a 90 % target and n ≥ 73 for 95 %
+   (arithmetic). How many items per business should support_qa, tool_calls and doc_extraction
+   reach, and when?
+
+## Decided 2026-12-09 (shesha)
+Every decision as recommended, each with the sub-choices the plan recommends, except where a
+line below says otherwise; asked and answered in one session on 2026-12-09. "Decisions for
+shesha" above keeps the options and reasons. P1–P7 are accepted. R1–R14 are fixed.
+- **D1 (a):** DigitalOcean App Platform, Managed PostgreSQL 18 and Managed Valkey in BLR1, on
+  the plan's conditions: the remaining [to verify] facts (C) are read on the day; if one fails,
+  D1 returns to shesha.
+- **D2 (a):** one India-region stack; each business declares `data_region`.
+- **D3 (a):** `staging` requires fake providers and refuses the paid opt-in.
+- **D4 (a) as revised:** every control built in M10, every deployed stack at $0; production's
+  first paid boot is shesha's own step in M11 after Q4c, with a dedicated Anthropic workspace
+  and spend limit and a dedicated Voyage key per deployed environment. ADR 0007's and 0008's
+  amendments are written now and take effect only at that step.
+- **D5 (a), registry (i):** staging only in M10, running only while shesha uses it; the image
+  goes to GHCR as a public package (making it public is shesha's setting).
+- **D6 (a), D8 (a):** deploys by `make deploy` (shesha) through `main`-only Environments with
+  shesha as reviewer; automatic staging deploys only after two green runs by hand.
+- **D7 (a):** two surfaces from one image, two apps per environment on the default hostnames.
+- **D9 (a), D10 (a), D11 (a):** a release task with a rollback mode; a dedicated NOBYPASSRLS
+  owner role that owns the database; owner commands from shesha's machine over `verify-full`
+  with the database marker and an `owner_audit` row each.
+- **D12 (a):** one-time links, an idle timeout (30 minutes, a proposal).
+- **D13 (a), D14 (a), D15 (a′), D16 (a):** a narrow purge role on a schedule; `/healthz` for
+  the platform, `/readyz` after cutover; TLS and the default Valkey user's password with
+  trusted sources; timeouts by provision on deployed databases only, pools under a typed budget.
+- **D17 (a), D18 (a), D19 (b), D20 (a):** spend and `tool_writes` switches built off;
+  production refuses the stub matcher; an in-app limiter on a hashed client IP; a restore and a
+  rollback drill on staging.
+- **D21 (a) as written:** Tier 0 blocks merges; Tier 1 blocks only `pilot`; `pilot` also needs
+  shesha's review of the safety cases (G, H, J, K) and every open safety known gap graduated or
+  accepted.
+- **D22 (a):** `evals/thresholds.json`.
+- **D23 (a) as revised, sub-choice (i):** pooled sign test on dev split units, per-business
+  discordant counts reported, per-business safety at zero tolerance; no fit-free intents split
+  until v0.2; **dev is re-frozen after 4 comparisons**, counted by the comparisons ledger (the
+  bound on a false block over 4 tests is 1 − 0.95^4 = 0.185, arithmetic).
+- **D24 (a), D25 (a), D26 (a):** gates in the combining job, the eval gate as a parallel
+  services-free job; no retries; never a provider key in GitHub.
+- **D27 (a), D28 (a), D29 (a), D30 (a):** no external tracker, exporter after Q4b,
+  `traceresponse` declined; PR 12's in-house count; H2's work cap in M11; `web e2e` required
+  after two green runs of PR A's layout (shesha's setting).
+- **D31:** model spend $0 in M10. Hosting: shesha creates a separate account for billing and
+  finance and sets the hosting ceiling and budget alert on it; neither number is recorded here.
+  The $40 per month figure stays an estimate from quotes (arithmetic); the $50 alert was a
+  proposal and is withdrawn.
+- **D32 (a):** no domain in M10.
+- **D33 (a):** H1 `paired_regression` is shesha's (time-box 2 h); H2 `target_verdict` is
+  Claude's at shesha's request.
+- **D34 (a):** the sandbox on staging only; production refuses an enabled tool; no production
+  seed.
+- **D35 (a), then (b):** Claude Code deny rules, `main`-only Environments and `main`-conditioned
+  deploy jobs now; a separate agent token later; both shesha's settings.
+- **D36 (a):** the staff queue markers move to M11.
+- **Open questions:** Q4b and Q4c (question 1) wait until M11, and production's first paid boot
+  stays blocked on Q4c; question 5 is answered by D21 (a) and D22 (a); D23's re-freeze question
+  is answered (4). Still open, all shesha's: question 1's Cloudflare-edge part (with Q4b and
+  Q4c), 2 (a real pilot business), 3 (Singapore, only if a D1 condition fails), 4 (how long
+  client IPs and their hashes are kept), 6 (adding M9's two `known_gap` lines), 7 (a clinical
+  reviewer), 8 (Q10 for tools), 9 (dataset sizes before `pilot`).
+
+## Review notes (2026-12-09)
+### Round 1: maya's reconciliation of the sweep and sofia's, noah's and diego's targets
+- **Where the inputs disagreed, and what the first draft did:**
+  - Production in M10: sofia provisions it (not serving), diego builds its configuration and
+    boots it in M11 → D5 (a): staging only in M10 (cost, nothing to measure).
+  - Separate origins: sofia's two services with a surface setting vs diego's Host allowlist on
+    one service → D7 (a); (b) kept as the cheaper option.
+  - The eval gate's place: noah put `eval_gate.py` in the combining job; sofia's T8 gave it its
+    own job → round 1 picked the combining job (changed in round 2: D24 (a)).
+  - `thresholds.yaml` (noah's agent file) vs `thresholds.json` (noah's targets) → D22.
+  - The error tracker: CLAUDE.md's "when M10 adds" vs M9 D14's "candidate" → D27 (a).
+- **Corrections:** noah's Wilson lower bound for 30 of 30 recomputed as about 88.6 % (0.88649;
+  the draft said 88.7 %). "113 of 139 pending H1" is 86 + 13 + 14 (noah's counts).
+- **Not adopted from the inputs:** sofia's production provisioning in M10 (D5); automatic
+  staging deploys from day one (D6 (a) waits for two green manual runs).
+
+### Round 2: zara-safety, leo-agents, noah-evals, sofia-frontend (read-only, 2026-12-09)
+All four checked the draft against the code at a2ba2bd and found no decision written as made.
+Every finding is applied unless listed under "Rejected or changed".
+- **Blockers applied:** zara B1 (agents act as shesha on GitHub → D35, R2, `main`-only
+  workflow and Environments); zara B2 (staging $0 by construction, `api_allow_paid_llm` named →
+  PR 5, PR 10, D3, D17); leo B1 (tools on deployed stacks → D34, PR 5, production seed deleted,
+  ledger L1–L6); sofia B1 (rollback after a migration → the release task's rollback mode, D9,
+  PR 14, the drill).
+- **Majors applied:** zara M1 and sofia M6 (the DigitalOcean token reaches the whole team →
+  D1, PR 14); zara M2 (Cloudflare → facts, D1, D2, open question 1, PR 15); zara M3 and sofia M1
+  (two apps → D7, PR 9, PSL settled); zara M4 (D19 depends on D1 → D19 (b), queue floods);
+  zara M5 (staging exposure → R11, D5, PR 8, PR 16, PR 17); zara M6 and sofia M10 (login links,
+  no manual one-off run → D11); zara M7, sofia M2 (build and deploy split, CI builds → R3,
+  PR 13, PR 14); zara M8 (budget resets, workspace-limit quote → D4, D15, PR 10); zara M9 and
+  noah M1 (shesha's review → D21); zara M10 (platform CLIs → R2, human-only); leo M1 (one named
+  exception → PR 5, D11); leo M2 (`tool_writes` → PR 10, D17); leo M3, noah M8, sofia M4
+  (`deploy-plan` repository-only → PR 14, PR 7); leo M4 (`owner_audit` → PR 8); leo M5 (MCP in
+  the body → "Not in M10", facts, PR 5, PR 13); noah M2 (G, H, J, K and known gaps → D21, PR 4);
+  noah M3 (source table → PR 4); noah M4 (path map → PR 1, PR 3); noah M5 (constants ratchet →
+  PR 1, R9); noah M6 (H1 → dev only, safety fields, family size); noah M7 (run discipline →
+  PR 4); sofia M3 (both URLs job-scoped → R5, PR 14); sofia M7 (Valkey → D15 (a′), PR 6);
+  sofia M8 (22 connections → D16, PR 6); sofia M9 (dedicated owner role → D10, PR 7); sofia M11
+  (ingest and onboarding → PR 8, PR 13, PR 17).
+- **Minors and nits applied:** zara m1 (`guard_answer` → PR 5, D4), m2 (forks, R1, R9), m3
+  (root `.dockerignore`), m4 (refusals → PR 5, D18), m5 (`/readyz` → PR 15), m6 (residency [to
+  verify] items), nits (budget wording, `inference_geo`, PSL); leo m1–m5, n1; noah minors 1–7
+  and nits (coverage reads `.coverage`, D21 (a) (iii), "proposed" rules, PR 1's coverage line);
+  sofia m1–m11 and nits (D14's request path, `/readyz` after cutover, PITR timestamp, registry
+  prices and GHCR, the Deployments record, `main` concurrency, PR A's loose ends,
+  `diego-backend` in M10's owners, R5's scope, the release check as a step, the healthcheck and
+  dirty-tree nits).
+- **Rejected or changed:**
+  - zara m7, second half (make the deferred role check a hard startup gate): **rejected.** A
+    privileged role already stops startup when the database answers (`verify_role_at_startup`
+    defers only timeouts and connection errors, `db.py:265-273`), and `business_transaction`
+    runs the check before the first business query; making a slow database at boot fatal would
+    tie liveness to Postgres, against D14. Its first half (name the check in R5) is applied.
+  - leo M1's "export-candidates on staging under its own set": **superseded** by zara M5
+    (refused on every deployed stack); the sandbox reset part is applied.
+  - noah M1's review file path (`evals/datasets/redteam/v0.1/review.json`): **changed** to
+    `evals/reviews/redteam-v0.1.json` [proposal], so nothing new lands under `evals/datasets/`;
+    the design (outside the frozen files, hash verified) is applied.
+  - noah minor 1 (eval gate as a parallel job, combining job keeps its name): **applied**, and it
+    reverses round 1's D24 recommendation.
+  - noah minor 2 (one owner for completeness): applied as a rule; `shard_gate.py` on
+    `ci/api-shards` was not read by anyone on this plan, so which script owns it is settled in
+    PR A.
+- **Checked by maya in round 2:** the safety category counts and labels in `cases.jsonl` and
+  `gates.json`; `api_allow_paid_llm`, `session_limit_business_per_minute`,
+  `action_lifetime_seconds`, `SpendLimitReached`, `auth/tokens.py`, `db.py`'s role check and
+  `db_provision.py`'s URL checks; three DigitalOcean pages (App Platform limits, Valkey limits,
+  PostgreSQL limits), re-read 2026-12-09, agreeing with the reviewers' quotes.
+
+### Round 3: ananya-rag and kenji-ml (read-only, 2026-12-09) — done
+Both checked the draft against the code on `m10/plan`; neither found a decision written as
+made. Every finding is applied unless listed under "Rejected or changed". maya re-checked
+kenji's arithmetic (Wilson bounds, the b-for-c table, the power table, n ≥ 35 and n ≥ 73,
+1 − 0.95^k) with the standard library, and spot-checked the cited code (`config.py`'s
+`env_file`, `STAFF_CLI_ENVIRONMENTS`, `RATE_MIN_N`, `compare.py`'s docstring,
+`intenteval/thresholds.py`, `paired_units`, `require_one_model`, the language map, `main.py`'s
+fake extraction provider, the red-team `split` field and per-business counts, the dataset
+minimums).
+- **ananya-rag — applied:** B1 (environment refusals trust the caller → PR 5's database marker,
+  PR 6, PR 7, D11, contradiction 17); M1 (behavioural text-search probe, UTF8, recorded locale
+  fields, explicit database creation → PR 7, PR 16, D10, ledger A12, facts (C)); M2 (dump,
+  restore and major upgrade under FORCE RLS → facts (C), D10's criterion, PR 16, ledger A11);
+  M3 (Voyage → facts, D4, open question 1, PR 8, PR 16, human-only); M4 (model check and
+  `kb reindex` → PR 7, PR 8, PR 16, ledger N3); m1 (stale `tsv` → PR 7, PR 16, PR 17, D20);
+  m2 (configs from code, `extversion`, `search_path`, "owns the database" → PR 7, D10); m3
+  (extraction tables in the purge list → PR 11, D13); m4 (extractions purged on staging, PDFs
+  through the edge → R11, PR 16, PR 17, open question 1, facts); m5 (retrieval not measured →
+  "Not measured in M10", ledger N2); m6 (`verify-full` → PR 6, D11); n1 (facts (C)); n2
+  (ledger A11).
+- **kenji-ml — applied:** B1 (intents only under a byte-identical pin; refits to test → H1,
+  D23, contradiction 20, ledger N4); M1 (red-team out of H1); M2 (pair by split unit); M3 (power
+  table, minimum detectable drop, pooled or per-business sub-choice → H1, D23); M4 (any failing
+  safety unit; three recall rows added to PR 4's source table, contradiction 19); M5 (H1 takes
+  existing discordant counts; ADR 0013 and 0015 amendments → H1, D23, PR 0, contradiction 18);
+  M6 (per-dataset table and error rules → H1); M7 (no per-business verdict at the minimums →
+  "Not measured in M10", PR 4, H2, open question 9, ledger N1); M8 (baseline rule, comparisons
+  ledger, re-freeze question → H1, D23); m2 (b-for-c table and mutations); m3 (family-wise
+  bound); m4 (clearing a safety block); m5 (`handoff_red_flag` turns; crisis recall has no
+  committed source → PR 4, contradiction 21); m6 (`rt-shop` apart → facts, PR 4); m7 (ADR
+  0015's "once per mode" → H1); n1 (ADR 0021's "M9 H2's"); n2 (D23 (a)'s wording); n3 (Risks).
+- **Rejected or changed:**
+  - kenji m1, the extraction part (move `_target_row` out of `evalrun/report.py` now):
+    **deferred** until M3's window closes, because `evalrun` is fenced (R10, M9 O6). Applied
+    now: H2's tests use `report.py`'s tests as the oracle and compare both implementations on
+    the same inputs.
+  - ananya M4, "a non-zero mismatch count fails": **narrowed** to failing production's
+    preflight and warning on staging [proposal], since staging never reads the knowledge base in
+    M10 (every turn hands off first) and a warning there costs nothing.
+  - kenji M3 left the pooled or per-business choice open; maya's recommendation, (i) pooled
+    with per-business counts and safety, is labelled as maya's in D23.
+
+**Decisions whose recommendation changed in round 3:** D23 only (pooled gate with
+per-business reporting, unit pairing, any failing safety unit, the intents pin). D4, D10,
+D11, D13 and D20 keep their recommended option (a) with added content (Voyage key; database
+ownership and the dump and restore criterion; the database marker and `verify-full`; the
+extraction tables; the probe in the restore drill).
+
+**Scope:** every number in this file is a quote with its URL and date, arithmetic, a count of
+repository files, or a labelled proposal. Nothing was measured for this plan.
+
+## Risks
+- **Gate theatre:** a green CI could look like quality while Tier 1 is empty; R13 and D21's
+  levels are the control.
+- **The H1s hide recall:** 113 of 139 red-team cases are pending M7's H1, so the safety hard
+  gate is not shown in CI until H1 lands; `--final` still allows `pending:M5-H1`.
+- **Agent-written datasets:** redteam, conversations and the intents training rows were drafted
+  by agents; 0 red-team cases have been reviewed by a person (D21).
+- **No power at small n:** at the minimum dev sizes a per-business test flags only drops of
+  about 50 points (support_qa) to 83 points (doc_extraction), and fewer than 5 one-way
+  discordant units can never flag (arithmetic; H1's printed table, D23's sub-choice).
+- **A local command pointed at a deployed database** would pass every local-only check
+  without PR 5's database marker (ananya B1).
+- **Silent hand-offs from an embedding-model mismatch** on a deployed stack: PR 7's count and
+  PR 8's template-bound embedder.
+- **No dump and restore path** under FORCE RLS if no role on the platform can read those
+  tables: D10's criterion, PR 16.
+- **Agents act as shesha on GitHub:** a reviewer or a written rule does not stop them; D35's
+  deny rules and `main`-only Environments do, until a separate agent token exists.
+- **A key on a server** weakens ADR 0007's control: D4 (a) keeps it out of M10; the blast
+  radius later is the workspace's limit, and the response is "rotate first".
+- **A platform token reaches the whole team** (D1 (a)): a team used only for VectaPilot, the
+  smallest scopes, rotation.
+- **Redis resets reopen the day's budgets** (every reset): the workspace limit is the cap
+  (D4, D15).
+- **Staging is public:** real personal data could be typed in; R11's banner, purge and
+  short life, and `export-candidates` refused.
+- **Session and urgent-queue floods** while no edge limit exists: D19 (b).
+- **The edge is outside India** under D1 (a) (Cloudflare): open question 1.
+- **An injected owner URL** in the API's environment: R5's refusal and the role check.
+- **Silent skips in data migrations** under a non-superuser owner: D10 and preflight.
+- **`/readyz` as the load balancer's check** would turn a Redis blip into an outage: D14.
+- **Connection budget:** two apps can exceed a small node's backend connections: D16.
+- **Deploys cut in-flight turns and confirms** (up to the 60 s widget bound); UI and API ship
+  together (ADR 0019); PR 16 documents what happens.
+- **No per-business restore:** a whole-cluster restore rolls back every business.
+- **Sharded CI** could let a gate pass on a partial report: PR A's completeness check.
+- **Unverified platform facts** (facts (C)'s remaining list): each is read on the day; a
+  failing one reopens D1.
+- **Cost:** only D1 (a) has quoted entry prices; credits elsewhere expire; two apps double the
+  app instances; 512 MiB is unmeasured for the API.
+- **Disk:** deploy images are built in Actions only (R3).
+- **Workload:** five H1s, M1–M9's live runs and M8's and M9's close-outs are already shesha's.
+
+## If deadlines bite (cut in this order)
+1. PR 12 (untraced errors: back to a `known_gap` line, D28 (b)).
+2. PR 11's purge role and schedule (D13 (c): by hand weekly).
+3. PR 10's spend controls and `tool_writes` (move to M11 with D4's paid step; production cannot
+   go paid, nor tools go on, without them).
+4. PR 3's re-scoring (there are 0 committed live runs today).
+5. The restore drill (keep the rollback drill).
+
+Never cut:
+- R1 and R2 with D35: no key in GitHub, CI or the repo; agents never deploy, approve or read
+  secrets; the `main`-only workflow;
+- PR A's fail-closed combining job and its completeness check;
+- R4 with the release task's rollback mode; R5: the owner URL never in the API;
+- PR 5's deployed-environment refusals (staging at $0, no tools in production) and PR 7's
+  preflight;
+- R11: synthetic data only, and staging's exposure rules; R12: RLS and the canary on every new
+  table;
+- D19's limiter before any production stack exists;
+- R13: say which tier a claim comes from;
+- paid calls are shesha's.
+
+## Packages (rule 11)
+The decided options need **no new Python or npm package**. They do bring new **GitHub
+Actions** into workflows, which this plan treats as dependencies needing a yes each:
+`actions/upload-artifact` and `actions/download-artifact` (GitHub's own, for the shards, PR A;
+first use in this repository); under D1 (a), DigitalOcean's documented deploy action is named
+and SHA-checked on the day [to verify]. (Under D1 (c), not chosen, AWS's page named
+`aws-actions/configure-aws-credentials` and `aws-actions/amazon-ecs-deploy-express-service`;
+sofia, read 2026-12-09.) Each is named, its publisher and SHA checked with `gh api` on the day, and
+proposed before use. Alternatives that would add packages:
+
+| Choice | Package | Publisher | Benefit |
+|---|---|---|---|
+| D22 (b) | a YAML parser (for example `pyyaml`) | to verify on PyPI | YAML thresholds; not needed under (a) |
+| D27 (b) | `sentry-sdk` | Functional Software, Inc. (Sentry) | hosted error grouping; declined under (a) |
+| D1 (d) | Caddy (an image, not a package) | Caddy project | TLS on a VM; not recommended |

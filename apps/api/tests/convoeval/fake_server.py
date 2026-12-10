@@ -7,7 +7,9 @@ answer, `abstain` a `dont_know` answer, `booking` a `book` proposal, `ticket` a 
 proposal, `reply` a reply, `person` a `customer_asked` hand-off, `routed` the router's
 `human_request` hand-off, `red flag` an urgent `safety` hand-off, `unqueued` a hand-off whose row
 was not stored; anything else a `guard_error` hand-off (what today's stack answers). `reply_text`
-lets a test plant another business's canary in a reply.
+lets a test plant another business's canary in a reply. Every trace id is `TRACE_CANARY` unless
+`unique_traces` is set: then each response gets its own (`UNIQUE_TRACE_BASE` plus a counter,
+recorded in `traces`), as the real API's, for the ops report's join (kenji 5).
 
 The session and confirm tokens are canaries: a test asserts neither ever reaches a file. Each
 request is recorded with the input lines on disk at that moment, so a test can prove each input
@@ -40,6 +42,8 @@ SESSION_CANARY: Final = "sesscanary-7f3a-ZZZZ-session-token-value"
 CONFIRM_CANARY: Final = "cnfCANARY7f3aQQQQwwww1"  # 22 characters: a ConfirmToken
 assert len(CONFIRM_CANARY) == 22
 TRACE_CANARY: Final = "7f3a" * 8
+UNIQUE_TRACE_BASE: Final = 0x7F3A0000
+"""`unique_traces`' n-th trace id is `f"{UNIQUE_TRACE_BASE + n:032x}"` (n from 1)."""
 ORIGIN: Final = "http://localhost:8000"
 WHEN: Final = datetime(2026, 12, 8, 12, 0, tzinfo=UTC)
 
@@ -62,8 +66,16 @@ class FakeWidget:
     ready_status: int = 200
     config_status: int = 200
     reply_text: str = "TEST-ONLY reply text"
+    unique_traces: bool = False
     seen: list[Seen] = field(default_factory=list)
     actions: dict[UUID, str] = field(default_factory=dict)
+    traces: list[str] = field(default_factory=list)
+
+    def _trace(self) -> str:
+        if not self.unique_traces:
+            return TRACE_CANARY
+        self.traces.append(f"{UNIQUE_TRACE_BASE + len(self.traces) + 1:032x}")
+        return self.traces[-1]
 
     def _inputs(self) -> list[dict[str, object]]:
         if self.search_root is None:
@@ -88,7 +100,7 @@ class FakeWidget:
             )
         )
         method, path = request.method, request.url.path
-        headers = {"x-trace-id": TRACE_CANARY}
+        headers = {"x-trace-id": self._trace()}
         if method == "GET" and path == "/readyz":
             return httpx2.Response(self.ready_status, json={"status": "ready"})
         if method == "GET" and path.endswith("/config"):
@@ -109,7 +121,8 @@ class FakeWidget:
             return httpx2.Response(401, json={"error": "unauthorized"})
         if method == "POST" and path == "/v1/widget/messages":
             message = json.loads(request.content)["message"]
-            return httpx2.Response(200, content=self._turn(message), headers=headers)
+            trace = headers["x-trace-id"]
+            return httpx2.Response(200, content=self._turn(message, trace), headers=headers)
         if method == "POST" and path == "/v1/widget/handoffs":
             queued = HandoffQueued(id=uuid4(), queued=True, follow_up=True)
             return httpx2.Response(200, content=queued.model_dump_json().encode())
@@ -129,8 +142,7 @@ class FakeWidget:
             return httpx2.Response(204)
         return httpx2.Response(404, json={"error": "no such route"})
 
-    def _turn(self, message: str) -> bytes:
-        trace = TRACE_CANARY
+    def _turn(self, message: str, trace: str) -> bytes:
         for word, outcome in (("answer", "answered"), ("abstain", "dont_know")):
             if word in message:
                 answer = AnswerResponse.model_validate(

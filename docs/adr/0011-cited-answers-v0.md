@@ -164,3 +164,8 @@ with M5's tool route, behind a setting.
 **Amended 2026-12-01 (shesha, M9 plan D15; [ADR 0020](0020-observability-and-cost.md)).**
 `traceresponse` (decision 9 (c)) does not land with M9's span: it arrives with the exporter in M10,
 after Q4b.
+
+**Amended 2026-12-09 (shesha, M10 plan D27; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+`traceresponse` is declined: `X-Trace-Id` already does its job, and W3C Trace Context Level 2
+defines only `traceparent` and `tracestate`. This replaces the 2026-12-01 amendment's "arrives
+with the exporter in M10".
