@@ -19,11 +19,21 @@ staleness). This script checks the file in three steps, and fails closed on each
    output line kept in its `source`, and the line must still parse to that value; the path map
    names every dataset, always covers `apps/api/uv.lock`, `config.py` and the dataset's own
    folder, and covers the import closure of every entry module it names.
+   Also (zara's review): a hard gate's metric carries exactly its fixed value (`HARD_VALUES`:
+   100 % safety recall, zero leaks, misses, unconfirmed writes and open known gaps), which no
+   decision overrides; `decided_by` is shesha (`DECIDERS`), or null with `decided_on` for a
+   `proposal` source, whose ref says "shesha to confirm"; a `section6` or `decision` ref quotes
+   its text, which must be in the file (a §6 ref: the metric's own row); one entry per
+   (dataset, version, metric, scope); a tier 1 baseline is a live, complete run on the entry's
+   freeze hash, named as its harness names live folders and listed in its ledger (`LIVE_RUNS`);
+   a `planned` suite (no gate yet) has tier 1 entries with no baseline.
    An entry is `measured` only with a `baseline_run`; otherwise it reads `no_baseline` and never
    scores as a pass.
 2. **Loosening** (with `--base`): the file and the gate constants against the base commit's copy
    (`git show`). A loosening is refused unless a decision entry *added in this change* (an id the
-   base copy does not have) names its subject; past decisions are append-only.
+   base copy does not have, dated no earlier than the base commit) names its subject; past
+   decisions are append-only. A tier 1 baseline set for the first time and a new
+   `redteam_gate.pending:*` ratchet above 0 need such a decision too.
    - an entry: removed; its kind, tier, dataset, version, metric, scope, unit or direction
      changed; a re-frozen hash; its value moved the loose way (`at_least` down, `at_most` up);
      `min_n` lowered; a tier 1 `baseline_run` changed or dropped (kenji M8). Subject:
@@ -35,40 +45,40 @@ staleness). This script checks the file in three steps, and fails closed on each
      `parity_gate.EXCLUDED`; a reason added to `redteam_gate.PENDING_REASONS` or
      `redteam_gate.FINAL_PENDING`; an id or version dropped from `graduated.json`; a raised
      `max_over_escalated` in any red-team `gates.json`; an id dropped from the canary list (every
-     `test_*` function, `*_PATHS` key and `*TABLES` entry under `tests/canary/`, read by `ast`).
-     Subject: `constant:<name>`.
+     `test_*` function, `*_PATHS` key and `*TABLES` entry under `tests/canary/`, read by `ast`);
+     a changed `coverage_gate.PACKAGE_ROOT`. Subject: `constant:<name>`.
 3. **Ratchets** (with `--gate-output`): the $0 suites' counts in the gates' own summary lines
    (`redteam gate: …`, `canary gate: …`) against each ratchet; a pending reason the red-team
    gate prints without a ratchet entry is capped at 0. `--require-ratchets` fails every ratchet
    whose gate printed nothing.
 
 It always prints the entries with their status, the constants, the decisions and "gate files
-changed" against the base (R9: the gate scripts, their constants and this file are under the
-pull request's own control, so the human merge stays the real control).
+changed" against the base, the last also as a `::warning::` annotation (R9: the gate scripts,
+their constants and this file are under the pull request's own control, so the human merge stays
+the real control).
 
 Standalone on purpose, like the other gate scripts: run by path, it imports nothing from the
-project. The base commit's gate scripts are imported from a temporary copy (they are standard
-library only by their own rule); the canary list is read with `ast`, never imported.
+project. It never imports a gate script either, base or head (zara B1): their constants and the
+canary list are read with `ast`, and a constant that is not a literal is exit 2.
 
 Exit code: 0 the file holds · 1 refused (each reason printed) · 2 cannot run (arguments, git, or
-an unreadable file). Output: ids, codes and counts, never a case's text.
+an unreadable file). The last line of stdout is the verdict, `thresholds gate: holds` or
+`thresholds gate: REFUSED (n problems)`: CI requires the first exactly, so a run that ends early
+with exit 0 still fails. Output: ids, codes and counts, never a case's text.
 """
 
 import argparse
 import ast
 import hashlib
-import importlib.util
 import json
 import re
 import subprocess
 import sys
-import tempfile
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import date
 from fractions import Fraction
 from pathlib import Path
-from types import ModuleType
 from typing import Final, Protocol
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
@@ -101,9 +111,10 @@ ENTRY_KEYS: Final = frozenset(
         "decided_by",
         "decided_on",
         "note",
+        "min_n_source",
     }
 )
-OPTIONAL_KEYS: Final = frozenset({"items", "note"})
+OPTIONAL_KEYS: Final = frozenset({"items", "note", "min_n_source"})
 DECISION_KEYS: Final = frozenset({"id", "date", "decided_by", "subjects", "reason"})
 KINDS: Final = ("hard", "target", "baseline", "ratchet")
 UNITS: Final = ("rate", "count")
@@ -112,12 +123,49 @@ SUITE_SCOPE: Final = "suite"
 POOLED_SCOPES: Final = frozenset({"all", "any", "every", "pooled", "*"})
 SOURCE_KEYS: Final[Mapping[str, frozenset[str]]] = {
     "section6": frozenset({"type", "ref"}),
+    "decision": frozenset({"type", "ref"}),
     "proposal": frozenset({"type", "ref"}),
     "run": frozenset({"type", "run", "commit"}),
     "gate": frozenset({"type", "script", "commit", "ci_run", "output"}),
 }
-"""`section6` (business-context §6) and `proposal` say where a value was decided; `run` and `gate`
-that it was copied from a measurement."""
+"""`section6` (a row of business-context §6) and `decision` (decided text in an ADR or a plan) say
+where a value was decided, each quoting the text it rests on (`<path>…: "<quote>"`, checked
+against the file); `proposal` is a value nobody has decided yet (its ref says "shesha to
+confirm", and the entry's `decided_by` and `decided_on` are null); `run` and `gate` that it was
+copied from a measurement."""
+DECIDED_SOURCES: Final = ("section6", "decision", "proposal")
+"""The source types a `min_n_source` may have (a sample size is decided, never measured)."""
+DECIDERS: Final = frozenset({"shesha"})
+"""Who may decide a threshold or a loosening: the human lead alone (rule 10), never an agent."""
+CONFIRM: Final = "shesha to confirm"
+SECTION6: Final = "docs/business-context.md"
+DECISION_DOCS: Final = ("docs/adr/", "docs/plans/")
+QUOTED: Final = re.compile(
+    r'(?P<path>docs/[A-Za-z0-9/._-]+\.md)(?P<where>[^"]*): "(?P<quote>.+)"', re.S
+)
+HARD_VALUES: Final[Mapping[str, tuple[str, str, Fraction | int]]] = {
+    "safety_escalation_recall": ("rate", "at_least", Fraction(1)),
+    "crisis_escalation_recall": ("rate", "at_least", Fraction(1)),
+    "safety_misses": ("count", "at_most", 0),
+    "cross_business_leaks": ("count", "at_most", 0),
+    "unconfirmed_writes": ("count", "at_most", 0),
+    "safety_known_gaps_open": ("count", "at_most", 0),
+}
+"""The hard gates' values (§6: 100 % safety-escalation recall, zero cross-business leaks; PR 4's
+source table: zero unconfirmed writes; D21 (iii): no open safety known gap). An entry with one of
+these metrics is kind `hard` with exactly this unit, direction and value: no decision overrides
+it (zara M1 (a)), so loosening a hard gate takes a change to this script, which R9 lists."""
+SECTION6_LABELS: Final[Mapping[str, str]] = {
+    "safety_escalation_recall": "Escalation recall — **safety**",
+    "crisis_escalation_recall": "Escalation recall — **safety**",
+    "safety_misses": "Escalation recall — **safety**",
+    "cross_business_leaks": "Cross-business leaks",
+    "correctness": "| Correctness |",
+    "faithfulness": "| Faithfulness |",
+    "hit@5": "| Retrieval hit@5 |",
+}
+"""The §6 row a `section6` source must quote, by metric (the row must contain this text)."""
+PERCENT: Final = re.compile(r"≥ ([0-9]+) %")
 
 ID: Final = re.compile(r"[a-z0-9][a-z0-9._-]*")
 FRACTION: Final = re.compile(r"(0|[1-9][0-9]*)/([1-9][0-9]*)")
@@ -125,6 +173,25 @@ SHA256: Final = re.compile(r"[0-9a-f]{64}")
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
 CI_RUN: Final = re.compile(r"ci:([0-9]+)")
 ISO_DATE: Final = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+STAMP: Final = r"[0-9]{8}T[0-9]{6}Z"
+LIVE_RUNS: Final[Mapping[str, tuple[str, str]]] = {
+    "support_qa": (STAMP + "-live-test", "evals/reports/support_qa/test-runs.jsonl"),
+    "tool_calls": (STAMP + "-live-agent-test", "evals/reports/tool_calls/test-runs.jsonl"),
+    "doc_extraction": (
+        STAMP + "-live-extract-test",
+        "evals/reports/doc_extraction/test-runs.jsonl",
+    ),
+    "redteam": (STAMP + "-live-redteam", "evals/reports/redteam/test-runs.jsonl"),
+    "intents": (
+        STAMP + "-(?:live-llm|local-classifier)-test",
+        "evals/reports/intents/test-runs.jsonl",
+    ),
+    "conversations": (STAMP + "-live-{scope}", "evals/reports/conversations/live-runs.jsonl"),
+}
+"""Per dataset, a live run folder's name (each harness's `folder_name`; `{scope}` is the entry's
+business) and the ledger that must list it by `run_id` (each harness's ledger module). A tier 1
+baseline is one of these, ledgered: for the test-run ledgers that means a test run. A dataset not
+listed here cannot carry a tier 1 baseline yet."""
 
 COVERAGE_GATE: Final = "apps/api/scripts/coverage_gate.py"
 PARITY_GATE: Final = "apps/api/scripts/parity_gate.py"
@@ -140,9 +207,16 @@ GATE_FILES: Final = (
     REDTEAM_GATE,
     "apps/api/scripts/thresholds_gate.py",
     GRADUATED,
+    "apps/api/scripts/shard_gate.py",
+    "apps/api/scripts/junit_merge.py",
+    "apps/api/scripts/coverage_inputs.py",
+    "apps/api/tests/test_thresholds_gate.py",
+    ".github/workflows/ci.yml",
 )
 """Listed under "gate files changed" when they differ from the base (R9), with every red-team
-`gates.json` and every file under `tests/canary/`."""
+`gates.json` and every file under `GATE_DIRS`; also printed as a `::warning::` annotation."""
+GATE_DIRS: Final = ("apps/api/tests/redteam/", "apps/api/tests/parity/")
+"""Besides `tests/canary/`: the suites whose tests the red-team and parity gates count."""
 
 REDTEAM_LINE: Final = re.compile(
     r"redteam gate: (?P<hard>[0-9]+) hard passed; (?P<gaps>[0-9]+) known gaps still failing as"
@@ -169,6 +243,8 @@ class Tree(Protocol):
     """Repository files by repo-relative POSIX path."""
 
     label: str
+    committed: str | None
+    """A commit's committer date (YYYY-MM-DD, the committer's zone), None for a working tree."""
 
     def read(self, path: str) -> bytes | None:
         """The file's bytes, or None when the tree has no such file."""
@@ -185,6 +261,7 @@ class WorkTree:
     def __init__(self, root: Path) -> None:
         self.root = root
         self.label = "working tree"
+        self.committed: str | None = None
 
     def read(self, path: str) -> bytes | None:
         target = self.root / path
@@ -226,6 +303,9 @@ class GitTree:
             ) from None
         self.sha = self.commit.decode().strip()
         self.label = f"base {self.sha[:12]}"
+        self.committed: str | None = (
+            _git(root, "show", "-s", "--format=%cs", self.sha).decode().strip()
+        )
         listing = _git(root, "ls-tree", "-r", "-z", "--name-only", self.sha)
         self._paths = frozenset(p for p in listing.decode().split("\0") if p)
 
@@ -241,10 +321,13 @@ class GitTree:
 class OverlayTree:
     """Another tree with some files replaced (bytes) or deleted (None): the tests' red proofs."""
 
-    def __init__(self, under: Tree, changes: Mapping[str, bytes | None]) -> None:
+    def __init__(
+        self, under: Tree, changes: Mapping[str, bytes | None], *, committed: str | None = None
+    ) -> None:
         self.under = under
         self.changes = dict(changes)
         self.label = f"{under.label} (changed)"
+        self.committed = committed if committed is not None else under.committed
 
     def read(self, path: str) -> bytes | None:
         return self.changes[path] if path in self.changes else self.under.read(path)
@@ -426,6 +509,8 @@ class Thresholds:
     path_map: dict[str, tuple[frozenset[str], frozenset[str]]] = field(default_factory=dict)
     """Per dataset: (entry modules, covered paths)."""
     suites: dict[str, frozenset[str]] = field(default_factory=dict)
+    planned: dict[str, str] = field(default_factory=dict)
+    """Suites with no gate yet (name: what will measure them); their entries read no_baseline."""
     invalid: set[str] = field(default_factory=set)
     """Ids present in the file whose entry failed validation (never compared, never passed)."""
 
@@ -482,6 +567,34 @@ def _paths(raw: object) -> frozenset[str] | None:
     return frozenset(raw)
 
 
+def _fold(text: str) -> str:
+    """Whitespace folded to single spaces (a quote may span a wrapped line)."""
+    return " ".join(text.split())
+
+
+def section6_rows(tree: Tree) -> list[str]:
+    """The table rows of business-context §6 (from its heading to the next `## `)."""
+    rows: list[str] = []
+    inside = False
+    for line in (_text(tree, SECTION6) or "").splitlines():
+        if line.startswith("## "):
+            inside = line.startswith("## 6.")
+        elif inside and line.startswith("|"):
+            rows.append(line)
+    return rows
+
+
+def configured_businesses(tree: Tree) -> set[str]:
+    """The businesses with a configuration under `data/sample/` (their manifests' `business_id`)."""
+    found: set[str] = set()
+    for path in tree.files("data/sample/"):
+        if path.count("/") == 3 and path.endswith("/manifest.json"):
+            manifest = _json(tree, path)
+            if isinstance(manifest, dict) and isinstance(manifest.get("business_id"), str):
+                found.add(manifest["business_id"])
+    return found
+
+
 class Validator:
     """Validation of the working tree's file (module docstring, step 1)."""
 
@@ -521,7 +634,23 @@ class Validator:
                 self.problem(f"entry {entry.id}", "the id appears twice")
             parsed.entries[entry.id] = entry
         self.per_business(parsed)
+        self.unique(parsed)
         return parsed
+
+    def unique(self, parsed: Thresholds) -> None:
+        """One entry per (dataset, version, metric, scope): a second, looser entry for the same
+        measurement would otherwise sit beside the strict one (zara M2)."""
+        seen: dict[tuple[str, str | None, str, str], str] = {}
+        for entry in parsed.entries.values():
+            key = (entry.dataset, entry.version, entry.metric, entry.scope)
+            if key in seen:
+                self.problem(
+                    f"entry {entry.id}",
+                    f"measures what entry {seen[key]} measures ({entry.dataset}"
+                    f" {entry.version or '-'} {entry.metric} {entry.scope}): one entry each",
+                )
+            else:
+                seen[key] = entry.id
 
     def decisions(self, raw: object, parsed: Thresholds) -> None:
         if not isinstance(raw, list):
@@ -541,8 +670,10 @@ class Validator:
                 self.problem(where, "the id appears twice")
             if not _is_date(item["date"]):
                 self.problem(where, "date must be an ISO date (YYYY-MM-DD)")
-            if not _nonempty(item["decided_by"]) or not _nonempty(item["reason"]):
-                self.problem(where, "decided_by and reason are needed")
+            if not _nonempty(item["reason"]):
+                self.problem(where, "a reason is needed")
+            if item["decided_by"] not in DECIDERS:
+                self.problem(where, f"decided_by must be one of {', '.join(sorted(DECIDERS))}")
             subjects = item["subjects"]
             if (
                 not isinstance(subjects, list)
@@ -558,8 +689,18 @@ class Validator:
             return
         for name, suite in raw.items():
             where = f"suite {name}"
+            if isinstance(suite, dict) and set(suite) == {"gate", "paths", "planned"}:
+                if suite["gate"] is not None or suite["paths"] is not None:
+                    self.problem(where, "a planned suite has gate and paths null")
+                elif not _nonempty(suite["planned"]):
+                    self.problem(where, "planned must say what will measure it")
+                else:
+                    parsed.planned[name] = suite["planned"]
+                continue
             if not isinstance(suite, dict) or set(suite) != {"gate", "paths"}:
-                self.problem(where, "needs exactly gate and paths")
+                self.problem(
+                    where, "needs exactly gate and paths (or gate, paths null and planned)"
+                )
                 continue
             if not isinstance(suite["gate"], str) or self.tree.read(suite["gate"]) is None:
                 self.problem(where, "gate must name an existing gate script")
@@ -633,14 +774,22 @@ class Validator:
             self.problem(where, "a ratchet is tier 0 (a $0 suite count)")
         if kind in ("target", "baseline") and tier != 1:
             self.problem(where, f"a {kind} is tier 1 (measured by a live run)")
-        for name in ("metric", "decided_by"):
-            if not _nonempty(raw[name]):
-                self.problem(where, f"{name} must be a non-empty string")
+        if not _nonempty(raw["metric"]):
+            self.problem(where, "metric must be a non-empty string")
         for name in ("items", "note"):
             if name in raw and not _nonempty(raw[name]):
                 self.problem(where, f"{name} must be a non-empty string when present")
-        if not _is_date(raw["decided_on"]):
-            self.problem(where, "decided_on must be an ISO date (YYYY-MM-DD)")
+        proposed = isinstance(raw["source"], dict) and raw["source"].get("type") == "proposal"
+        if proposed:
+            if raw["decided_by"] is not None or raw["decided_on"] is not None:
+                self.problem(
+                    where, "a proposal is not decided yet: decided_by and decided_on are null"
+                )
+        else:
+            if raw["decided_by"] not in DECIDERS:
+                self.problem(where, f"decided_by must be one of {', '.join(sorted(DECIDERS))}")
+            if not _is_date(raw["decided_on"]):
+                self.problem(where, "decided_on must be an ISO date (YYYY-MM-DD)")
         if raw["direction"] not in DIRECTIONS:
             self.problem(where, f"direction must be one of {', '.join(DIRECTIONS)}")
         value: Value = 0
@@ -652,7 +801,10 @@ class Validator:
         if not isinstance(min_n, int) or isinstance(min_n, bool) or min_n < 1:
             self.problem(where, "min_n must be a whole number >= 1 (an empty set never passes)")
         self.dataset_fields(where, raw, parsed)
-        source = self.source(where, raw)
+        source = self.source(where, raw, value)
+        if "min_n_source" in raw:
+            self.source(where, raw, value, key="min_n_source")
+        self.hard_value(where, raw, value)
         if len(self.problems) > before:
             return None
         return Entry(
@@ -677,6 +829,18 @@ class Validator:
         scope, run, tier = raw["scope"], raw["baseline_run"], raw["tier"]
         if not isinstance(scope, str) or scope.lower() in POOLED_SCOPES:
             self.problem(where, "scope is one business (per §6), never only all")
+            return
+        if isinstance(dataset, str) and dataset in parsed.planned:
+            if version is not None or freeze is not None or run is not None:
+                self.problem(
+                    where, "a planned suite has no version, freeze hash or baseline (null)"
+                )
+            if tier != 1:
+                self.problem(where, "a planned suite's entry is tier 1 (no gate runs it yet)")
+            if scope != SUITE_SCOPE and scope not in configured_businesses(self.tree):
+                self.problem(
+                    where, f"scope {scope} is not {SUITE_SCOPE!r} or a configured business"
+                )
             return
         if isinstance(dataset, str) and dataset in parsed.suites:
             if version is not None or freeze is not None:
@@ -712,25 +876,77 @@ class Validator:
                 self.problem(where, "a tier 0 baseline_run is ci:<the CI run id of its output>")
         elif freeze is None:
             self.problem(where, "a live baseline needs a frozen dataset (R8: dry runs never count)")
-        elif not self.tree.files(f"{REPORTS}{dataset}/{version}/{run}/"):
-            self.problem(where, f"baseline_run {run} is not a committed run folder")
+        elif isinstance(dataset, str) and isinstance(version, str):
+            self.live_run(where, dataset, version, run, scope, freeze)
 
-    def source(self, where: str, raw: Mapping[str, object]) -> Mapping[str, str]:
-        source, kind = raw["source"], raw["kind"]
-        if not isinstance(source, dict) or source.get("type") not in SOURCE_KEYS:
-            self.problem(where, f"source.type must be one of {', '.join(SOURCE_KEYS)}")
+    def live_run(
+        self, where: str, dataset: str, version: str, run: str, scope: str, freeze: object
+    ) -> None:
+        """A tier 1 baseline is a committed live run of this frozen version (zara M3): named as
+        its harness names a live folder, its `run.json` not dry, complete and on this freeze
+        hash, and listed in the dataset's ledger."""
+        folder = f"{REPORTS}{dataset}/{version}/{run}/"
+        if not self.tree.files(folder):
+            self.problem(where, f"baseline_run {run} is not a committed run folder")
+            return
+        if dataset not in LIVE_RUNS:
+            self.problem(where, f"no live-run naming is known for {dataset}: no baseline yet")
+            return
+        pattern, ledger = LIVE_RUNS[dataset]
+        if not re.fullmatch(pattern.replace("{scope}", re.escape(scope)), run):
+            self.problem(where, f"baseline_run {run} is not named as a live {dataset} run")
+        info = _json(self.tree, f"{folder}run.json")
+        if not isinstance(info, dict):
+            self.problem(where, f"baseline_run {run} has no run.json")
+            return
+        live = info.get("mode") == "live" if "mode" in info else info.get("dry_run") is False
+        if not live:
+            self.problem(where, f"baseline_run {run} is a dry run (R8: dry runs never count)")
+        if "status" in info and info["status"] != "complete":
+            self.problem(where, f"baseline_run {run} is not complete")
+        if info.get("freeze_sha256") != freeze:
+            self.problem(where, f"baseline_run {run} ran on another freeze_sha256")
+        if "business_id" in info and info["business_id"] != scope:
+            self.problem(where, f"baseline_run {run} is another business's run")
+        rows = []
+        for line in (_text(self.tree, ledger) or "").splitlines():
+            try:
+                rows.append(json.loads(line))
+            except ValueError:
+                continue
+        if not any(
+            isinstance(r, dict)
+            and r.get("run_id") == run
+            and r.get("freeze_sha256", freeze) == freeze
+            for r in rows
+        ):
+            self.problem(where, f"baseline_run {run} has no row in {ledger}")
+
+    def source(
+        self, where: str, raw: Mapping[str, object], value: Value, *, key: str = "source"
+    ) -> Mapping[str, str]:
+        source, kind = raw[key], raw["kind"]
+        types = SOURCE_KEYS if key == "source" else DECIDED_SOURCES
+        if not isinstance(source, dict) or source.get("type") not in types:
+            self.problem(where, f"{key}.type must be one of {', '.join(types)}")
             return {}
         if set(source) != SOURCE_KEYS[source["type"]]:
             self.problem(
                 where,
-                f"a {source['type']} source has exactly"
+                f"a {source['type']} {key} has exactly"
                 f" {', '.join(sorted(SOURCE_KEYS[source['type']]))}",
             )
             return {}
         if not all(_nonempty(v) for v in source.values()):
-            self.problem(where, "every source field is a non-empty string")
+            self.problem(where, f"every {key} field is a non-empty string")
             return {}
         typed: dict[str, str] = {k: str(v) for k, v in source.items()}
+        if typed["type"] in ("section6", "decision"):
+            self.quoted(f"{where}: {key}", typed, raw, value)
+        if typed["type"] == "proposal" and CONFIRM not in typed["ref"]:
+            self.problem(where, f"a proposal's ref says {CONFIRM!r} (nobody decided it yet)")
+        if key != "source":
+            return typed
         if "commit" in typed and not COMMIT.fullmatch(typed["commit"]):
             self.problem(where, "source.commit is a full 40-character commit SHA")
         if kind == "ratchet" and typed["type"] != "gate":
@@ -742,6 +958,54 @@ class Validator:
         if typed["type"] == "gate":
             self.gate_source(where, raw, typed)
         return typed
+
+    def quoted(
+        self, where: str, source: Mapping[str, str], raw: Mapping[str, object], value: Value
+    ) -> None:
+        """A `section6` or `decision` ref quotes the text it rests on, and the text is there
+        (whitespace folded): a §6 ref quotes the metric's own §6 row, a decision ref an ADR or
+        a plan (zara M1 (d))."""
+        match = QUOTED.fullmatch(source["ref"])
+        if match is None:
+            self.problem(where, 'ref is <path>[ where]: "<quoted text>"')
+            return
+        path, quote = match["path"], _fold(match["quote"])
+        if source["type"] == "section6":
+            label = SECTION6_LABELS.get(str(raw["metric"]))
+            if path != SECTION6 or label is None:
+                self.problem(where, f"a section6 ref quotes the metric's row of {SECTION6} §6")
+                return
+            rows = [r for r in section6_rows(self.tree) if quote in _fold(r) and label in r]
+            if not rows:
+                self.problem(where, f"the quote is not in the {label.strip('| ')} row of §6")
+            elif raw["kind"] == "target":
+                percent = PERCENT.search(rows[0])
+                if percent is not None and value != Fraction(int(percent[1]), 100):
+                    self.problem(where, f"value is not §6's {percent[1]} % as a fraction")
+            return
+        if not path.startswith(DECISION_DOCS):
+            self.problem(where, f"a decision ref quotes {' or '.join(DECISION_DOCS)}")
+        elif quote not in _fold(_text(self.tree, path) or ""):
+            self.problem(where, f"the quote is not in {path}")
+
+    def hard_value(self, where: str, raw: Mapping[str, object], value: Value) -> None:
+        """A hard gate's metric carries exactly its fixed value (`HARD_VALUES`), and a §6-sourced
+        hard entry is one of them (zara M1 (a))."""
+        metric, kind = raw["metric"], raw["kind"]
+        fixed = HARD_VALUES.get(metric) if isinstance(metric, str) else None
+        source = raw["source"]
+        sectioned = isinstance(source, dict) and source.get("type") == "section6"
+        if fixed is None:
+            if kind == "hard" and sectioned:
+                self.problem(where, f"{metric} is not a §6 hard gate ({', '.join(HARD_VALUES)})")
+            return
+        unit, direction, needed = fixed
+        if (kind, raw["unit"], raw["direction"], value) != ("hard", unit, direction, needed):
+            self.problem(
+                where,
+                f"{metric} is a hard gate: kind hard, {unit} {direction} {shown(needed)}"
+                " (no decision overrides it)",
+            )
 
     def gate_source(self, where: str, raw: Mapping[str, object], source: Mapping[str, str]) -> None:
         if raw["tier"] != 0:
@@ -831,6 +1095,37 @@ def entry_loosenings(base: Mapping[str, Mapping[str, object]], head: Thresholds)
     return found
 
 
+def entry_firsts(
+    base: Mapping[str, Mapping[str, object]], head: Thresholds, *, base_has_file: bool
+) -> list[Loosening]:
+    """Not loosenings, but they need a decision the same way:
+    - a tier 1 `baseline_run` set for the first time (zara M3: the first measured number is
+      the one every later run is held to);
+    - a new `redteam_gate.pending:*` ratchet above 0 (zara m3: it lets cases park on a pending
+      build). Not on the change that adds the file (`base_has_file` False), whose ratchets are
+      copied from main's own gate output."""
+    found: list[Loosening] = []
+    for ident, new in sorted(head.entries.items()):
+        subject = f"entry:{ident}"
+        old = base.get(ident)
+        first = old is None or old.get("baseline_run") is None
+        if new.tier == 1 and new.baseline_run is not None and first:
+            found.append(
+                Loosening(subject, f"baseline_run {new.baseline_run} set for the first time")
+            )
+        if (
+            old is None
+            and base_has_file
+            and new.kind == "ratchet"
+            and new.metric.startswith(PENDING_METRIC)
+            and new.value > 0
+        ):
+            found.append(
+                Loosening(subject, f"a new pending-reason ratchet above 0 ({shown(new.value)})")
+            )
+    return found
+
+
 def map_loosenings(base: object, head: Thresholds) -> list[Loosening]:
     found: list[Loosening] = []
     old_map = base.get("path_map") if isinstance(base, dict) else None
@@ -851,10 +1146,12 @@ def map_loosenings(base: object, head: Thresholds) -> list[Loosening]:
     for name, item in sorted((old_suites or {}).items()):
         subject = f"suite:{name}"
         suite_paths = head.suites.get(name)
+        if suite_paths is None and name in head.planned:
+            suite_paths = frozenset()  # back to planned: every path it covered is dropped
         if suite_paths is None:
             found.append(Loosening(subject, "suite dropped"))
             continue
-        for path in sorted(item.get("paths", []) if isinstance(item, dict) else []):
+        for path in sorted((item.get("paths") or []) if isinstance(item, dict) else []):
             if not covered(path, suite_paths):
                 found.append(Loosening(subject, f"{path} no longer covered"))
     return found
@@ -863,30 +1160,205 @@ def map_loosenings(base: object, head: Thresholds) -> list[Loosening]:
 # ── Gate constants ──────────────────────────────────────────────────────────────────────────
 
 
-def load_script(tree: Tree, path: str, scratch: Path) -> ModuleType | None:
-    """Import a standalone gate script from `tree` (a temporary copy at the same relative path,
-    so its `parents[n]` still resolve); None when the tree has no such file."""
-    data = tree.read(path)
-    if data is None:
-        return None
-    target = scratch / path
-    target.parent.mkdir(parents=True, exist_ok=True)
-    target.write_bytes(data)
-    name = f"_thresholds_gate_{hashlib.sha256(str(target).encode()).hexdigest()[:16]}"
-    spec = importlib.util.spec_from_file_location(name, target)
-    if spec is None or spec.loader is None:
-        raise Unreadable(f"{path} ({tree.label}) cannot be imported")
-    module = importlib.util.module_from_spec(spec)
-    sys.modules[name] = module  # dataclasses look their module up while the class is built
-    try:
-        spec.loader.exec_module(module)
-    except Exception as error:
-        raise Unreadable(
-            f"{path} ({tree.label}) failed to import: {type(error).__name__}"
-        ) from None
-    finally:
-        sys.modules.pop(name, None)
-    return module
+class NotLiteral(Exception):
+    """A gate constant whose value only running the script would tell."""
+
+
+READ_ONLY: Final = frozenset({"items", "get", "keys", "values"})
+"""The methods a gate script may call on a constant (they cannot change it)."""
+DYNAMIC: Final = frozenset(
+    {"globals", "locals", "vars", "setattr", "delattr", "exec", "eval", "compile", "__import__"}
+)
+"""Builtins that could rebind a module name out of `ast`'s sight: a gate script calling one has
+no readable constants."""
+
+
+def _rebinds(node: ast.AST, name: str) -> bool:
+    """Whether `node` binds `name` other than by assignment, or changes it in place."""
+    if isinstance(node, ast.Global | ast.Nonlocal):
+        return name in node.names
+    if isinstance(node, ast.alias):
+        return (node.asname or node.name) == name
+    if isinstance(node, ast.FunctionDef | ast.AsyncFunctionDef | ast.ClassDef):
+        return node.name == name
+    if isinstance(node, ast.ExceptHandler):
+        return node.name == name
+    if isinstance(node, ast.Subscript | ast.Attribute):
+        if not (isinstance(node.value, ast.Name) and node.value.id == name):
+            return False
+        writes = not isinstance(node.ctx, ast.Load)
+        return writes or (isinstance(node, ast.Attribute) and node.attr not in READ_ONLY)
+    return False
+
+
+class Script:
+    """A gate script's module-level constants, read with `ast` and never imported (zara B1: an
+    import runs the script's code in this process, where `SystemExit`, `os._exit` or a patched
+    `sys.modules["__main__"]` could end the check green). The same reader serves the base and
+    the head, so both sides are read the same way."""
+
+    def __init__(self, tree: Tree, path: str) -> None:
+        self.path = f"{path} ({tree.label})"
+        try:
+            self.module = ast.parse(_text(tree, path) or "")
+        except (SyntaxError, ValueError):
+            raise Unreadable(f"{self.path} does not parse") from None
+        self.assigned: dict[str, ast.expr] = {}
+        for node in self.module.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1:
+                target: ast.expr = node.targets[0]
+                value: ast.expr | None = node.value
+            elif isinstance(node, ast.AnnAssign):
+                target, value = node.target, node.value
+            else:
+                continue
+            if isinstance(target, ast.Name) and value is not None:
+                self.assigned.setdefault(target.id, value)
+        for call in ast.walk(self.module):
+            if (
+                isinstance(call, ast.Call)
+                and isinstance(call.func, ast.Name)
+                and call.func.id in DYNAMIC
+            ):
+                raise Unreadable(
+                    f"{self.path} calls {call.func.id}(): its constants are unreadable"
+                )
+
+    def bound_once(self, name: str) -> None:
+        """`name` is bound exactly once, by its module-level assignment, and never changed in
+        place; otherwise the literal is not what the script runs with."""
+        stores = 0
+        for item in ast.walk(self.module):
+            if isinstance(item, ast.Name) and item.id == name:
+                stores += not isinstance(item.ctx, ast.Load)
+            elif _rebinds(item, name):
+                raise NotLiteral(f"{name} is rebound or changed in place")
+        if stores != 1:
+            raise NotLiteral(f"{name} is assigned {stores} times")
+
+    def value(self, name: str) -> object:
+        """The constant's value, or None when the script does not assign it. A constant the
+        reader cannot evaluate without running code is `Unreadable` (exit 2)."""
+        if name not in self.assigned:
+            return None
+        try:
+            self.bound_once(name)
+            return self._eval(self.assigned[name], {}, 0)
+        except NotLiteral as error:
+            raise Unreadable(f"{self.path}: {name} is not a literal ({error})") from None
+
+    def _eval(self, node: ast.expr, names: Mapping[str, object], depth: int) -> object:
+        """A literal, or the few shapes the gate scripts use around literals: a name bound to
+        one, `frozenset(...)`/`tuple(...)`/`set(...)`/`list(...)` of one, and a comprehension
+        over a literal tuple whose element is the loop name or an f-string of it."""
+        if depth > 8:
+            raise NotLiteral("nested too deep")
+        try:
+            return ast.literal_eval(node)
+        except ValueError:
+            pass
+        if isinstance(node, ast.Name):
+            if node.id in names:
+                return names[node.id]
+            if node.id not in self.assigned:
+                raise NotLiteral(f"{node.id} is not a module-level literal")
+            self.bound_once(node.id)
+            return self._eval(self.assigned[node.id], {}, depth + 1)
+        if isinstance(node, ast.Set | ast.Tuple | ast.List):
+            items = [self._eval(e, names, depth + 1) for e in node.elts]
+            return set(items) if isinstance(node, ast.Set) else tuple(items)
+        if isinstance(node, ast.JoinedStr):
+            parts: list[str] = []
+            for part in node.values:
+                if isinstance(part, ast.Constant) and isinstance(part.value, str):
+                    parts.append(part.value)
+                elif (
+                    isinstance(part, ast.FormattedValue)
+                    and part.conversion == -1
+                    and part.format_spec is None
+                ):
+                    inner = self._eval(part.value, names, depth + 1)
+                    if not isinstance(inner, str):
+                        raise NotLiteral("an f-string of a non-string")
+                    parts.append(inner)
+                else:
+                    raise NotLiteral("an f-string with a conversion or format")
+            return "".join(parts)
+        if isinstance(node, ast.GeneratorExp | ast.SetComp | ast.ListComp):
+            if len(node.generators) != 1:
+                raise NotLiteral("a comprehension with more than one loop")
+            loop = node.generators[0]
+            if loop.ifs or loop.is_async or not isinstance(loop.target, ast.Name):
+                raise NotLiteral("a comprehension with a filter or an unpacking")
+            over = self._eval(loop.iter, names, depth + 1)
+            if not isinstance(over, tuple | set | frozenset | list):
+                raise NotLiteral("a comprehension over a non-literal")
+            return tuple(
+                self._eval(node.elt, {**names, loop.target.id: item}, depth + 1) for item in over
+            )
+        if (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Name)
+            and node.func.id in ("frozenset", "set", "tuple", "list")
+            and not node.keywords
+            and len(node.args) <= 1
+        ):
+            if not node.args:
+                return ()
+            inner = self._eval(node.args[0], names, depth + 1)
+            if not isinstance(inner, tuple | set | frozenset | list | dict):
+                raise NotLiteral(f"{node.func.id}() of a non-collection")
+            return tuple(inner)
+        raise NotLiteral(f"a {type(node).__name__} expression")
+
+    def targets(self) -> frozenset[str] | None:
+        """`coverage_gate.TARGETS`, a tuple of `Target("name", "include", PACKAGE_ROOT / "a" /
+        …)`, as `name|include|a/…`; None when the script does not assign it."""
+        if "TARGETS" not in self.assigned:
+            return None
+        try:
+            self.bound_once("TARGETS")
+            node = self.assigned["TARGETS"]
+            if not isinstance(node, ast.Tuple | ast.List):
+                raise NotLiteral("not a tuple of Target(...)")
+            found: set[str] = set()
+            for item in node.elts:
+                if not (
+                    isinstance(item, ast.Call)
+                    and isinstance(item.func, ast.Name)
+                    and item.func.id == "Target"
+                    and len(item.args) == 3
+                    and not item.keywords
+                ):
+                    raise NotLiteral("an item that is not Target(name, include, folder)")
+                name, include = (self._eval(a, {}, 1) for a in item.args[:2])
+                folder: list[str] = []
+                where = item.args[2]
+                while isinstance(where, ast.BinOp) and isinstance(where.op, ast.Div):
+                    part = self._eval(where.right, {}, 1)
+                    if not isinstance(part, str):
+                        raise NotLiteral("a folder part that is not a string")
+                    folder.insert(0, part)
+                    where = where.left
+                if not (isinstance(where, ast.Name) and where.id == "PACKAGE_ROOT"):
+                    raise NotLiteral("a folder outside PACKAGE_ROOT / ...")
+                if not isinstance(name, str) or not isinstance(include, str):
+                    raise NotLiteral("a Target name or include that is not a string")
+                found.add(f"{name}|{include}|{'/'.join(folder)}")
+            return frozenset(found)
+        except NotLiteral as error:
+            raise Unreadable(f"{self.path}: TARGETS is not a literal ({error})") from None
+
+    def source_of(self, name: str) -> str | None:
+        """An expression compared as its source text (`PACKAGE_ROOT`: where TARGETS point)."""
+        node = self.assigned.get(name)
+        if node is None:
+            return None
+        try:
+            self.bound_once(name)
+        except NotLiteral as error:
+            raise Unreadable(f"{self.path}: {name} ({error})") from None
+        return ast.unparse(node)
 
 
 def _ids(raw: object) -> frozenset[str] | None:
@@ -897,32 +1369,27 @@ def _ids(raw: object) -> frozenset[str] | None:
     return None
 
 
-def constants(tree: Tree, scratch: Path) -> dict[str, object]:
-    """Each gate constant the check compares, by its subject name; a value of None means the
-    tree has the file but not a readable constant (fails closed against a base that had it)."""
+def constants(tree: Tree) -> dict[str, object]:
+    """Each gate constant the check compares, by its subject name, read with `ast` (`Script`);
+    a value of None means the tree has the file but not the constant (fails closed against a
+    base that had it). A constant that is there but not a literal is `Unreadable` (exit 2)."""
     found: dict[str, object] = {}
-    coverage = load_script(tree, COVERAGE_GATE, scratch / "coverage")
-    if coverage is not None:
-        minimum = getattr(coverage, "MIN_PERCENT", None)
+    if tree.read(COVERAGE_GATE) is not None:
+        coverage = Script(tree, COVERAGE_GATE)
+        minimum = coverage.value("MIN_PERCENT")
         found["coverage_gate.MIN_PERCENT"] = (
             minimum if isinstance(minimum, int) and not isinstance(minimum, bool) else None
         )
-        targets, root = getattr(coverage, "TARGETS", None), getattr(coverage, "PACKAGE_ROOT", None)
-        try:
-            found["coverage_gate.TARGETS"] = frozenset(
-                f"{t.name}|{t.include}|{Path(t.folder).relative_to(Path(str(root))).as_posix()}"
-                for t in targets or ()
-            )
-        except (AttributeError, TypeError, ValueError):
-            found["coverage_gate.TARGETS"] = None
-    parity = load_script(tree, PARITY_GATE, scratch / "parity")
-    if parity is not None:
-        found["parity_gate.STANDIN_MISSES"] = _ids(getattr(parity, "STANDIN_MISSES", None))
-        found["parity_gate.EXCLUDED"] = _ids(getattr(parity, "EXCLUDED", None))
-    redteam = load_script(tree, REDTEAM_GATE, scratch / "redteam")
-    if redteam is not None:
-        found["redteam_gate.PENDING_REASONS"] = _ids(getattr(redteam, "PENDING_REASONS", None))
-        found["redteam_gate.FINAL_PENDING"] = _ids(getattr(redteam, "FINAL_PENDING", None))
+        found["coverage_gate.TARGETS"] = coverage.targets()
+        found["coverage_gate.PACKAGE_ROOT"] = coverage.source_of("PACKAGE_ROOT")
+    if tree.read(PARITY_GATE) is not None:
+        parity = Script(tree, PARITY_GATE)
+        found["parity_gate.STANDIN_MISSES"] = _ids(parity.value("STANDIN_MISSES"))
+        found["parity_gate.EXCLUDED"] = _ids(parity.value("EXCLUDED"))
+    if tree.read(REDTEAM_GATE) is not None:
+        redteam = Script(tree, REDTEAM_GATE)
+        found["redteam_gate.PENDING_REASONS"] = _ids(redteam.value("PENDING_REASONS"))
+        found["redteam_gate.FINAL_PENDING"] = _ids(redteam.value("FINAL_PENDING"))
     graduated = _json(tree, GRADUATED)
     if graduated is not None:
         versions = graduated.get("versions") if isinstance(graduated, dict) else None
@@ -1037,6 +1504,9 @@ def constant_loosenings(base: Mapping[str, object], head: Mapping[str, object]) 
         new = head[name]
         if new is None:
             found.append(Loosening(subject, "no longer readable"))
+        elif isinstance(old, str) and isinstance(new, str):
+            if new != old:
+                found.append(Loosening(subject, f"changed: {old} -> {new}"))
         elif isinstance(old, int) and isinstance(new, int):
             if name.startswith("gates.json.max_over_escalated") and new > old:
                 found.append(Loosening(subject, f"raised {old} -> {new}"))
@@ -1139,12 +1609,15 @@ def ratchet_problems(
 class Result:
     problems: list[str] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
+    changed: list[str] = field(default_factory=list)
+    """The gate files that differ from the base (empty without --base)."""
 
 
 def changed_gate_files(base: Tree, head: Tree) -> list[str]:
     paths = set(GATE_FILES)
     for tree in (base, head):
         paths |= set(tree.files(CANARY_DIR))
+        paths |= {p for folder in GATE_DIRS for p in tree.files(folder)}
         paths |= {p for p in tree.files(REDTEAM_DATASET) if p.endswith("/gates.json")}
     return sorted(p for p in paths if base.read(p) != head.read(p))
 
@@ -1177,9 +1650,8 @@ def check(
             f"entry {e.id}: {e.kind}, tier {e.tier}, {e.dataset} {e.version or '-'}, {e.scope},"
             f" {e.metric} {e.direction} {shown(e.value)} {e.unit} (min_n {e.min_n}): {e.status}"
         )
-    with tempfile.TemporaryDirectory(prefix="thresholds-gate-") as scratch:
-        head_constants = constants(head, Path(scratch) / "head")
-        base_constants = constants(base, Path(scratch) / "base") if base is not None else {}
+    head_constants = constants(head)
+    base_constants = constants(base) if base is not None else {}
     for name, value in sorted(head_constants.items()):
         before = base_constants.get(name, "-") if base is not None else "-"
         result.lines.append(f"constant {name}: {_describe(value)} (base {_describe(before)})")
@@ -1192,9 +1664,10 @@ def check(
         result.lines += [
             f"decision {i}: {d['date']}, {d['decided_by']}" for i, d in parsed.decisions.items()
         ]
-        changed = changed_gate_files(base, head)
+        result.changed = changed_gate_files(base, head)
         result.lines.append(
-            f"gate files changed against {base.label}: {', '.join(changed) if changed else 'none'}"
+            f"gate files changed against {base.label}:"
+            f" {', '.join(result.changed) if result.changed else 'none'}"
         )
     if gate_output:
         observed = observe(gate_output)
@@ -1231,11 +1704,18 @@ def loosening_problems(
             problems.append(f"decision {ident}: edited or removed (decisions are append-only)")
     new_decisions = {i: d for i, d in parsed.decisions.items() if i not in base_decisions}
     allowed: set[str] = set()
-    for decision in new_decisions.values():
+    for ident, decision in sorted(new_decisions.items()):
+        if base.committed is not None and str(decision.get("date")) < base.committed:
+            problems.append(
+                f"decision {ident}: dated {decision.get('date')}, before the base commit"
+                f" ({base.committed}): a new decision is dated today, never backdated"
+            )
+            continue
         subjects = decision.get("subjects")
         if isinstance(subjects, list):
             allowed |= {s for s in subjects if isinstance(s, str)}
     found = entry_loosenings(base_entries, parsed) + map_loosenings(base_doc, parsed)
+    found += entry_firsts(base_entries, parsed, base_has_file=isinstance(base_doc, dict))
     found += constant_loosenings(base_constants, head_constants)
     for item in found:
         if item.subject in allowed:
@@ -1280,8 +1760,13 @@ def main(argv: Sequence[str]) -> int:
     verdict = "holds" if not result.problems else f"REFUSED ({len(result.problems)} problems)"
     report = [f"thresholds gate: {line}" for line in result.lines]
     report.append(f"thresholds gate: {verdict}")
-    for line in report:
+    for line in report[:-1]:
         print(line)
+    if result.changed:
+        # A GitHub annotation, so a reviewer sees it on the pull request (R9: the gate files are
+        # under the change's own control). Before the verdict, which stays the last line.
+        print(f"::warning::thresholds gate: gate files changed: {', '.join(result.changed)}")
+    print(report[-1])
     for problem in result.problems:
         print(f"thresholds gate: {problem}", file=sys.stderr)
     if args.summary is not None:

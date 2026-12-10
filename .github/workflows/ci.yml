@@ -39,10 +39,12 @@ jobs:
         working-directory: apps/api
     steps:
       # Full history: the thresholds gate below reads the base commit's files with git (a
-      # depth-1 checkout has only the merge commit). The repository is small (about 6 MB).
+      # depth-1 checkout has only the merge commit). The repository is small (about 6 MB). The
+      # gate reads local objects only, so the token is not kept in .git/config (zara's nit).
       - uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       # Pinned to a commit SHA: setup-uv publishes no floating major tag (like `v10`) after v7,
       # and a SHA cannot be re-pointed to different code (supply-chain safety).
@@ -68,13 +70,23 @@ jobs:
       # No base (empty, all zeros or another event) fails here, because the gate skips its
       # loosening check on an empty --base. A base this checkout cannot read (a force push)
       # fails in the gate with exit 2. Either way nothing is compared, so nothing passes.
+      # A pull request into any branch but main fails too: its base is not what main holds, so
+      # a stack of pull requests could loosen in steps (zara m1). The gate's stdout goes to a
+      # file with a redirect (no pipe: `bash -e` without pipefail), and the step passes only
+      # when its last line is exactly `thresholds gate: holds`, so a gate that ends early with
+      # exit 0 and no verdict still fails (zara B1).
       - name: Thresholds gate (no loosening against the base)
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
           PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
         run: |
           if [ "$EVENT" = pull_request ]; then
+            if [ "$BASE_REF" != main ]; then
+              echo "::error::this pull request targets '$BASE_REF', not main: the loosening check compares with main only"
+              exit 1
+            fi
             if [ "$(git rev-parse HEAD^2)" != "$PR_HEAD" ]; then
               echo "::error::HEAD is not GitHub's merge commit of this pull request"
               exit 1
@@ -92,7 +104,9 @@ jobs:
               exit 1
               ;;
           esac
-          uv run python scripts/thresholds_gate.py --base "$BASE" --summary "$GITHUB_STEP_SUMMARY"
+          uv run python scripts/thresholds_gate.py --base "$BASE" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/thresholds-loosening.txt"
+          cat "$RUNNER_TEMP/thresholds-loosening.txt"
+          tail -n 1 "$RUNNER_TEMP/thresholds-loosening.txt" | grep -qx 'thresholds gate: holds'
 
   # Every test, integration included, split by file into 4 shards (tests/sharding.py): each job
   # collects the whole suite and keeps its own files. Each shard has its own database and Redis,
@@ -273,12 +287,12 @@ jobs:
       # against every ratchet in evals/thresholds.json. A ratchet whose gate printed nothing
       # fails (--require-ratchets), and so does a new pending reason (capped at 0). No --base:
       # `api (lint, types)` compared the file with the base, and this job passes only when that
-      # job succeeded.
+      # job succeeded. As there, the last line must be exactly `thresholds gate: holds`.
       - name: Thresholds ratchets (canary and red-team counts)
-        run: >-
-          uv run python scripts/thresholds_gate.py --require-ratchets
-          --gate-output "$RUNNER_TEMP/canary-gate.txt" --gate-output "$RUNNER_TEMP/redteam-gate.txt"
-          --summary "$GITHUB_STEP_SUMMARY"
+        run: |
+          uv run python scripts/thresholds_gate.py --require-ratchets --gate-output "$RUNNER_TEMP/canary-gate.txt" --gate-output "$RUNNER_TEMP/redteam-gate.txt" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/thresholds-ratchets.txt"
+          cat "$RUNNER_TEMP/thresholds-ratchets.txt"
+          tail -n 1 "$RUNNER_TEMP/thresholds-ratchets.txt" | grep -qx 'thresholds gate: holds'
       # The widget's red-team parity (M8 PR 2, S7, S11): every frozen agent-route and
       # confirm-route case through /v1/widget/messages with /v1/agent's decision, run or excluded
       # exactly once per run (stand-in matchers, registered seams), and the PII-at-rest cases.
