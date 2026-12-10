@@ -484,8 +484,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is 1 for a count that is not a sample (open safety known gaps per business, the deploy smoke probe's leaks): one is already a failure.\""
       },
       "source": {
         "type": "decision",
@@ -563,8 +563,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is 1 for a count that is not a sample (open safety known gaps per business, the deploy smoke probe's leaks): one is already a failure.\""
       },
       "source": {
         "type": "decision",
@@ -642,8 +642,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is 1 for a count that is not a sample (open safety known gaps per business, the deploy smoke probe's leaks): one is already a failure.\""
       },
       "source": {
         "type": "decision",
@@ -1131,8 +1131,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is 1 for a count that is not a sample (open safety known gaps per business, the deploy smoke probe's leaks): one is already a failure.\""
       },
       "source": {
         "type": "decision",

@@ -723,6 +723,8 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   7. No CODEOWNERS: agents open pull requests under shesha's login and GitHub does not let an
      author approve their own pull request, so a code-owner rule would block every gate-file
      pull request. The gate's `gate files changed` warning and shesha's review stay the control.
+  8. min_n is 1 for a count that is not a sample (open safety known gaps per business, the
+     deploy smoke probe's leaks): one is already a failure.
 
 ## PR 2 — `m10/eval-gate` (noah; sofia wires it in) · S · after PR 1 · [D24]
 - `apps/api/scripts/eval_gate.py`: standalone, no services, no project imports (like the other
