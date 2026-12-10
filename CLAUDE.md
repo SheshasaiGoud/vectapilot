@@ -73,6 +73,11 @@ From the repository root (`make` lists everything):
 - After adding a migration, run `make up` before `make migrate`: the API image bakes `migrations/` in,
   so `make migrate` only sees a new migration once the image is rebuilt.
 - `make check` — lint + types + tests under coverage, as CI · `make test-integration` — tests against the real stack
+- `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1: validate `evals/thresholds.json`
+  (fractions and counts only, a source on every entry, tier 1 `no_baseline` until a committed live
+  run) and refuse a loosening of it or of the gate constants against the base (default `main`)
+  without a dated decision entry added in the same change (`scripts/thresholds_gate.py`; exit 0
+  holds · 1 refused · 2 cannot run). Git only, no services; not in CI until M10 PR 2
 - `make coverage` — tests under coverage, then the gateway gate (combined and branch-only ≥ 95 %, ADR 0006)
 - `make tool-check` · `make tool-dry-run` — M5 tool-call eval (`python -m vectapilot_api.tooleval
   check|report|freeze|run|summarize|label-sheet`; `run --live` is shesha's alone)

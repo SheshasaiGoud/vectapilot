@@ -12,7 +12,7 @@ LOCAL_OWNER_URL := postgresql+asyncpg://vectapilot:$${POSTGRES_PASSWORD:-vectapi
 LOCAL_REDIS_URL := redis://127.0.0.1:6379/0
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
+.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check thresholds-check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
 
 help: ## List the available commands
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-17s %s\n", $$1, $$2}'
@@ -66,6 +66,14 @@ mcp-lock: ## Re-lock the MCP server after apps/api's dependencies change (reads 
 	$(MCP) uv lock && uv run pytest -p no:cacheprovider tests/test_lock.py
 
 check: lint typecheck coverage ## Everything CI checks, locally
+
+# The thresholds file (evals/thresholds.json, M10 PR 1, R9): validate it, then compare it and the
+# gate scripts' constants with THRESHOLDS_BASE (default: the local `main`; fetch it first). A
+# loosening needs a dated decision entry added in the same change. Git only: no services, no
+# model, no network, writes nothing. Not in `check` until CI runs it (M10 PR 2).
+THRESHOLDS_BASE ?= main
+thresholds-check: ## Validate evals/thresholds.json and refuse a loosening against THRESHOLDS_BASE (main)
+	$(API) uv run python scripts/thresholds_gate.py --base $(THRESHOLDS_BASE)
 
 # ── MCP server (M5, packages/mcp_server: its own uv project and lock, ADR 0016 decision 8) ──
 mcp-check: ## MCP server: format check, lint, strict types and the tests that need no services
