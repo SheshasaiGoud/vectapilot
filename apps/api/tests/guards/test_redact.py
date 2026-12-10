@@ -177,7 +177,13 @@ def llm_call_records() -> list[logging.LogRecord]:
     return [r for r in captured if r.getMessage() == gateway.LLM_CALL]
 
 
-@pytest.mark.parametrize("formatter", [HOSTILE, DIGITS, RAISING, INTERIM], ids=str)
+# Named ids: `ids=str` gave the formatter's default repr, with its memory address, so the ids
+# changed between runs (CI's shard gate compares ids across jobs: scripts/shard_gate.py).
+@pytest.mark.parametrize(
+    "formatter",
+    [HOSTILE, DIGITS, RAISING, INTERIM],
+    ids=["hostile", "digits", "raising", "interim"],
+)
 def test_llm_call_lines_are_byte_identical_and_parse_to_the_same_records(
     formatter: RedactingJsonFormatter,
 ) -> None:

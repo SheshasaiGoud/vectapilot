@@ -24,9 +24,19 @@ from collections.abc import Iterator, Mapping
 from typing import Any, Final
 
 import pytest
+from _pytest.junitxml import xml_key as junit_report_key
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from tests.sharding import (
+    JUNIT_PROPERTY,
+    SHARD_ENV,
+    Shard,
+    ShardError,
+    file_weights,
+    parse_shard,
+    split,
+)
 from vectapilot_api.config import Settings
 from vectapilot_api.main import create_app
 
@@ -148,10 +158,48 @@ def integration_skipped_in_ci(environ: Mapping[str, str]) -> bool:
     return environ.get("GITHUB_ACTIONS") == "true" and not runs_integration(environ)
 
 
+SHARD_KEY: Final = pytest.StashKey[Shard | None]()
+"""The shard this session runs (`tests/sharding.py`), or None: every test."""
+WEIGHTS_KEY: Final = pytest.StashKey[dict[str, int]]()
+"""Collected tests per file, before any shard or filter (read by tests/test_sharding.py)."""
+
+
 def pytest_sessionstart(session: pytest.Session) -> None:
-    """Stop the whole run, before collection, when CI would skip the integration tests."""
+    """Stop the whole run, before collection, when CI would skip the integration tests or the
+    shard (`VECTAPILOT_TEST_SHARD`) is malformed."""
     if integration_skipped_in_ci(os.environ):
         pytest.exit(CI_WITHOUT_INTEGRATION, returncode=pytest.ExitCode.USAGE_ERROR)
+    try:
+        shard = parse_shard(os.environ.get(SHARD_ENV))
+    except ShardError as error:
+        pytest.exit(str(error), returncode=pytest.ExitCode.USAGE_ERROR)
+    session.config.stash[SHARD_KEY] = shard
+    # The report names its shard, so scripts/shard_gate.py can tell the N files apart and check N.
+    # `record_testsuite_property` is a fixture and would not run in a shard whose tests all skip;
+    # this is the object it calls (pytest's own, present only with --junit-xml).
+    report = session.config.stash.get(junit_report_key, None)
+    if shard is not None and report is not None:
+        report.add_global_property(JUNIT_PROPERTY, str(shard))
+
+
+def pytest_report_header(config: pytest.Config) -> str | None:
+    shard = config.stash.get(SHARD_KEY, None)
+    return None if shard is None else f"test shard: {shard} ({SHARD_ENV})"
+
+
+@pytest.hookimpl(tryfirst=True)  # before -k, -m and --deselect: the split never depends on them
+def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item]) -> None:
+    """Keep this shard's files (`tests/sharding.py`); report the rest as deselected."""
+    nodeids = [item.nodeid for item in items]
+    config.stash[WEIGHTS_KEY] = file_weights(nodeids)
+    shard = config.stash.get(SHARD_KEY, None)
+    if shard is None:
+        return
+    keep, drop = split(nodeids, shard)
+    deselected = [items[position] for position in drop]
+    items[:] = [items[position] for position in keep]
+    if deselected:
+        config.hook.pytest_deselected(items=deselected)
 
 
 @pytest.fixture

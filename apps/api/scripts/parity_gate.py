@@ -285,7 +285,8 @@ def _parity(report: Report, name: str, case: ElementTree.Element) -> bool:
 
 def read_report(xml: str) -> Report:
     """Classify every test of the parity suite, and `/v1/agent`'s xfails, in a JUnit report."""
-    # S314: the report comes from pytest in the same CI job, not from outside.
+    # S314: the report comes from this project's own pytest run (in CI, the shard jobs' reports
+    # of the same workflow run, merged by scripts/junit_merge.py), not from outside.
     root = ElementTree.fromstring(xml)  # noqa: S314
     report = Report()
     for case in root.iter("testcase"):
