@@ -182,7 +182,8 @@ Planned: `scripts/`.
 - [ADR 0017](docs/adr/0017-document-extraction.md) — document extraction (accepted 2026-11-11, reviewed by ananya-rag, zara-safety and noah-evals, D1–D8 decided as recommended): schemas per business type from configuration compiled into shape-only Pydantic models, one structured `small` call with a verbatim quote per field, confidence as levels from checks in code (quote, value and field label), per-field review routing that fails closed behind a team invariant check, an OCR seam without an engine, file bytes never stored, rows hidden at expiry and purged by hand
 - [ADR 0018](docs/adr/0018-guardrails.md) — guardrails (accepted 2026-11-16, reviewed by zara-safety, noah-evals, diego-backend and leo-agents, D1–D8 decided as recommended): a red-flag screen first that needs neither Redis, the budget nor the model; guards that only tighten and fail closed into a hand-off; one shared text fold and term matcher over per-business-type term files that can only tighten; standard-library PII masking before any provider; Redis limits and budgets with business-scoped keys; guards at the routes and `create_app`, never inside a measured service; a frozen synthetic red-team suite gated in CI
 - [ADR 0019](docs/adr/0019-sessions-staff-access-and-ui-hosting.md) — sessions, staff access and UI hosting (accepted 2026-11-24, D1–D15 decided as recommended): server-side sessions in Postgres under RLS replace the client-asserted `X-Business-Id` and `customer_ref` on customer routes (the header routes stay a local/test/ci seam); the widget is an iframe served by the API with the session token alone in `sessionStorage`; staff log in with one-time links from an owner CLI; the API serves the static UI builds (no new server or image); MCP stays flag-scoped with nothing to confirm
-- [ADR 0020](docs/adr/0020-observability-and-cost.md) — observability and cost (accepted 2026-12-01, D1–D23 decided as recommended): our own standard-library recorder with metadata-only spans, `llm_calls` and `embedding_calls` rows in Postgres under RLS, written off the request path by a bounded queue that fails open; wrap, never edit a measured service; per-business retention with a manual owner purge; server-side latency and cost per session (embeddings included) in an owner report CLI and an `admin` page without cost; the Redis response cache built and off; no exporter, `traceresponse` or error tracker until M10
+- [ADR 0020](docs/adr/0020-observability-and-cost.md) — observability and cost (accepted 2026-12-01, D1–D23 decided as recommended): our own standard-library recorder with metadata-only spans, `llm_calls` and `embedding_calls` rows in Postgres under RLS, written off the request path by a bounded queue that fails open; wrap, never edit a measured service; per-business retention with a manual owner purge; server-side latency and cost per session (embeddings included) in an owner report CLI and an `admin` page without cost; the Redis response cache built and off; no exporter, `traceresponse` or error tracker until M10 (ADR 0021: no tracker in M10, exporter after Q4b, `traceresponse` declined)
+- [ADR 0021](docs/adr/0021-deploy-and-ci-evals.md) — deploy and CI evals (accepted 2026-12-09, D1–D36 decided as recommended, D31's hosting ceiling left to shesha's billing account): a $0 regression gate on the sharded CI (Tier 0 blocks merges, live runs block only the `pilot` release level, `evals/thresholds.json`, never a provider key in GitHub or CI); a `staging` environment that is $0 by construction and a database-side environment marker; one image built by CI, pushed to GHCR and deployed by digest to one staging stack on DigitalOcean in Bangalore (two apps for separate origins); owner commands from shesha's machine with an audit row; agents kept from deploys by deny rules and `main`-only Environments; no tools in production and no model key on a server before M11 (production's first paid boot is shesha's, after Q4c)
 
 ## Current status
 - **Next steps for shesha, M1–M4 in one ordered checklist** (commands, caps, rules, what runs in
@@ -331,8 +332,8 @@ Planned: `scripts/`.
 - **M8 remaining, shesha only** (runbook `docs/plans/m8-close-out.md`, PR 6): the local smoke
   (both businesses, then the database back to 0005), the manual accessibility pass, CI green on
   the close-out PR, the note (skeleton `docs/notes/m8-what-i-measured.md`; sofia adds PR 6's
-  `web e2e` runs), whether `web e2e` becomes a required check (a settings change, rule 1),
-  explain-backs, study PDF, quiz.
+  `web e2e` runs), `web e2e` becomes required once PR A's layout has run green twice (M10
+  D30 (a); shesha's setting, rule 1), explain-backs, study PDF, quiz.
 - **M9 (observability + cost) — planned and decided 2026-12-01** (`docs/plans/m9-pr-checks.md`,
   ADR 0020 accepted; drafted by maya from noah-evals' and diego-backend's targets; reviewed
   read-only by zara-safety, ananya-rag, leo-agents, kenji-ml and sofia-frontend). D1–D23 decided
@@ -347,19 +348,42 @@ Planned: `scripts/`.
   PR 5 scenarios v0.1 (draft) + dry driver (#105), PR 6 staff metrics (#106), H2 (#107,
   d5687cb, 2026-12-09: `session_latency_interval`, guide `docs/learning/m9-latency-interval.md`,
   written by Claude at shesha's request, D16 (a), 2026-12-08; its §5 decided by shesha
-  2026-12-09: no run-time cap until M10, no session floor until the first live run, the
-  "pending H2" seam removed with H1's in one later PR; its explain-back is shesha's and due).
-  The per-tag latency join (kenji 5, `opsreport report --join`) lands in its own PR
-  (#109, `m9/tag-latency`; `DRIVER_VERSION` `convo-driver.3`). The reason pin is merged (#108,
-  3811e65, 2026-12-09). Code complete but for that join, H1 and PR 8a; PR 9 (`m9/close-out`)
-  next.
+  2026-12-09: no run-time cap until M11 (a deterministic work cap, M10 D29 (a)), no session
+  floor until the first live run, the "pending H2" seam removed with H1's in one later PR;
+  its explain-back is shesha's and due).
+  The per-tag latency join (kenji 5, `opsreport report --join`) is merged (#109,
+  `m9/tag-latency`, a2ba2bd, 2026-12-09; `DRIVER_VERSION` `convo-driver.3`), as are the reason
+  pin (#108, 3811e65) and PR 9's runbook and note skeleton (#110). Code complete but for H1 and
+  PR 8a.
 - **M9 remaining** (runbook `docs/plans/m9-close-out.md`, PR 9; note skeleton
   `docs/notes/m9-what-i-measured.md`): H1 (shesha's, `conversation_costs`, guide
   `docs/learning/m9-conversation-costs.md`, time-box 2 h); PR 8a after M3's window (diego);
-  the join PR (#109); shesha's scenario review and freeze (crisis list outside every working copy);
+  shesha's scenario review and freeze (crisis list outside every working copy);
   the $0 dry run on `make up` (numbers in the PR only), then the database back to 0005; the live
   runs when D17 (a) allows (shesha's alone; the paid-stack procedure is still to write); the
   note, explain-backs (H1, H2, O3, O4, O9, O10), study PDF, quiz.
+- **M10 (deploy + CI evals) — planned and decided 2026-12-09** (`docs/plans/m10-pr-checks.md`,
+  ADR 0021 accepted; drafted by maya from a sweep of every M10 deferral and sofia-frontend's,
+  noah-evals' and diego-backend's read-only targets; reviewed read-only by zara-safety,
+  leo-agents, noah-evals, sofia-frontend, ananya-rag and kenji-ml, findings applied). D1–D36
+  decided by shesha as recommended, with D31's hosting number left to shesha's billing account:
+  DigitalOcean App Platform, Managed PostgreSQL 18 and Managed Valkey in BLR1 on the plan's
+  conditions (a [to verify] fact that fails returns D1 to shesha); staging only in M10, $0 by
+  construction, running only while shesha uses it; the image on GHCR as a public package; no
+  model key (Anthropic or Voyage) on a server in M10, production's first paid boot is shesha's
+  step in M11 after Q4c; Tier 0 blocks merges, live runs block only `pilot`; dev regressions
+  pooled with per-business counts and safety, dev re-frozen after 4 comparisons; D35's deny rules
+  now, a separate agent token later. Model spend $0 in M10. Q4b and Q4c wait for M11; questions
+  2–4 and 6–9 stay open, and so does question 1's edge part (with Q4b and Q4c, in M11). H1
+  `paired_regression` is shesha's (time-box 2 h) and H2 `target_verdict` Claude's at shesha's
+  request (D33 (a)), both beside PR 4 (Track 1). PR A (`ci/api-shards`, decided 2026-12-09) is
+  in flight and comes first.
+- **M10 remaining, shesha only:** the settings (D35's deny rules, `main`-only GitHub
+  Environments with reviewers, the GHCR package made public, `web e2e` required after two green
+  runs, the agent token later); the separate billing account with its hosting ceiling and
+  alert, and the DigitalOcean team; reading the [to verify] facts on the day; every deploy,
+  rollback and restore; owner commands on staging; the red-team safety-case review (D21); H1,
+  the note, explain-backs, study PDF, quiz.
 
 ## Environment
 - Node **24 LTS** via nvm, pinned in `.nvmrc` (CI reads the same file). Node 22.11 is still
@@ -390,7 +414,7 @@ Planned: `scripts/`.
   `df -h /System/Volumes/Data` before `make up` (M9's gate: stop under 10 GiB).
 - `Secret[...]` masks the DSNs in `Settings` (step A), not the plain string handed to SQLAlchemy and
   redis-py: pytest's default traceback can print it if those libraries fail. Tests only ever use
-  dev/CI DSNs; when M10 adds an error tracker (ADR 0020), turn off frame-variable capture and add a canary test.
+  dev/CI DSNs; if a later milestone adds an error tracker (none in M10: ADR 0021, D27), turn off frame-variable capture and add a canary test.
   Never run pytest with `-l`/`--showlocals` in CI: frame locals can hold prompts, and CI logs are public.
 - Keep exactly one working copy (`~/Developer/vectapilot`) open in Cursor. A second clone in
   `~/Documents` caused edits to land in the wrong copy (moved to the Trash, 2026-10-13).

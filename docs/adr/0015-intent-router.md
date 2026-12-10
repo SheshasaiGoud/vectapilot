@@ -211,3 +211,10 @@ only when every intent has at least 5 gold rows in at least 5 split units.
 Decision 11's "model choice per message and cross-model fallback" is answered: static per-operation
 aliases, measured by operation, alias and intent; per-intent routing is not built in M9 (refused for
 health types, upside unmeasured); cross-model fallback is declined.
+
+**Amended 2026-12-09 (shesha, M10 plan D23; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+M10 adds a sign-test verdict on dev, gate only, over the paired units the harness already forms
+(`paired_units`); the paired bootstrap stays the reported estimate. It applies to intents only
+when the artifact, T, τ and σ are byte-identical between baseline and candidate; a retrain,
+recalibration or re-threshold is "not gateable on dev" and goes to test under this ADR (once per
+mode). No fit-free regression split until intents v0.2.

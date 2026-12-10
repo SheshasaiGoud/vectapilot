@@ -145,7 +145,7 @@ Written by Claude at your request (D16 (a)) on `m9/latency-interval` (2026-12-08
 `opsreport/interval.py`'s body, the strict-xfail switch removed, the contract tests and those
 added with it passing (the guide `docs/learning/m9-latency-interval.md`, "The task" and §4),
 reviewed by kenji-ml and noah-evals and mutation-checked. You decided its §5 on 2026-12-09:
-no run-time cap yet (a cap decided in M10 with real numbers), no session floor yet (its k after
+no run-time cap yet (a cap decided in M10 with real numbers; moved to M11 as a work cap, ADR 0021 D29), no session floor yet (its k after
 the first live run), the "pending H2" seam removed together with H1's in one later PR (step 2).
 Nothing is left to ask for or to merge; what is yours is the explain-back.
 - **Signal:** the ops report prints beside each p95 of a cell with at least 20 turns its
@@ -509,7 +509,7 @@ and 6 only; step 4's numbers stay in this PR's description (question 6). The con
    #109 (decided by shesha 2026-12-09), so nothing is left to decide here.
 8. **H2's deferred decisions** (its guide's §5, decided 2026-12-09; recorded here so they are not
    lost, nothing to decide now): a run-time cap for the bootstrap on large cells, decided in M10
-   with real numbers; a session floor for the interval and its k, after the first live run (step
+   with real numbers (moved to M11 as a work cap, ADR 0021 D29); a session floor for the interval and its k, after the first live run (step
    6); the "pending H2" seam, removed with H1's in one small PR after step 2.
 
 ## 10. Explain-backs, the M9 study PDF, the quiz (PR 9 item 5)

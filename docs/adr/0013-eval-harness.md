@@ -337,3 +337,12 @@ accepted (plan, PR 7, "[decided 2026-10-28] (shesha)"), and two changes were bui
   each business. Dev's `x of n` is tuning information only.
 - **Limits.** One labeller, so no agreement figure; per-answer labels cannot say which claim
   failed; the judges that would scale this wait for D4's 30 labelled answers.
+
+**Amended 2026-12-09 (shesha, M10 plan D23; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+M10 adds a sign-test verdict on dev, gate only: an exact one-sided sign test on the discordant
+split units `compare` already counts, at p ≤ 0.05, pooled across businesses with per-business
+discordant counts reported and per-business safety at zero tolerance; any failing safety unit
+fails, so decision 7's support_qa safety "counts only" becomes a gate item on dev. `compare`
+itself still prints no p-value (M3 D15); the verdict lives in M10's gate (H1, shesha's). Test
+runs stay once per config. Dev is re-frozen after 4 comparisons, counted by a comparisons
+ledger per dev version (1 − 0.95^4 = 0.185, arithmetic).

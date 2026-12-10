@@ -162,3 +162,12 @@ review dashboard. Today nothing can be served to one.
 - A business needs a loader script, or WhatsApp arrives (Q5): another session kind.
 - Q4c is answered: real customer data, contact details from the session.
 - Any canary or parity test fails: stop and fix isolation first.
+
+**Amended 2026-12-09 (shesha, M10 plan D1, D7, D12, D19; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+"M10 picks hosting": DigitalOcean App Platform in BLR1 (D1 (a), on the plan's conditions), with
+separate origins as two surfaces from one image (`VECTAPILOT_SURFACE = widget | staff`), each its
+own app on its own default hostname and mounting only its routes; a custom domain waits for M11.
+Staff keep one-time owner-issued links with an idle timeout (30 minutes, a proposal) beside the
+8 h lifetime (D12 (a)); session creation and staff login get an in-app limiter (D19 (b)). The
+header seam stays a local, test and ci seam, refused on deployed stacks. The API still serves
+the UI builds (decision 4), now from one deploy image.

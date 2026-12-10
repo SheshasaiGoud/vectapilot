@@ -115,3 +115,13 @@ these lines supersede it where they differ.
 The span lands in M9 without its exporter and `traceresponse`: spans are rows in Postgres from our
 own standard-library recorder (no OpenTelemetry SDK); the exporter and `traceresponse` wait for Q4b
 and M10. This replaces "land together" above.
+
+**Amended 2026-12-09 (shesha, M10 plan D4, D26, D27; [ADR 0021](0021-deploy-and-ci-evals.md)).**
+The key part takes effect only at production's first paid boot, shesha's own step in M11 after
+Q4c; until then the text above holds unchanged, every deployed stack runs at $0 and staging
+refuses a paid provider at startup. At that step a model key may sit on a server: a dedicated
+Anthropic workspace and key per deployed environment, its workspace spend limit as the cap,
+typed by shesha into the platform's secret store; never in GitHub or CI (D26 (a)), and no agent
+holds a credential that reads it. In effect now (D27 (a)): no external error tracker in M10; the
+exporter waits for Q4b (M11 or later); `traceresponse` is declined (`X-Trace-Id` does its job).
+This replaces the 2026-12-01 amendment's "wait for Q4b and M10".
