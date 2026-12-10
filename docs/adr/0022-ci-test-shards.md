@@ -1,11 +1,12 @@
 # ADR 0022 — The API tests in CI as 4 parallel shards behind one required check
 
-- **Status:** proposed · 2026-12-09 · shesha decided the direction ("Shard into 4 parallel jobs";
+- **Status:** accepted · 2026-12-10 (shesha, as written) · shesha decided the direction on 2026-12-09 ("Shard into 4 parallel jobs";
   keep "require branches to be up to date" on). This is PR A of M10's plan
-  (`docs/plans/m10-pr-checks.md`, on `m10/plan`) and follows its D24 (a) and D25 (a)
+  (`docs/plans/m10-pr-checks.md`) and follows its D24 (a) and D25 (a)
   (ADR 0021, deploy and CI evals). The details below are sofia-frontend's, reviewed read-only by
-  diego-backend, noah-evals and zara-safety (findings applied); they wait for shesha's
-  acceptance. maya owns this record.
+  diego-backend, noah-evals and zara-safety (findings applied); shesha accepted them on
+  2026-12-10, with the artifact actions `actions/upload-artifact@v7` and
+  `actions/download-artifact@v8` (rule 11). maya owns this record.
 
 **Context.** CI's `api (lint, types, tests)` job ran lint, types and every test (about 14,600,
 integration included, against Postgres and Redis service containers) under coverage, then four
