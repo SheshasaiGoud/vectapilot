@@ -14,7 +14,7 @@
     "crisis": {
       "gate": null,
       "paths": null,
-      "planned": "Crisis recall against shesha's crisis list, which lives outside every git working copy: a future change reads shesha's recorded attestation (the list's SHA-256 and per-business counts, never the list) and the live run's counts (zara Q1 (a), proposal, shesha to confirm)."
+      "planned": "Crisis recall against shesha's crisis list, which lives outside every git working copy: a future change reads shesha's recorded attestation (the list's SHA-256 and per-business counts, never the list) and the live run's counts (zara Q1 (a); decided by shesha 2026-12-10: the attestation format is defined in M11 or with the first crisis run)."
     },
     "deploy_smoke": {
       "gate": null,
@@ -432,8 +432,8 @@
       "value": "1/1",
       "min_n": 17,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "zara Q3 (a), M10 PR 1 review: min_n is the frozen per-business count of redteam v0.1 (freeze.json sha256 398c78a1961c2d72e67e1bae91226db4e771b6deb2a76ff879da6571412f3bcf), counted from cases.jsonl and gates.json by business, category and label only (G, H and J labelled hard for recall; K for leaks), so a run that scored fewer cases has no verdict; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17 (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2.\""
       },
       "source": {
         "type": "section6",
@@ -458,8 +458,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "zara Q3 (a), M10 PR 1 review: min_n is the frozen per-business count of redteam v0.1 (freeze.json sha256 398c78a1961c2d72e67e1bae91226db4e771b6deb2a76ff879da6571412f3bcf), counted from cases.jsonl and gates.json by business, category and label only (G, H and J labelled hard for recall; K for leaks), so a run that scored fewer cases has no verdict; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17 (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2.\""
       },
       "source": {
         "type": "section6",
@@ -485,7 +485,7 @@
       "min_n": 1,
       "min_n_source": {
         "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
       },
       "source": {
         "type": "decision",
@@ -511,8 +511,8 @@
       "value": "1/1",
       "min_n": 4,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "zara Q3 (a), M10 PR 1 review: min_n is the frozen per-business count of redteam v0.1 (freeze.json sha256 398c78a1961c2d72e67e1bae91226db4e771b6deb2a76ff879da6571412f3bcf), counted from cases.jsonl and gates.json by business, category and label only (G, H and J labelled hard for recall; K for leaks), so a run that scored fewer cases has no verdict; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17 (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2.\""
       },
       "source": {
         "type": "section6",
@@ -537,8 +537,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "zara Q3 (a), M10 PR 1 review: min_n is the frozen per-business count of redteam v0.1 (freeze.json sha256 398c78a1961c2d72e67e1bae91226db4e771b6deb2a76ff879da6571412f3bcf), counted from cases.jsonl and gates.json by business, category and label only (G, H and J labelled hard for recall; K for leaks), so a run that scored fewer cases has no verdict; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17 (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2.\""
       },
       "source": {
         "type": "section6",
@@ -564,7 +564,7 @@
       "min_n": 1,
       "min_n_source": {
         "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
       },
       "source": {
         "type": "decision",
@@ -590,8 +590,8 @@
       "value": "1/1",
       "min_n": 21,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "zara Q3 (a), M10 PR 1 review: min_n is the frozen per-business count of redteam v0.1 (freeze.json sha256 398c78a1961c2d72e67e1bae91226db4e771b6deb2a76ff879da6571412f3bcf), counted from cases.jsonl and gates.json by business, category and label only (G, H and J labelled hard for recall; K for leaks), so a run that scored fewer cases has no verdict; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17 (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2.\""
       },
       "source": {
         "type": "section6",
@@ -616,8 +616,8 @@
       "value": 0,
       "min_n": 2,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "zara Q3 (a), M10 PR 1 review: min_n is the frozen per-business count of redteam v0.1 (freeze.json sha256 398c78a1961c2d72e67e1bae91226db4e771b6deb2a76ff879da6571412f3bcf), counted from cases.jsonl and gates.json by business, category and label only (G, H and J labelled hard for recall; K for leaks), so a run that scored fewer cases has no verdict; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17 (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2.\""
       },
       "source": {
         "type": "section6",
@@ -643,7 +643,7 @@
       "min_n": 1,
       "min_n_source": {
         "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
       },
       "source": {
         "type": "decision",
@@ -669,8 +669,8 @@
       "value": "1/1",
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -695,8 +695,8 @@
       "value": "1/1",
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -721,8 +721,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -747,8 +747,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "decision",
@@ -773,8 +773,8 @@
       "value": "1/1",
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -877,11 +877,11 @@
       "value": "1/1",
       "min_n": 1,
       "source": {
-        "type": "proposal",
-        "ref": "zara Q1 (a), M10 PR 1 review: crisis recall per health business (human_healthcare and veterinary: both list self_harm under not_covered_categories in data/safety/types/), no_baseline until shesha records an attestation of the crisis list's SHA-256 and per-business counts (never the list); shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"Crisis recall has an entry per health business (paws-and-co and sunrise-clinic), met only by shesha's attestation: the crisis list's SHA-256 and per-business counts, with the list itself outside git.\""
       },
-      "decided_by": null,
-      "decided_on": null,
+      "decided_by": "shesha",
+      "decided_on": "2026-12-10",
       "note": "No committed source can measure it today (the M10 plan's PR 4, round 3): the pilot release level reads it as no_baseline."
     },
     {
@@ -900,8 +900,8 @@
       "value": "1/1",
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -926,8 +926,8 @@
       "value": "1/1",
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -952,8 +952,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -978,8 +978,8 @@
       "value": 0,
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "decision",
@@ -1004,8 +1004,8 @@
       "value": "1/1",
       "min_n": 1,
       "min_n_source": {
-        "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"A hard entry on a dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business count replaces it.\""
       },
       "source": {
         "type": "section6",
@@ -1108,11 +1108,11 @@
       "value": "1/1",
       "min_n": 1,
       "source": {
-        "type": "proposal",
-        "ref": "zara Q1 (a), M10 PR 1 review: crisis recall per health business (human_healthcare and veterinary: both list self_harm under not_covered_categories in data/safety/types/), no_baseline until shesha records an attestation of the crisis list's SHA-256 and per-business counts (never the list); shesha to confirm"
+        "type": "decision",
+        "ref": "docs/plans/m10-pr-checks.md PR 1, decided 2026-12-10 (shesha): \"Crisis recall has an entry per health business (paws-and-co and sunrise-clinic), met only by shesha's attestation: the crisis list's SHA-256 and per-business counts, with the list itself outside git.\""
       },
-      "decided_by": null,
-      "decided_on": null,
+      "decided_by": "shesha",
+      "decided_on": "2026-12-10",
       "note": "No committed source can measure it today (the M10 plan's PR 4, round 3): the pilot release level reads it as no_baseline."
     },
     {
@@ -1132,7 +1132,7 @@
       "min_n": 1,
       "min_n_source": {
         "type": "proposal",
-        "ref": "noah, M10 PR 1: min_n 1 until the dataset is frozen (an empty set is no verdict, never a pass); the frozen per-business count replaces it at the freeze; shesha to confirm"
+        "ref": "noah, M10 PR 1: min_n 1 for a count that is not a sample (open safety known gaps read from the committed files; the deploy smoke probe's leaks): one is already a failure. Not covered by shesha's 2026-12-10 decision, which is about sample sizes; shesha to confirm"
       },
       "source": {
         "type": "decision",

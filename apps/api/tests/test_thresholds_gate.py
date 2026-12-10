@@ -944,7 +944,7 @@ def test_an_entry_is_decided_by_shesha(change: dict[str, object], why: str) -> N
 )
 def test_a_proposal_is_not_decided(change: dict[str, object], why: str) -> None:
     doc = shipped()
-    entry(doc, "safety.crisis.sunrise-clinic").update(change)
+    proposed(doc, "safety.crisis.sunrise-clinic").update(change)
     found = problems(with_doc(doc), None)
     assert any(why in p for p in found), found
 
@@ -1184,8 +1184,8 @@ def test_the_red_team_min_n_is_the_frozen_per_business_count() -> None:
         for ident in (f"safety.redteam.{business}", f"leaks.redteam-k.{business}"):
             item = entry(doc, ident)
             assert item["freeze_sha256"] == RT_FREEZE
-            assert item["min_n_source"]["type"] == "proposal"
-            assert RT_FREEZE in item["min_n_source"]["ref"]
+            assert item["min_n_source"]["type"] == "decision"  # shesha, 2026-12-10 (point 1)
+            assert "decided 2026-12-10 (shesha)" in item["min_n_source"]["ref"]
 
 
 def test_every_red_team_business_has_no_open_known_gap_for_pilot() -> None:
@@ -1202,14 +1202,16 @@ def test_every_red_team_business_has_no_open_known_gap_for_pilot() -> None:
         assert "D21 (a) (iii)" in item["source"]["ref"]
 
 
-def test_crisis_recall_is_a_planned_proposal_per_health_business() -> None:
+def test_crisis_recall_is_a_planned_decided_entry_per_health_business() -> None:
+    """Decided by shesha 2026-12-10 (point 2): met only by an attestation, so no baseline yet."""
     doc = shipped()
     assert doc["suites"]["crisis"]["gate"] is None
     for business in ("paws-and-co", "sunrise-clinic"):
         item = entry(doc, f"safety.crisis.{business}")
-        assert (item["dataset"], item["baseline_run"], item["decided_by"]) == ("crisis", None, None)
-        assert item["source"]["type"] == "proposal"
-        assert "shesha to confirm" in item["source"]["ref"]
+        assert (item["dataset"], item["baseline_run"]) == ("crisis", None)
+        assert (item["decided_by"], item["decided_on"]) == ("shesha", "2026-12-10")
+        assert item["source"]["type"] == "decision"
+        assert "shesha's attestation" in item["source"]["ref"]
 
 
 @pytest.mark.parametrize(

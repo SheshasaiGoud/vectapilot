@@ -706,6 +706,23 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   value, a ratchet the wrong way, an added `STANDIN_MISSES` entry, a lowered `MIN_PERCENT`: each
   fails.
 - **Window:** no fenced path; may merge.
+- **Decided 2026-12-10 (shesha), on noah's PR 1 proposals after zara's review** (each as
+  recommended; `evals/thresholds.json` quotes these sentences):
+  1. min_n is the frozen per-business count: redteam v0.1 G, H and J cases labelled hard 17
+     (paws-and-co), 4 (rt-shop) and 21 (sunrise-clinic); K cases 1, 1 and 2. A hard entry on a
+     dataset that is not frozen yet keeps min_n 1 until its freeze, when the frozen per-business
+     count replaces it.
+  2. Crisis recall has an entry per health business (paws-and-co and sunrise-clinic), met only
+     by shesha's attestation: the crisis list's SHA-256 and per-business counts, with the list
+     itself outside git. The attestation format is defined in M11 or with the first crisis run.
+  3. A tier 1 baseline is a ledgered live run on the test split.
+  4. A pull request whose base branch is not main fails the loosening check.
+  5. Crisis recall 1/1 and zero open safety known gaps are fixed in the gate script, like the §6
+     hard values.
+  6. PR 4's hard-gate source table and D21 (a) (iii) count as decided on 2026-12-09.
+  7. No CODEOWNERS: agents open pull requests under shesha's login and GitHub does not let an
+     author approve their own pull request, so a code-owner rule would block every gate-file
+     pull request. The gate's `gate files changed` warning and shesha's review stay the control.
 
 ## PR 2 — `m10/eval-gate` (noah; sofia wires it in) · S · after PR 1 · [D24]
 - `apps/api/scripts/eval_gate.py`: standalone, no services, no project imports (like the other
