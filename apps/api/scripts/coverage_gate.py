@@ -6,9 +6,11 @@ tests ran under coverage:
     uv run coverage run -m pytest            # 1. run the tests, recording coverage in `.coverage`
     uv run python scripts/coverage_gate.py   # 2. this script: check each package's numbers
 
-`make coverage` runs both lines; the CI `api` job runs the same two commands. The gate does not know
-whether the tests passed: `make coverage` and CI run it only after a green `coverage run`. Do not
-use it on its own as a gate.
+`make coverage` runs both lines. CI runs the first in each of its 4 test shards (`api-tests`, each
+into its own data file), then, in the `api` job, `scripts/coverage_inputs.py`, `coverage combine`
+and this script. The gate does not know whether the tests passed: `make coverage` runs it only
+after a green `coverage run`, and CI's `api` job only after its first step checked that every
+shard job succeeded. Do not use it on its own as a gate.
 
 Each package in `TARGETS` is gated on its own, at the same thresholds, so a well-covered gateway
 cannot carry a thin guards package (or the reverse). For each, both checks read that package's

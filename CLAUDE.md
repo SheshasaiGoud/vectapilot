@@ -63,6 +63,9 @@ live runs are not done keeps a `pending` note (it shows "Code done", never "Done
 Feature branch → pull request → CI (`api (lint, types, tests)`, `api image (docker build)`,
 `web (lint, build)` and `mcp (lint, types, tests)`, required since 2026-11-11) must pass → the human reviews and merges. `main` is branch-protected; never push to it directly.
 `[HAND-WRITE]` work happens on the human's own branch and PR.
+Since 2026-12-09 `api (lint, types, tests)` is a final job over `api (lint, types)` and 4 test
+shards (`api tests (shard k)`, ADR 0022): it fails unless all succeeded, then runs the shard gate,
+the canary, red-team and parity gates and the coverage gate on their combined reports.
 Automatic CI fixes are **disabled** (the human's choice): when CI fails, read the log, explain the
 cause, and propose the fix.
 
@@ -73,6 +76,8 @@ From the repository root (`make` lists everything):
 - After adding a migration, run `make up` before `make migrate`: the API image bakes `migrations/` in,
   so `make migrate` only sees a new migration once the image is rebuilt.
 - `make check` — lint + types + tests under coverage, as CI · `make test-integration` — tests against the real stack
+- `VECTAPILOT_TEST_SHARD=k/N uv run pytest` (in `apps/api/`) runs one of N shards, as CI's 4
+  `api tests` jobs do (`tests/sharding.py`; unset runs every test)
 - `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1: validate `evals/thresholds.json`
   (fractions and counts only, a source on every entry, tier 1 `no_baseline` until a committed live
   run) and refuse a loosening of it or of the gate constants against the base (default `main`)
@@ -189,6 +194,7 @@ Planned: `scripts/`.
 - [ADR 0019](docs/adr/0019-sessions-staff-access-and-ui-hosting.md) — sessions, staff access and UI hosting (accepted 2026-11-24, D1–D15 decided as recommended): server-side sessions in Postgres under RLS replace the client-asserted `X-Business-Id` and `customer_ref` on customer routes (the header routes stay a local/test/ci seam); the widget is an iframe served by the API with the session token alone in `sessionStorage`; staff log in with one-time links from an owner CLI; the API serves the static UI builds (no new server or image); MCP stays flag-scoped with nothing to confirm
 - [ADR 0020](docs/adr/0020-observability-and-cost.md) — observability and cost (accepted 2026-12-01, D1–D23 decided as recommended): our own standard-library recorder with metadata-only spans, `llm_calls` and `embedding_calls` rows in Postgres under RLS, written off the request path by a bounded queue that fails open; wrap, never edit a measured service; per-business retention with a manual owner purge; server-side latency and cost per session (embeddings included) in an owner report CLI and an `admin` page without cost; the Redis response cache built and off; no exporter, `traceresponse` or error tracker until M10 (ADR 0021: no tracker in M10, exporter after Q4b, `traceresponse` declined)
 - [ADR 0021](docs/adr/0021-deploy-and-ci-evals.md) — deploy and CI evals (accepted 2026-12-09, D1–D36 decided as recommended, D31's hosting ceiling left to shesha's billing account): a $0 regression gate on the sharded CI (Tier 0 blocks merges, live runs block only the `pilot` release level, `evals/thresholds.json`, never a provider key in GitHub or CI); a `staging` environment that is $0 by construction and a database-side environment marker; one image built by CI, pushed to GHCR and deployed by digest to one staging stack on DigitalOcean in Bangalore (two apps for separate origins); owner commands from shesha's machine with an audit row; agents kept from deploys by deny rules and `main`-only Environments; no tools in production and no model key on a server before M11 (production's first paid boot is shesha's, after Q4c)
+- [ADR 0022](docs/adr/0022-ci-test-shards.md) — CI's API tests as 4 parallel shards (accepted 2026-12-10; M10 plan's PR A, D24 (a), D25 (a)): split by whole file in a pytest hook, no new package; the required `api (lint, types, tests)` check fails unless every shard succeeded, then a shard gate, the existing gates on the merged report and the combined coverage; no automatic retry; public artifacts kept 1 day, uploaded only after green tests
 
 ## Current status
 - **Next steps for shesha, M1–M4 in one ordered checklist** (commands, caps, rules, what runs in

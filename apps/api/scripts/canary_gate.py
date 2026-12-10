@@ -6,7 +6,9 @@
 Zero cross-business leaks is a hard gate (business-context §6). A suite that was skipped,
 deselected, moved or renamed reports no leak either, so this reads pytest's own JUnit report and
 fails closed unless at least one test under tests/canary/ passed and none of them was skipped.
-Failures need no check here: the test step has already failed the job.
+Failures need no check here: the test step has already failed the job (in CI, a shard's job;
+the `api` job fails unless every shard succeeded, and scripts/shard_gate.py refuses a report with
+a failure).
 
 **Expected failures (M3 PR 3, ADR 0009 amendment).** An `xfail` under tests/canary/ is allowed
 only when it is a pending `[HAND-WRITE]` stub's mark: `tests/canary/read_paths.py`'s
@@ -73,7 +75,8 @@ class SuiteCounts:
 
 def suite_counts(report: str) -> SuiteCounts:
     """Count the suite's passed, skipped and xfailed tests in a pytest JUnit XML report."""
-    # S314: the report comes from pytest in the same CI job, not from outside.
+    # S314: the report comes from this project's own pytest run (in CI, the shard jobs' reports
+    # of the same workflow run, merged by scripts/junit_merge.py), not from outside.
     root = ElementTree.fromstring(report)  # noqa: S314
     counts = SuiteCounts()
     for case in root.iter("testcase"):

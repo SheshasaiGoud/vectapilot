@@ -34,6 +34,8 @@ def test_integration_skipped_in_ci(environ: dict[str, str], skipped: bool) -> No
 def collect_one_test(run_integration: str) -> subprocess.CompletedProcess[str]:
     """A real pytest run (collection only, nothing connects) as GitHub Actions would start it."""
     environ = os.environ | {"GITHUB_ACTIONS": "true", "RUN_INTEGRATION": run_integration}
+    # A CI shard's VECTAPILOT_TEST_SHARD would split this one-file run too (tests/sharding.py).
+    environ.pop("VECTAPILOT_TEST_SHARD", None)
     target = f"tests/{Path(__file__).name}::test_integration_skipped_in_ci"
     # Fixed arguments, no shell (S603: the arguments are ours).
     return subprocess.run(  # noqa: S603
