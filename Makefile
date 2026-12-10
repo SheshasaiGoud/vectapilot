@@ -65,12 +65,16 @@ test-integration: up ## API tests including real Postgres + Redis (starts the st
 mcp-lock: ## Re-lock the MCP server after apps/api's dependencies change (reads PyPI)
 	$(MCP) uv lock && uv run pytest -p no:cacheprovider tests/test_lock.py
 
-check: lint typecheck coverage ## Everything CI checks, locally
+# thresholds-check runs before coverage: a few seconds, so a loosening shows up before the
+# long test run. The ratchets need the integration suite's canary and red-team gates, so they
+# run in CI only (the `api (lint, types, tests)` job).
+check: lint typecheck thresholds-check coverage ## Everything CI checks, locally
 
 # The thresholds file (evals/thresholds.json, M10 PR 1, R9): validate it, then compare it and the
-# gate scripts' constants with THRESHOLDS_BASE (default: the local `main`; fetch it first). A
-# loosening needs a dated decision entry added in the same change. Git only: no services, no
-# model, no network, writes nothing. Not in `check` until CI runs it (M10 PR 2).
+# gate scripts' constants with THRESHOLDS_BASE (default: your local `main`, so update it first;
+# CI compares with the base branch's tip instead). A loosening needs a dated decision entry added
+# in the same change. Git only: no services, no model, no network, writes nothing (about 3 s).
+# In CI as the last step of `api (lint, types)`.
 THRESHOLDS_BASE ?= main
 thresholds-check: ## Validate evals/thresholds.json and refuse a loosening against THRESHOLDS_BASE (main)
 	$(API) uv run python scripts/thresholds_gate.py --base $(THRESHOLDS_BASE)

@@ -13,6 +13,9 @@ or the tightening direction) so a check that refuses everything would fail too.
 import copy
 import hashlib
 import json
+import os
+import re
+import shutil
 import subprocess
 from collections.abc import Mapping
 from fractions import Fraction
@@ -647,4 +650,481 @@ def test_main_against_head_writes_the_summary(
 
 def test_main_cannot_run_on_an_unknown_base(capsys: pytest.CaptureFixture[str]) -> None:
     assert main(["--base", "no-such-ref-for-thresholds"]) == 2
+    assert "cannot run" in capsys.readouterr().err
+
+
+# ── ci.yml: where the gate runs (M10 PR 1; wired by sofia-frontend) ────────────────────────
+#
+# Two halves. The loosening check runs in `api (lint, types)` with full history, comparing the
+# working tree with the base commit; the ratchets run in the required `api (lint, types, tests)`
+# job on the canary and red-team gates' summary lines, which exist only there. GitHub's default
+# `run` shell (no `shell:` key) is `bash -e {0}`, without pipefail (GitHub's workflow syntax
+# reference, read 2026-12-10). So a gate piped into `tee` would pass with tee's exit code. The
+# checkers below read ci.yml's text; the red proofs mutate it, and the step tests run the real
+# `run:` text under `bash -e` with a stub `uv` on PATH.
+
+WORKFLOW: Final = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+LOOSENING_STEP: Final = "Thresholds gate (no loosening against the base)"
+RATCHET_STEP: Final = "Thresholds ratchets (canary and red-team counts)"
+LOOSENING_ENV: Final = (
+    "        env:\n"
+    "          EVENT: ${{ github.event_name }}\n"
+    "          BEFORE: ${{ github.event.before }}\n"
+    "          PR_HEAD: ${{ github.event.pull_request.head.sha }}\n"
+)
+LOOSENING_COMMAND: Final = (
+    'uv run python scripts/thresholds_gate.py --base "$BASE" --summary "$GITHUB_STEP_SUMMARY"'
+)
+RATCHET_COMMAND: Final = (
+    "uv run python scripts/thresholds_gate.py --require-ratchets"
+    ' --gate-output "$RUNNER_TEMP/canary-gate.txt" --gate-output "$RUNNER_TEMP/redteam-gate.txt"'
+    ' --summary "$GITHUB_STEP_SUMMARY"'
+)
+CAPTURED: Final = {
+    "Canary gate (cross-business isolation suite ran)": ("canary_gate.py", "canary-gate.txt"),
+    "Red-team gate (frozen suite ran as listed)": ("redteam_gate.py", "redteam-gate.txt"),
+}
+"""Each gate step whose summary line the ratchets read: its script and the file it writes."""
+ZEROS: Final = "0" * 40
+
+
+def job_text(workflow: str, name: str) -> str:
+    """One job's text, from its key to the next job's (as tests/test_shard_gate.py reads it)."""
+    start = workflow.index(f"\n  {name}:\n")
+    following = re.search(r"\n(  # [^\n]*\n)*  [a-z0-9-]+:\n", workflow[start + 1 :])
+    return workflow[start : start + 1 + (following.start() if following else len(workflow))]
+
+
+def step_texts(job: str) -> list[str]:
+    """A job's steps, each from its `- ` line to the next one, without whole-line comments."""
+    lines = [line for line in job.split("\n") if not line.startswith("      #")]
+    found: list[list[str]] = []
+    for line in lines:
+        if line.startswith("      - "):
+            found.append([line])
+        elif found:
+            found[-1].append(line)
+    return ["\n".join(step) + "\n" for step in found]
+
+
+def step_name(step: str) -> str:
+    match = re.match(r"      - (?:name|uses|run): (.*)\n", step)
+    assert match is not None, step
+    return match[1]
+
+
+def run_script(step: str) -> str:
+    """A step's `run:` as the shell gets it: a literal block (`|`), a folded one (`>-`, its
+    lines joined by spaces) or one line; '' for a `uses:` step."""
+    lines = step.split("\n")
+    for index, line in enumerate(lines):
+        match = re.fullmatch(r"(?:      - |        )run: (.*)", line)
+        if match is None:
+            continue
+        if match[1] not in ("|", ">-"):
+            return match[1] + "\n"
+        block = []
+        for body in lines[index + 1 :]:
+            if body.strip() and not body.startswith(" " * 10):
+                break
+            block.append(body[10:])
+        while block and not block[-1]:
+            block.pop()
+        return "\n".join(block) + "\n" if match[1] == "|" else " ".join(block)
+    return ""
+
+
+def steps_of(workflow: str, job: str) -> dict[str, str]:
+    return {step_name(step): step for step in step_texts(job_text(workflow, job))}
+
+
+def hiding(name: str, step: str) -> list[str]:
+    """What could turn the step's failure into a pass, or skip it."""
+    found = []
+    if "continue-on-error" in step:
+        found.append(f"{name}: continue-on-error")
+    if re.search(r"\|\|\s*(true|:|exit 0)", step):
+        found.append(f"{name}: a `||` that swallows the exit code")
+    if re.search(r"\bset\s+(\+e|\+o\s+errexit)\b", step):
+        found.append(f"{name}: set +e")
+    if re.search(r"\bexit 0\b", step):
+        found.append(f"{name}: an `exit 0` (it ends the step green before or after the gate)")
+    if re.search(r"^        (if|shell):", step, re.MULTILINE):
+        found.append(f"{name}: an `if:` or `shell:` key (the step must run under `bash -e`)")
+    return found
+
+
+def loosening_wiring(workflow: str) -> list[str]:
+    """The loosening check: in `api-lint` only, after a full-history checkout and `uv sync`, the
+    event's values through env, and the gate the step's last command."""
+    problems: list[str] = []
+    for name in ("api-tests", "api", "mcp"):
+        if "thresholds_gate.py --base" in job_text(workflow, name):
+            problems.append(f"{name}: the loosening check belongs to api-lint")
+    lint = steps_of(workflow, "api-lint")
+    names = list(lint)
+    if LOOSENING_STEP not in lint:
+        return [*problems, "api-lint: no loosening step"]
+    step = lint[LOOSENING_STEP]
+    script = run_script(step)
+    checkout = next((n for n in names if n.startswith("actions/checkout@")), None)
+    if checkout is None or "          fetch-depth: 0\n" not in lint[checkout]:
+        problems.append("api-lint: the checkout has no full history (fetch-depth: 0)")
+    elif names.index(checkout) > names.index(LOOSENING_STEP):
+        problems.append("api-lint: the loosening step runs before the checkout")
+    if "uv sync --locked" not in names[: names.index(LOOSENING_STEP)]:
+        problems.append("api-lint: the loosening step runs before `uv sync --locked`")
+    if LOOSENING_ENV not in step:
+        problems.append("loosening: the event's values do not come in through env")
+    if "${{" in script:
+        problems.append("loosening: an expression inside `run:` (pass it through env)")
+    if script.rstrip("\n").split("\n")[-1] != LOOSENING_COMMAND:
+        problems.append("loosening: the gate is not the step's last command, as pinned")
+    if '[ "$(git rev-parse HEAD^2)" != "$PR_HEAD" ]' not in script:
+        problems.append("loosening: a pull request's checkout is not checked as the merge commit")
+    if f'  "" | {ZEROS})\n' not in script:
+        problems.append("loosening: an empty or all-zero base is not refused (empty skips it)")
+    return problems + hiding(LOOSENING_STEP, step)
+
+
+def ratchet_wiring(workflow: str) -> list[str]:
+    """The ratchets: in the required check, after both gates, on the files they wrote."""
+    final = steps_of(workflow, "api")
+    names = list(final)
+    if RATCHET_STEP not in final:
+        return ["api: no ratchet step"]
+    problems: list[str] = []
+    ratchet = final[RATCHET_STEP]
+    script = run_script(ratchet)
+    for name, (gate, written) in CAPTURED.items():
+        if name not in final:
+            problems.append(f"api: no step {name}")
+            continue
+        lines = run_script(final[name]).rstrip("\n").split("\n")
+        command = f'uv run python scripts/{gate} "$RUNNER_TEMP/pytest.xml"'
+        if lines != [f'{command} > "$RUNNER_TEMP/{written}"', f'cat "$RUNNER_TEMP/{written}"']:
+            problems.append(f"{name}: not `gate > file`, then `cat file` (a pipe hides exit 1)")
+        if names.index(name) > names.index(RATCHET_STEP):
+            problems.append(f"{RATCHET_STEP}: runs before {name}")
+        if f'--gate-output "$RUNNER_TEMP/{written}"' not in script:
+            problems.append(f"{RATCHET_STEP}: does not read {written}")
+        problems += hiding(name, final[name])
+    if "--require-ratchets" not in script:
+        problems.append(f"{RATCHET_STEP}: without --require-ratchets a silent gate passes")
+    if "--base" in script:
+        problems.append(f"{RATCHET_STEP}: --base (the depth-1 checkout here has no base)")
+    if script != RATCHET_COMMAND:
+        problems.append(f"{RATCHET_STEP}: not the pinned command")
+    return problems + hiding(RATCHET_STEP, ratchet)
+
+
+def workflow_text() -> str:
+    return WORKFLOW.read_text(encoding="utf-8")
+
+
+def test_ci_runs_the_loosening_check_in_api_lint_with_full_history() -> None:
+    assert loosening_wiring(workflow_text()) == []
+
+
+def test_ci_runs_the_ratchets_after_both_gates_in_the_required_check() -> None:
+    workflow = workflow_text()
+    assert ratchet_wiring(workflow) == []
+    # These two steps run the gate, nowhere else in the workflow.
+    assert workflow.count("uv run python scripts/thresholds_gate.py") == 2
+
+
+def test_the_step_reader_reads_ci_yml_s_three_run_forms() -> None:
+    final = steps_of(workflow_text(), "api")
+    assert run_script(final[RATCHET_STEP]) == RATCHET_COMMAND  # folded `>-`
+    assert run_script(final["Coverage gate (gateway, guards, auth, trace)"]) == (
+        "uv run python scripts/coverage_gate.py\n"  # one line
+    )
+    assert run_script(final["Canary gate (cross-business isolation suite ran)"]).count("\n") == 2
+    assert run_script(final["actions/checkout@v7"]) == ""
+
+
+def mutate(old: str, new: str) -> tuple[str, str]:
+    return (old, new)
+
+
+LOOSENING_STEP_LINE: Final = f"      - name: {LOOSENING_STEP}\n"
+RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        mutate("        with:\n          fetch-depth: 0\n", ""),  # a depth-1 checkout
+        mutate('--base "$BASE"', '--base "${{ github.event.before }}"'),  # inline expression
+        mutate("          BEFORE: ${{ github.event.before }}\n", ""),
+        mutate(LOOSENING_COMMAND + "\n", LOOSENING_COMMAND + " || true\n"),
+        mutate(LOOSENING_COMMAND + "\n", LOOSENING_COMMAND + "\n          exit 0\n"),
+        mutate(LOOSENING_STEP_LINE, LOOSENING_STEP_LINE + "        continue-on-error: true\n"),
+        mutate(
+            LOOSENING_STEP_LINE, LOOSENING_STEP_LINE + "        if: github.event_name == 'push'\n"
+        ),
+        mutate(
+            '        run: |\n          if [ "$EVENT"',
+            '        run: |\n          set +e\n          if [ "$EVENT"',
+        ),
+        mutate(f'  "" | {ZEROS})\n', f"  {ZEROS})\n"),  # an empty base would skip the check
+        mutate('[ "$(git rev-parse HEAD^2)" != "$PR_HEAD" ]', "false"),
+        mutate(LOOSENING_COMMAND, "echo the gate was here"),  # no gate step in api-lint
+        mutate(
+            '        run: |\n          if [ "$EVENT"',
+            '        run: |\n          exit 0\n          if [ "$EVENT"',
+        ),
+        # the check moved to the required job, where the checkout has depth 1
+        mutate(
+            "        run: uv run python scripts/coverage_gate.py\n",
+            "        run: uv run python scripts/thresholds_gate.py --base HEAD^1\n",
+        ),
+    ],
+)
+def test_red_proof_a_weakened_loosening_step_is_found(old: str, new: str) -> None:
+    workflow = workflow_text()
+    assert workflow.count(old) == 1, old
+    assert loosening_wiring(workflow.replace(old, new)) != []
+
+
+def moved_before_the_gates(workflow: str) -> str:
+    """ci.yml with the ratchet step (and its comment) moved before the canary gate."""
+    start = workflow.index("      # The $0 suites' counts only move one way")
+    end = workflow.index("      # The widget's red-team parity")
+    block = workflow[start:end]
+    without = workflow[:start] + workflow[end:]
+    canary = without.index("      # The canary leakage suite")
+    return without[:canary] + block + without[canary:]
+
+
+@pytest.mark.parametrize(
+    ("old", "new"),
+    [
+        mutate(" --require-ratchets", ""),
+        mutate(
+            '"$RUNNER_TEMP/redteam-gate.txt"\n          --summary',
+            '"$RUNNER_TEMP/rt.txt"\n          --summary',
+        ),
+        mutate(
+            '> "$RUNNER_TEMP/canary-gate.txt"\n          cat "$RUNNER_TEMP/canary-gate.txt"\n',
+            '| tee "$RUNNER_TEMP/canary-gate.txt"\n',
+        ),
+        mutate(
+            'cat "$RUNNER_TEMP/redteam-gate.txt"\n',
+            'cat "$RUNNER_TEMP/redteam-gate.txt" || true\n',
+        ),
+        mutate(RATCHET_STEP_LINE, RATCHET_STEP_LINE + "        continue-on-error: true\n"),
+        mutate(RATCHET_STEP_LINE, RATCHET_STEP_LINE + "        shell: bash +e {0}\n"),
+        mutate("--require-ratchets\n", "--require-ratchets --base HEAD^1\n"),
+        mutate(f"      - name: {RATCHET_STEP}", "      - name: Ratchets"),  # no such step
+    ],
+)
+def test_red_proof_a_weakened_ratchet_wiring_is_found(old: str, new: str) -> None:
+    workflow = workflow_text()
+    assert workflow.count(old) == 1, old
+    assert ratchet_wiring(workflow.replace(old, new)) != []
+
+
+def test_red_proof_ratchets_before_the_gates_are_found() -> None:
+    moved = moved_before_the_gates(workflow_text())
+    assert sorted(ratchet_wiring(moved)) == [
+        f"{RATCHET_STEP}: runs before {name}" for name in sorted(CAPTURED)
+    ]
+
+
+# The real `run:` text under `bash -e`, as GitHub runs a step with no `shell:` key.
+
+BASH: Final = shutil.which("bash")
+
+
+def stub_uv(tmp_path: Path, *, exit_code: int, stdout: str = "") -> dict[str, str]:
+    """A `uv` on PATH that records its arguments, prints `stdout` and exits `exit_code`."""
+    folder = tmp_path / "bin"
+    folder.mkdir(exist_ok=True)
+    uv = folder / "uv"
+    uv.write_text(
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$UV_ARGS"\nprintf "%s" "$UV_STDOUT"\nexit "$UV_EXIT"\n'
+    )
+    uv.chmod(0o755)
+    return {
+        "PATH": f"{folder}{os.pathsep}{os.environ['PATH']}",
+        "UV_ARGS": str(tmp_path / "uv-args.txt"),
+        "UV_STDOUT": stdout,
+        "UV_EXIT": str(exit_code),
+        "RUNNER_TEMP": str(tmp_path),
+        "GITHUB_STEP_SUMMARY": str(tmp_path / "summary.md"),
+    }
+
+
+def run_step(script: str, cwd: Path, env: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
+    assert BASH is not None
+    path = cwd.parent / "step.sh"
+    path.write_text(script)
+    return subprocess.run(  # noqa: S603
+        [BASH, "-e", str(path)],
+        cwd=cwd,
+        env={**os.environ, **env},
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def uv_args(env: Mapping[str, str]) -> list[str] | None:
+    path = Path(env["UV_ARGS"])
+    return path.read_text().splitlines() if path.exists() else None
+
+
+@pytest.mark.parametrize("name", sorted(CAPTURED))
+@pytest.mark.parametrize("exit_code", [1, 2])
+def test_a_failing_gate_fails_its_capture_step(tmp_path: Path, name: str, exit_code: int) -> None:
+    script = run_script(steps_of(workflow_text(), "api")[name])
+    env = stub_uv(tmp_path, exit_code=exit_code)
+    (tmp_path / "work").mkdir()
+    assert run_step(script, tmp_path / "work", env).returncode == exit_code
+
+
+@pytest.mark.parametrize("name", sorted(CAPTURED))
+def test_a_passing_gate_s_line_reaches_the_file_and_the_log(tmp_path: Path, name: str) -> None:
+    script = run_script(steps_of(workflow_text(), "api")[name])
+    env = stub_uv(tmp_path, exit_code=0, stdout=f"{CANARY_LINE}\n")
+    (tmp_path / "work").mkdir()
+    done = run_step(script, tmp_path / "work", env)
+    assert done.returncode == 0
+    assert done.stdout == f"{CANARY_LINE}\n"
+    assert (tmp_path / CAPTURED[name][1]).read_text() == f"{CANARY_LINE}\n"
+
+
+def test_why_a_pipe_into_tee_is_refused(tmp_path: Path) -> None:
+    """The trap the redirect avoids: under `bash -e` without pipefail, a failing gate piped
+    into `tee` passes. This pins the shell behaviour the wiring relies on."""
+    env = stub_uv(tmp_path, exit_code=1)
+    (tmp_path / "work").mkdir()
+    piped = 'uv run python scripts/canary_gate.py x | tee "$RUNNER_TEMP/out.txt"\n'
+    assert run_step(piped, tmp_path / "work", env).returncode == 0
+    assert run_step("set -o pipefail\n" + piped, tmp_path / "work", env).returncode == 1
+
+
+@pytest.mark.parametrize("exit_code", [0, 1, 2])
+def test_the_ratchet_step_exits_with_the_gate(tmp_path: Path, exit_code: int) -> None:
+    script = run_script(steps_of(workflow_text(), "api")[RATCHET_STEP])
+    env = stub_uv(tmp_path, exit_code=exit_code)
+    (tmp_path / "work").mkdir()
+    assert run_step(script, tmp_path / "work", env).returncode == exit_code
+    assert uv_args(env) == [
+        "run",
+        "python",
+        "scripts/thresholds_gate.py",
+        "--require-ratchets",
+        "--gate-output",
+        f"{tmp_path}/canary-gate.txt",
+        "--gate-output",
+        f"{tmp_path}/redteam-gate.txt",
+        "--summary",
+        f"{tmp_path}/summary.md",
+    ]
+
+
+def github_merge(root: Path) -> tuple[str, str]:
+    """A repository whose HEAD is shaped like GitHub's pull request checkout: a merge commit with
+    parent 1 the base branch's tip and parent 2 the pull request's head. (base, head)."""
+    root.mkdir()
+    _git(root, "init", "-q", "-b", "main")
+    (root / "a.txt").write_text("one")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "one")
+    _git(root, "checkout", "-q", "-b", "feature")
+    (root / "b.txt").write_text("head")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "head")
+    _git(root, "checkout", "-q", "main")
+    (root / "c.txt").write_text("base")
+    _git(root, "add", ".")
+    _git(root, "commit", "-q", "-m", "base")
+    base = subprocess.run(
+        ["git", "rev-parse", "main", "feature"],  # noqa: S607
+        cwd=root,
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.split()
+    _git(root, "merge", "-q", "--no-ff", "-m", "merge", "feature")
+    return base[0], base[1]
+
+
+def loosening_script() -> str:
+    return run_script(steps_of(workflow_text(), "api-lint")[LOOSENING_STEP])
+
+
+def test_a_pull_request_is_compared_with_its_merge_commit_s_first_parent(tmp_path: Path) -> None:
+    base, head = github_merge(tmp_path / "repo")
+    env = stub_uv(tmp_path, exit_code=0) | {"EVENT": "pull_request", "BEFORE": "", "PR_HEAD": head}
+    done = run_step(loosening_script(), tmp_path / "repo", env)
+    assert done.returncode == 0, done.stderr
+    args = uv_args(env)
+    assert args is not None
+    assert args[args.index("--base") + 1] == base
+
+
+def test_a_push_is_compared_with_before(tmp_path: Path) -> None:
+    base, _ = github_merge(tmp_path / "repo")
+    env = stub_uv(tmp_path, exit_code=0) | {"EVENT": "push", "BEFORE": base, "PR_HEAD": ""}
+    assert run_step(loosening_script(), tmp_path / "repo", env).returncode == 0
+    args = uv_args(env)
+    assert args is not None
+    assert args[args.index("--base") + 1] == base
+
+
+@pytest.mark.parametrize(
+    ("event", "before", "pr_head", "why"),
+    [
+        ("push", "", "", "no base commit to compare with"),
+        ("push", ZEROS, "", "no base commit to compare with"),
+        ("workflow_dispatch", "", "", "no base commit for a workflow_dispatch event"),
+        ("pull_request", "", "BASE", "not GitHub's merge commit"),  # parents the other way
+        ("pull_request", "", "", "not GitHub's merge commit"),
+    ],
+)
+def test_red_proof_no_base_fails_before_the_gate_runs(
+    tmp_path: Path, event: str, before: str, pr_head: str, why: str
+) -> None:
+    base, _ = github_merge(tmp_path / "repo")
+    env = stub_uv(tmp_path, exit_code=0) | {
+        "EVENT": event,
+        "BEFORE": before,
+        "PR_HEAD": base if pr_head == "BASE" else pr_head,
+    }
+    done = run_step(loosening_script(), tmp_path / "repo", env)
+    assert done.returncode == 1
+    assert why in done.stdout
+    assert uv_args(env) is None  # the gate never ran: an empty --base would skip its check
+
+
+def test_red_proof_a_pull_request_checked_out_at_its_head_fails(tmp_path: Path) -> None:
+    _, head = github_merge(tmp_path / "repo")
+    _git(tmp_path / "repo", "checkout", "-q", head)  # `ref: head.sha`: HEAD^1 is no base
+    env = stub_uv(tmp_path, exit_code=0) | {"EVENT": "pull_request", "BEFORE": "", "PR_HEAD": head}
+    assert run_step(loosening_script(), tmp_path / "repo", env).returncode == 1
+    assert uv_args(env) is None
+
+
+@pytest.mark.parametrize("exit_code", [1, 2])
+def test_the_loosening_step_exits_with_the_gate(tmp_path: Path, exit_code: int) -> None:
+    base, _ = github_merge(tmp_path / "repo")
+    env = stub_uv(tmp_path, exit_code=exit_code) | {"EVENT": "push", "BEFORE": base, "PR_HEAD": ""}
+    assert run_step(loosening_script(), tmp_path / "repo", env).returncode == exit_code
+
+
+def test_no_base_skips_the_loosening_check() -> None:
+    """Without `--base` the loosening check is not run (ratchet-only mode in the combining job)."""
+    assert check(REPO, None).lines[-2:] == [
+        "loosening check: not run (no --base)",
+        "ratchets: not evaluated (no --gate-output)",
+    ]
+
+
+@pytest.mark.parametrize("value", ["", " ", "\t"])
+def test_an_explicit_empty_base_cannot_run(value: str, capsys: pytest.CaptureFixture[str]) -> None:
+    """`--base ""` must not read as "no base": a blank ref fails closed (exit 2), never skips."""
+    assert main(["--base", value]) == 2
     assert "cannot run" in capsys.readouterr().err

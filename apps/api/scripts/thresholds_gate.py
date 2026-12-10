@@ -1265,9 +1265,13 @@ def main(argv: Sequence[str]) -> int:
         "--summary", type=Path, help="append the report here ($GITHUB_STEP_SUMMARY)"
     )
     args = parser.parse_args(argv)
+    if args.base is not None and not args.base.strip():
+        # An explicit blank base (an unset CI variable) must fail closed, never read as "no base".
+        print("thresholds gate: cannot run: --base is empty", file=sys.stderr)
+        return 2
     try:
         head = WorkTree(args.repo)
-        base = GitTree(args.repo, args.base) if args.base else None
+        base = GitTree(args.repo, args.base) if args.base is not None else None
         lines = [line for path in args.gate_output for line in path.read_text("utf-8").splitlines()]
         result = check(head, base, gate_output=lines, require_ratchets=args.require_ratchets)
     except (Unreadable, OSError, UnicodeDecodeError, SyntaxError) as error:
