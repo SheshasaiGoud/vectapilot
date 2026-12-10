@@ -551,3 +551,15 @@ def test_junit_reports_carry_no_captured_output() -> None:
     for text in (workflow, PYPROJECT.read_text("utf-8")):
         assert re.search(r"junit_log\w*\s*=", text) is None  # an ini key or an `-o` override
     assert "PYTEST_ADDOPTS" not in workflow
+
+
+def test_ci_never_cancels_a_run_on_main() -> None:
+    """A newer push cancels an outdated branch run, never a run on main (M10 plan, PR A)."""
+    text = WORKFLOW.read_text(encoding="utf-8")
+    block = (
+        "concurrency:\n"
+        "  group: ci-${{ github.ref }}\n"
+        "  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}\n"
+    )
+    assert text.count(block) == 1
+    assert text.count("cancel-in-progress") == 1

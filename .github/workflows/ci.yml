@@ -13,10 +13,11 @@ on:
 permissions:
   contents: read
 
-# A new push to the same branch cancels the now-outdated run.
+# A new push to the same branch cancels the now-outdated run, except on main: a quick second
+# merge must never cancel a main run whose green checks the deploy needs (M10 plan, PR A).
 concurrency:
   group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
   # The API's checks run as three jobs (ADR 0022; shesha, 2026-12-09: "Shard into 4 parallel
