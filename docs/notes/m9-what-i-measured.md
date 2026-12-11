@@ -166,8 +166,6 @@ turns) — *not measured yet*.
   the close-out date*
 - Client-side latency (D6): M11.
 - Cache hit rates (the cache is built and off; synthetic replays measure nothing): M11.
-- Widget turns that crash before a response are untraced (`trace_untraced` log line only; PR 3,
-  decided 2026-12-08): not in the ops report.
 
 ## PR 8a, and where 8b–8d went
 - PR 8a (the gateway's own record sink, `cache_error`, `LLMGateway.cache`): waits for M3's last
@@ -188,7 +186,11 @@ turns) — *not measured yet*.
 - — *shesha: any other, with its date*
 
 ## Open follow-ups and known gaps
-- Crashed widget turns untraced (PR 9 or M10, runbook step 9.1) — decision *to fill*.
+- Crashed requests: counted per business since M10 PR 12 (`trace_drops`, `app_error`), except
+  (a) a request that crashes before its business is verified (e.g. the session lookup failing in a
+  database outage), which leaves only a log line, and (b) a KB ingest or reindex that crashes with
+  KB records in its buffer, which becomes `BusinessRecords` with no `app_error` row and no
+  `trace_untraced app_error` log line, until M11.
 - zara M1: a local-only server route for the driver — decision *to fill*.
 - `export-candidates` leaving out scenario run windows (kenji 13) — decision *to fill*.
 - M10: one per-business `RetentionFor` for the trace writer and the metrics route.

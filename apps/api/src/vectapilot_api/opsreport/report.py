@@ -72,9 +72,11 @@ BOUNDS_LABEL: Final = (
     " total, never in it"
 )
 DROPS_LABEL: Final = (
-    "what the trace writer lost for this business is stored (`trace_drops`) and counted here when"
-    " it overlaps the window; a loss whose business the writer could not tell is only in the API's"
-    " log (`trace_dropped`), so it is never counted here"
+    "what the trace writer lost for this business, and its requests ended by an error before a"
+    " response (server cancellations included; `app_error`), are stored (`trace_drops`) and"
+    " counted here when they overlap the window; a loss or an error whose business could not be"
+    " told is only in the API's log (`trace_dropped`, `trace_untraced`), so it is never counted"
+    " here"
 )
 WINDOW_LABEL: Final = (
     "traffic, latency and cost per conversation count traces whose root started in the window (a"

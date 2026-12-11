@@ -36,6 +36,23 @@ stop writes what is left the same way. A drop whose business is not known stays 
 The businesses kept are verified ones (in local, test and ci also the header seam's): a closed,
 small set.
 
+**App errors that leave no trace (M10 PR 12, D28 (a)).** A request an exception ended before its
+response started stores no span (it has no trace id); the middleware hands on its verified
+business and the exception's class name (`UntracedError`). The sink adds it at once to that
+business's pending drops (`app_error`, one per class name: `rows.DropKey`), so a full queue or a
+stopped writer never loses its count, then queues it as a wake-up only, so the task writes the
+business's drops in its next batch, as above, instead of waiting for that business's next trace.
+A wake-up is never a request: nothing counts it as one if it is dropped. **One wake-up per
+business at a time** (zara S1, review of PR 12): a business with one queued takes no second slot
+until the task takes it, so a burst of crashes never fills the queue and costs another business
+its traces (`queue_full`). **At most `MAX_PENDING_CLASS_NAMES` class names per business** (zara,
+answer 5): past them a new name is counted under None, so the pending counts, and the rows of one
+write, stay bounded whatever the app raises. **Concurrent errors are
+counted exactly**: every count lives in `_lost`, which only the event loop's thread touches, each
+change synchronous (no `await` between a read and its write), so no increment is lost between
+requests or against the task; and each `trace_drops` row is inserted, never updated (the app role
+has no UPDATE), so two API processes each insert their own rows and a reader sums them.
+
 **Its own engine (zara Z1, sofia 11).** `open_trace_store` builds an engine of its own: the app
 role, `pool_size=1`, `max_overflow=0`, `hide_parameters=True` (`db.create_api_engine`, with the
 pool-return reset), never the app's shared engine. A hung batch can therefore hold one connection
@@ -65,6 +82,7 @@ from vectapilot_api.db import Database, create_api_engine
 from vectapilot_api.trace.context import TraceCounts
 from vectapilot_api.trace.rows import (
     DEFAULT_RETENTION,
+    DropKey,
     Lost,
     Prices,
     Retention,
@@ -82,6 +100,8 @@ from vectapilot_api.trace.types import (
     Traced,
     TraceDrop,
     Untraced,
+    UntracedError,
+    checked_attrs,
 )
 
 TRACE_DROPPED: Final = "trace_dropped"
@@ -168,8 +188,10 @@ DROP_COLUMNS: Final = (
     "first_at",
     "last_at",
     "retention_days",
+    "error_type",
 )
-"""`trace_drops`' columns the app role may insert (migration 0012's grant): `rows.drop_rows`."""
+"""`trace_drops`' columns the app role may insert (migration 0012's grant, and 0013's
+`error_type`): `rows.drop_rows`."""
 
 
 def _insert(table: str, columns: Sequence[str], casts: dict[str, str] | None = None) -> str:
@@ -201,6 +223,11 @@ _STORED: Final[Mapping[TraceDrop, StoredDrop]] = {
     TraceDrop.WRITE_TIMEOUT: StoredDrop.WRITE_TIMEOUT,
 }
 """The writer's own whole-request drops, as the reasons `trace_drops` stores them under."""
+MAX_PENDING_CLASS_NAMES: Final = 32
+"""zara, answer 5 (review of PR 12): the most distinct `app_error` class names one business keeps
+pending; a further name is counted under None (still `app_error`, still counted). A bound on the
+writer's memory and on one write's rows, never on the count. A proposal, not a measurement: the
+app raises a handful of classes, and 32 leaves room for every one of them."""
 
 
 class BusinessTransactions(Protocol):
@@ -265,9 +292,12 @@ def open_trace_store(
 
 
 def _size(item: Traced) -> int:
-    """Rows a request will be, about: its spans and its records (a batch's flush rule)."""
+    """Rows a request will be, about: its spans and its records (a batch's flush rule); an app
+    error's wake-up, one drop row at most."""
     if isinstance(item, FinishedTrace):
         return len(item.spans) + len(item.records)
+    if isinstance(item, UntracedError):
+        return 1
     return len(item.records)
 
 
@@ -275,15 +305,33 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
-def _merged(
-    lost: Mapping[StoredDrop, Lost], more: Mapping[StoredDrop, Lost]
-) -> dict[StoredDrop, Lost]:
+def _merged(lost: Mapping[DropKey, Lost], more: Mapping[DropKey, Lost]) -> dict[DropKey, Lost]:
     """`lost` and `more` together: counts added, the earliest first and the latest last time."""
     merged = dict(lost)
     for reason, item in more.items():
         before = merged.get(reason)
         merged[reason] = item if before is None else before.plus(item)
     return merged
+
+
+def _capped(lost: dict[DropKey, Lost]) -> dict[DropKey, Lost]:
+    """`lost` with its `app_error` class names past the first `MAX_PENDING_CLASS_NAMES` (in its
+    order) folded into the unnamed `app_error` key: the counts and windows kept, the names not."""
+    named = [k for k in lost if k.reason is StoredDrop.APP_ERROR and k.error_type is not None]
+    if len(named) <= MAX_PENDING_CLASS_NAMES:
+        return lost
+    capped = dict(lost)
+    unnamed = DropKey(StoredDrop.APP_ERROR)
+    for key in named[MAX_PENDING_CLASS_NAMES:]:
+        item = capped.pop(key)
+        before = capped.get(unnamed)
+        capped[unnamed] = item if before is None else before.plus(item)
+    return capped
+
+
+def _requests(items: Sequence[Traced]) -> int:
+    """How many of `items` are requests: an app error's wake-up is not one (module docstring)."""
+    return sum(1 for item in items if not isinstance(item, UntracedError))
 
 
 def _drained(queue: "asyncio.Queue[Traced] | None") -> list[Traced]:
@@ -326,7 +374,7 @@ class TraceWriter:
         self._queue: asyncio.Queue[Traced] | None = None
         self._task: asyncio.Task[None] | None = None
         self._store: TraceStore | None = None
-        self._lost: dict[str, dict[StoredDrop, Lost]] = {}
+        self._lost: dict[str, dict[DropKey, Lost]] = {}
         """Per business, what it lost and has not been stored yet (module docstring)."""
         self._logged: Counter[TraceDrop] = Counter()
         self._logged_untraced: Counter[tuple[Untraced, str]] = Counter()
@@ -334,10 +382,16 @@ class TraceWriter:
         self._assembling: list[Traced] = []
         """The batch the task is gathering: taken off the queue, not yet handed to a write. A stop
         that cancels the task then writes it in the final flush, so no request is lost unseen."""
+        self._waking: set[str] = set()
+        """Businesses with an app error's wake-up on the queue (one each, module docstring):
+        cleared as a batch holding it is handed to `_write`, and at the stop."""
 
     # ── The sink (the request's task) ──
 
     def __call__(self, trace: Traced) -> None:
+        if isinstance(trace, UntracedError):
+            self._app_error(trace)
+            return
         queue = self._queue
         if queue is None:
             self._lose(TraceDrop.WRITER_NOT_RUNNING, 1, trace.business_id)
@@ -351,16 +405,36 @@ class TraceWriter:
         except asyncio.QueueFull:
             self._lose(TraceDrop.QUEUE_FULL, 1, trace.business_id)
 
+    def _app_error(self, error: UntracedError) -> None:
+        """An app error that left no trace: one more `app_error` for its business and class name,
+        kept at once, then a wake-up on the queue if it has room (module docstring). Its class
+        name is checked again here, at the stored row's boundary: a name that fails is None."""
+        kept, _ = checked_attrs({"error_type": error.error_type})
+        error_type = kept.get("error_type")
+        key = DropKey(StoredDrop.APP_ERROR, error_type if isinstance(error_type, str) else None)
+        now = self._wall()
+        self._restore(error.business_id, {key: Lost(1, now, now)})
+        queue = self._queue
+        if queue is None or error.business_id in self._waking:  # kept; one wake-up is enough
+            return
+        with contextlib.suppress(asyncio.QueueFull):  # kept, as above: never counted lost
+            queue.put_nowait(error)
+            self._waking.add(error.business_id)
+
     def _lose(self, code: TraceDrop, n: int, business_id: str) -> None:
         """`n` whole requests of `business_id` dropped (`code`): counted (the task logs it later,
-        never inside a request), and kept for that business's next write."""
+        never inside a request), and kept for that business's next write. None lost (a business
+        with only app errors' wake-ups in a write), nothing kept."""
+        if n < 1:
+            return
         self._counts.drop(code, n)
         now = self._wall()
-        self._restore(business_id, {_STORED[code]: Lost(n, now, now)})
+        self._restore(business_id, {DropKey(_STORED[code]): Lost(n, now, now)})
 
-    def _restore(self, business_id: str, lost: Mapping[StoredDrop, Lost]) -> None:
-        """`lost` back among `business_id`'s pending drops (nothing kept for nothing)."""
-        merged = _merged(self._lost.get(business_id, {}), lost)
+    def _restore(self, business_id: str, lost: Mapping[DropKey, Lost]) -> None:
+        """`lost` back among `business_id`'s pending drops (nothing kept for nothing), with at
+        most `MAX_PENDING_CLASS_NAMES` class names (module docstring)."""
+        merged = _capped(_merged(self._lost.get(business_id, {}), lost))
         if merged:
             self._lost[business_id] = merged
 
@@ -403,8 +477,10 @@ class TraceWriter:
             queue, self._queue = self._queue, None
             left = [*batch, *self._assembling, *_drained(queue)]
             self._assembling = []
+            self._waking.clear()
             for item in left:
-                self._lose(TraceDrop.WRITER_NOT_RUNNING, 1, item.business_id)
+                if not isinstance(item, UntracedError):  # a wake-up: its count is in `_lost`
+                    self._lose(TraceDrop.WRITER_NOT_RUNNING, 1, item.business_id)
             self._log_drops()
 
     async def flush(self) -> None:
@@ -429,11 +505,18 @@ class TraceWriter:
             self._log_drops()
 
     async def _write_safely(self, batch: Sequence[Traced]) -> None:
-        """`_write`, but a bug in it never ends the task or a shutdown: the batch is counted."""
+        """`_write`, but a bug in it never ends the task or a shutdown: the batch's requests are
+        counted (its wake-ups are none: their counts stay pending). The batch's wake-ups are
+        handled from here on, so their businesses may queue another, even if `_write` fails."""
+        for item in batch:
+            if isinstance(item, UntracedError):
+                self._waking.discard(item.business_id)
         try:
             await self._write(batch)
         except Exception:
-            self._counts.drop(TraceDrop.WRITE_FAILED, len(batch))
+            requests = _requests(batch)
+            if requests:
+                self._counts.drop(TraceDrop.WRITE_FAILED, requests)
 
     async def _gather(self, queue: "asyncio.Queue[Traced]") -> None:
         """Gather a batch into `_assembling`: the first request, then more until about
@@ -467,6 +550,9 @@ class TraceWriter:
         """Rows per business, one transaction each (module docstring)."""
         by_business: dict[str, list[TraceRows]] = {}
         for item in batch:
+            if isinstance(item, UntracedError):  # a wake-up: the business's drops, written now
+                by_business.setdefault(item.business_id, [])
+                continue
             try:
                 rows = trace_rows(
                     item, retention=self._retention(item.business_id), prices=self._prices
@@ -490,14 +576,17 @@ class TraceWriter:
             raise
 
     async def _write_business(self, business_id: str, parts: Sequence[TraceRows]) -> None:
-        """One business's requests and its pending drops in one transaction (module docstring)."""
-        merged = functools.reduce(TraceRows.plus, parts)
+        """One business's requests (none for an app error's wake-up alone) and its pending drops in
+        one transaction (module docstring)."""
+        merged = functools.reduce(TraceRows.plus, parts, TraceRows(business_id))
         retention = self._drop_retention(business_id)
         prior = self._lost.pop(business_id, {})
         lost = prior
         if merged.records_lost:
             now = self._wall()
-            lost = _merged(prior, {StoredDrop.RECORDS_DROPPED: Lost(merged.records_lost, now, now)})
+            lost = _merged(
+                prior, {DropKey(StoredDrop.RECORDS_DROPPED): Lost(merged.records_lost, now, now)}
+            )
         rows = replace(merged, drops=drop_rows(business_id, lost, retention=retention))
         if not rows.count:
             return
@@ -513,7 +602,7 @@ class TraceWriter:
         # requests; the drops this write carried wait for the next one.
         self._restore(business_id, prior)
         self._lose(failed, len(parts), business_id)
-        if failed is TraceDrop.WRITE_FAILED:
+        if parts and failed is TraceDrop.WRITE_FAILED:  # without parts it carried the drops alone
             await self._write_drops(business_id)
 
     async def _write_drops(self, business_id: str) -> None:

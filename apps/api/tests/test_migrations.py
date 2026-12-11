@@ -2885,15 +2885,19 @@ async def test_migration_0011s_decisions_go_with_their_extraction_in_the_owners_
 # ── Migration 0012: the trace store (ADR 0020, M9 PR 2) ─────────────────────────────────────
 
 MIGRATION_0012 = VERSIONS / "0012_trace_store.py"
+MIGRATION_0013 = VERSIONS / "0013_untraced_app_errors.py"
 LATEST_TRACE_CHECKS: Final = MIGRATION_0012
 """The migration whose named list CHECKs on the trace tables are current (noah F4, review of PR
-2). When the code adds a span name, status, attribute key, check code, call outcome, input type or
-stored drop reason, a NEW migration drops and re-adds that named CHECK and this constant points at
-it: 0012 is never edited once merged."""
+2), but those `TRACE_CHECKS_READDED` names. When the code adds a span name, status, attribute key,
+check code, call outcome, input type or stored drop reason, a NEW migration drops and re-adds that
+named CHECK and `TRACE_CHECKS_READDED` maps the name to it: 0012 is never edited once merged."""
+TRACE_CHECKS_READDED: Final = {"trace_drops_reason": MIGRATION_0013}
+"""Each named list CHECK a later migration dropped and re-added, and that migration (M10 PR 12:
+`app_error`)."""
 FROZEN: Final = (
-    "the code's list changed: add a NEW migration that drops and re-adds this named CHECK and point"
-    " LATEST_TRACE_CHECKS at it; never edit 0012 (merged: a database already at 0012 keeps the old"
-    " CHECK and refuses every batch that carries the new value)"
+    "the code's list changed: add a NEW migration that drops and re-adds this named CHECK and map"
+    " it in TRACE_CHECKS_READDED; never edit 0012 or 0013 (merged: a database already at them keeps"
+    " the old CHECK and refuses every batch that carries the new value)"
 )
 NEW_TABLES_0012: Final = ("trace_spans", "embedding_calls", "trace_drops")
 TABLES_0012: Final = (*NEW_TABLES_0012, "llm_calls", "widget_turns", "turn_feedback")
@@ -2941,6 +2945,10 @@ DROP_COLUMNS_0012: Final = {
 
 def migration_0012() -> ModuleType:
     return load_migration(MIGRATION_0012)
+
+
+def migration_0013() -> ModuleType:
+    return load_migration(MIGRATION_0013)
 
 
 def code_lists() -> dict[str, set[str]]:
@@ -3031,15 +3039,17 @@ def test_migration_0012_grants_insert_by_named_columns_and_hides_expiry_restrict
 
 
 def test_the_latest_trace_checks_mirror_the_code() -> None:
-    # noah F4: compared with the migration that holds the current CHECKs, never by editing 0012.
+    # noah F4: compared with the migration that holds each current CHECK, never by editing 0012.
     latest = load_migration(LATEST_TRACE_CHECKS)
+    holders = {name: latest for name in latest.LIST_CHECKS}
+    holders |= {name: load_migration(path) for name, path in TRACE_CHECKS_READDED.items()}
 
-    assert set(latest.LIST_CHECKS) == set(code_lists())
+    assert set(holders) == set(code_lists())
     for name, values in code_lists().items():
-        listed = latest.LIST_CHECKS[name]
+        listed = holders[name].LIST_CHECKS[name]
         assert len(set(listed)) == len(listed) and set(listed) == values, f"{name}: {FROZEN}"
-    for name in latest.LIST_CHECKS:  # each is a named CHECK in the upgrade
-        assert f"CONSTRAINT {name} CHECK (" in " ".join(latest.UPGRADE), name
+    for name, holder in holders.items():  # each is a named CHECK in its holder's upgrade
+        assert f"CONSTRAINT {name} CHECK (" in " ".join(holder.UPGRADE), name
 
 
 def test_migration_0012s_checks_mirror_the_trace_core_and_the_records() -> None:
@@ -3069,7 +3079,8 @@ def test_migration_0012s_checks_mirror_the_trace_core_and_the_records() -> None:
     assert module.SPAN_INSERT_COLUMNS == writer.SPAN_COLUMNS
     assert module.LLM_INSERT_COLUMNS == writer.LLM_CALL_COLUMNS
     assert module.EMBEDDING_INSERT_COLUMNS == writer.EMBEDDING_CALL_COLUMNS
-    assert module.DROP_INSERT_COLUMNS == writer.DROP_COLUMNS
+    added = migration_0013().DROP_INSERT_COLUMNS  # M10 PR 12: and 0013's `error_type`
+    assert (*module.DROP_INSERT_COLUMNS, *added) == writer.DROP_COLUMNS
     assert set(module.LLM_INSERT_COLUMNS) == set(CallRecord.model_fields) | {"retention_days"}
     assert set(module.EMBEDDING_INSERT_COLUMNS) == set(EmbeddingCallRecord.model_fields) | {
         "cost_usd",
@@ -3213,14 +3224,15 @@ def test_every_span_the_writer_makes_from_the_records_fits_the_attrs_checks() ->
 @pytest.mark.anyio
 async def test_migration_0012_downgrades_and_upgrades_to_the_same_schema() -> None:
     # CI ran `alembic upgrade head`: everything 0012 made is there. Its own downgrade and upgrade
-    # SQL in one rolled-back transaction; the catalog afterwards equals the one before.
-    module = migration_0012()
+    # SQL in one rolled-back transaction; the catalog afterwards equals the one before. M10 PR 12:
+    # 0013 changes `trace_drops`, so it goes first and comes back last, as alembic would step.
+    module, later = migration_0012(), migration_0013()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0012)
-        for statement in module.DOWNGRADE:
+        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0012)
-        for statement in module.UPGRADE:
+        for statement in (*module.UPGRADE, *later.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0012)
 
@@ -3256,7 +3268,7 @@ async def test_migration_0012_stores_only_the_decided_columns() -> None:
         "created_at",
         "expires_at",
     }
-    assert columns["trace_drops"] == DROP_COLUMNS_0012
+    assert columns["trace_drops"] == DROP_COLUMNS_0012 | {"error_type"}  # M10 PR 12, 0013
     # ananya C1: `llm_calls` stays `CallRecord`'s fields plus the retention columns.
     assert columns["llm_calls"] == set(CallRecord.model_fields) | {
         "id",
@@ -3317,7 +3329,8 @@ async def test_migration_0012s_app_grants_and_policies_are_the_decided_ones() ->
     expected = {
         ("trace_spans", module.SPAN_INSERT_COLUMNS),
         ("embedding_calls", module.EMBEDDING_INSERT_COLUMNS),
-        ("trace_drops", module.DROP_INSERT_COLUMNS),
+        # M10 PR 12: 0013 adds `error_type`.
+        ("trace_drops", (*module.DROP_INSERT_COLUMNS, *migration_0013().DROP_INSERT_COLUMNS)),
         ("llm_calls", module.LLM_INSERT_COLUMNS),
         ("widget_turns", migration_0009().TURN_INSERT_COLUMNS),
         ("turn_feedback", migration_0009().FEEDBACK_INSERT_COLUMNS),

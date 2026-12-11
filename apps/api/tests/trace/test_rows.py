@@ -41,6 +41,7 @@ from vectapilot_api.trace.rows import (
     DURATION_FIELDS,
     MAYBE_BILLED_OUTCOMES,
     RECORD_FIELDS,
+    DropKey,
     Lost,
     Price,
     Retention,
@@ -63,6 +64,7 @@ from vectapilot_api.trace.types import (
     SpanName,
     SpanStatus,
     StoredDrop,
+    UntracedError,
 )
 
 PRICES: Final = catalog_prices(load_embedding_catalog())
@@ -566,8 +568,8 @@ def test_lost_counts_add_and_keep_the_widest_window() -> None:
 
 def test_drop_rows_are_one_per_reason_in_order_with_the_businesss_retention() -> None:
     lost = {
-        StoredDrop.RECORDS_DROPPED: Lost(4, T1, T2),
-        StoredDrop.QUEUE_FULL: Lost(1, T2, T2),
+        DropKey(StoredDrop.RECORDS_DROPPED): Lost(4, T1, T2),
+        DropKey(StoredDrop.QUEUE_FULL): Lost(1, T2, T2),
     }
 
     made = drop_rows(BUSINESS, lost, retention=Retention(calls=30))
@@ -580,6 +582,7 @@ def test_drop_rows_are_one_per_reason_in_order_with_the_businesss_retention() ->
             "first_at": T2,
             "last_at": T2,
             "retention_days": 30,
+            "error_type": None,
         },
         {
             "business_id": BUSINESS,
@@ -588,6 +591,39 @@ def test_drop_rows_are_one_per_reason_in_order_with_the_businesss_retention() ->
             "first_at": T1,
             "last_at": T2,
             "retention_days": 30,
+            "error_type": None,
         },
     )
     assert drop_rows(BUSINESS, {}, retention=DEFAULT_RETENTION) == ()
+
+
+def test_app_errors_are_one_row_per_class_name_after_the_other_reasons() -> None:
+    # M10 PR 12: a class name and a count (O1); a name that was not class-shaped is None, sorted
+    # first among its reason's rows (never compared with a name: None and str do not order).
+    lost = {
+        DropKey(StoredDrop.APP_ERROR, "ValueError"): Lost(1, T2, T2),
+        DropKey(StoredDrop.APP_ERROR, None): Lost(2, T1, T1),
+        DropKey(StoredDrop.APP_ERROR, "KeyError"): Lost(3, T1, T2),
+        DropKey(StoredDrop.WRITE_FAILED): Lost(1, T1, T1),
+    }
+
+    made = drop_rows(BUSINESS, lost, retention=DEFAULT_RETENTION)
+
+    assert [(row["reason"], row["error_type"], row["count"]) for row in made] == [
+        ("app_error", None, 2),
+        ("app_error", "KeyError", 3),
+        ("app_error", "ValueError", 1),
+        ("write_failed", None, 1),
+    ]
+    assert {row["retention_days"] for row in made} == {DEFAULT_RETENTION.calls}
+
+
+def test_an_untraced_error_has_no_row_of_its_own() -> None:
+    # M10 PR 12: the writer counts it as its business's pending drop; `trace_rows` never makes
+    # it a span, a call or a drop row.
+    made = trace_rows(
+        UntracedError(BUSINESS, "RuntimeError"), retention=DEFAULT_RETENTION, prices=PRICES
+    )
+
+    assert made == TraceRows(BUSINESS)
+    assert made.count == 0

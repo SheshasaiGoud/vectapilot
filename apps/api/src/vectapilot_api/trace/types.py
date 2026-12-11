@@ -168,6 +168,11 @@ class StoredDrop(StrEnum):
     """Records lost by a request without a root span (a KB ingest or reindex, `BusinessRecords`):
     before its hand-off, or refused when it became rows. A traced request's lost records are on
     its root (`records_dropped`) instead."""
+    APP_ERROR = "app_error"
+    """M10 PR 12 (D28 (a)): requests an exception ended before a response started
+    (`Untraced.APP_ERROR`: no trace id, so no span or row of theirs is stored), for their verified
+    business (`UntracedError`), each row with the exception's class name (`error_type`; None when
+    the name is not class-shaped). A class name and a count, never a message (O1)."""
 
 
 STORED_DROP_UNITS: Final[Mapping[StoredDrop, DropUnit]] = {
@@ -176,6 +181,7 @@ STORED_DROP_UNITS: Final[Mapping[StoredDrop, DropUnit]] = {
     StoredDrop.WRITE_FAILED: "requests",
     StoredDrop.WRITE_TIMEOUT: "requests",
     StoredDrop.RECORDS_DROPPED: "records",
+    StoredDrop.APP_ERROR: "requests",
 }
 """What a `trace_drops.count` counts, by its `reason` (the table stores the reason; the unit
 follows from it)."""
@@ -526,13 +532,27 @@ class BusinessRecords:
     it, the writer stores it for the business (`StoredDrop.RECORDS_DROPPED`, noah F2)."""
 
 
-Traced = FinishedTrace | BusinessRecords
-"""What the middleware hands a sink: one request's trace, or its business-level records."""
+@dataclass(frozen=True, slots=True)
+class UntracedError:
+    """A request an exception ended before its response started (`Untraced.APP_ERROR`), whose
+    business is verified (M10 PR 12, D28 (a); a crashed widget turn, for example): no trace id, so
+    nothing of it is stored but this count (`StoredDrop.APP_ERROR`). Its business and the
+    exception's class name only (O1): never the exception, its message or traceback, the route,
+    the session or any other id. `error_type` is None when the name failed the allow-list
+    (`ClassName`, counted `attr_rejected`): the request is still counted."""
+
+    business_id: BusinessId
+    error_type: str | None
+
+
+Traced = FinishedTrace | BusinessRecords | UntracedError
+"""What the middleware hands a sink: one request's trace, its business-level records, or the count
+of an app error that left no trace (M10 PR 12)."""
 
 TraceSink = Callable[[Traced], None]
-"""Takes one finished trace (or business-level records). Called in the request's task after the
-response's last byte, so it must not block: PR 2's writer puts it on a bounded queue
-(`put_nowait`) and returns."""
+"""Takes one finished trace (business-level records, an untraced app error). Called in the
+request's task after the response's last byte (or the app's exception), so it must not block:
+PR 2's writer puts it on a bounded queue (`put_nowait`) and returns."""
 
 
 def discard(trace: Traced) -> None:

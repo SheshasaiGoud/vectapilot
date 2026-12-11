@@ -10,7 +10,10 @@ the canary in the query, the User-Agent, the body and, for the path cases, the p
   nor on stderr (the sink's and the middleware's failures never print).
 - **One root per request (P7):** every request but the probes ends exactly once, as one trace
   whose one root carries the route's template and whose trace id is the response's `X-Trace-Id`,
-  or as one count (no trace id, no business, a drop). The probes leave nothing.
+  or as one count (no trace id, no business, a drop). The probes leave nothing. M10 PR 12: a
+  request that crashed before its response with a verified business also hands on an
+  `UntracedError` (its business and class name, nothing else), beside its `app_error` count,
+  never instead of it nor as a second end; it is searched for the canary like a trace.
 
 Since PR 2 the record sink reaches the buffer, so a header-seam route (`X-Business-Id`) whose
 records name its business is traced too, and a KB ingest or reindex (no trace id, KB embedding
@@ -202,12 +205,12 @@ def test_no_trace_holds_the_canary_and_every_request_ends_once(
     logged = run(exchange)
 
     assert logged.response.status_code == exchange.status, logged.response.text
-    handed: list[Traced] = [*sink.traces, *sink.business_level]
+    handed: list[Traced] = [*sink.traces, *sink.business_level, *sink.errors]
     assert [leaks(as_text(trace), route) for trace in handed] == [[]] * len(handed)
     stderr = capfd.readouterr().err
     assert leaks(stderr, route) == []
     counts = exchange.app.state.trace_counts
-    ended = len(handed) + sum(counts.untraced_counts().values())
+    ended = len(sink.traces) + len(sink.business_level) + sum(counts.untraced_counts().values())
     ended += sum(counts.dropped().values())
     if route in PROBES:
         assert ended == 0
@@ -228,6 +231,15 @@ def test_no_trace_holds_the_canary_and_every_request_ends_once(
         assert label == route[1] or (label, kind) == ("unmatched", "refusal"), label
         if reason == Untraced.NO_TRACE_ID:
             assert "x-trace-id" not in logged.response.headers
+    # M10 PR 12: each untraced error is the one `app_error` count's, its business and class name
+    # alone (O1), and only a forced exception makes one.
+    untraced = counts.untraced_counts().items()
+    app_errors = sum(n for (reason, _), n in untraced if reason is Untraced.APP_ERROR)
+    assert len(sink.errors) <= app_errors
+    for error in sink.errors:
+        assert kind == "forced", kind
+        assert [field.name for field in dataclasses.fields(error)] == ["business_id", "error_type"]
+        assert error.error_type is not None
     for business_level in sink.business_level:  # PR 2 (b): KB embedding calls, nothing else
         assert route[1] in ("/v1/kb/documents", "/v1/kb/reindex")
         assert "x-trace-id" not in logged.response.headers
