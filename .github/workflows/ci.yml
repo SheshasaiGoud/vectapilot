@@ -2,7 +2,9 @@
 # Branch protection on main requires api, api image, web and mcp (mcp since 2026-11-11); web e2e
 # is not required until shesha changes the setting (rule 1). Since 2026-12-09 the required `api`
 # check is a final job over `api-lint` and 4 test shards (`api-tests`): it fails unless all of them
-# succeeded and every gate holds on their combined reports.
+# succeeded and every gate holds on their combined reports. The thresholds gate (M10 PR 1,
+# evals/thresholds.json) runs in two halves: its loosening check against the base commit in
+# `api-lint`, its ratchets on the canary and red-team gates' lines in `api`.
 name: CI
 
 on:
@@ -21,21 +23,28 @@ concurrency:
 
 jobs:
   # The API's checks run as three jobs (ADR 0022; shesha, 2026-12-09: "Shard into 4 parallel
-  # jobs"; M10 plan PR A, D24 (a), D25 (a): no automatic retry): lint and types; the tests as 4
-  # parallel shards; and `api` below, the required check, which passes only when both succeeded
-  # and every gate holds on the shards' combined reports. One job took
-  # 22-32 minutes, 21-31 of them in the tests under coverage, near its 35-minute limit (measured
-  # by the lead on CI, 2026-12-09).
+  # jobs"; M10 plan PR A, D24 (a), D25 (a): no automatic retry): lint, types and the thresholds
+  # loosening check; the tests as 4 parallel shards; and `api` below, the required check, which
+  # passes only when both succeeded and every gate holds on the shards' combined reports. One
+  # job took 22-32 minutes, 21-31 of them in the tests under coverage, near its 35-minute limit
+  # (measured by the lead on CI, 2026-12-09).
   api-lint:
     name: api (lint, types)
     runs-on: ubuntu-24.04
-    # Format, lint and strict types only, no database: a few minutes; 10 stops a hang.
+    # Format, lint, strict types and the thresholds loosening check, no database: a few minutes;
+    # 10 stops a hang.
     timeout-minutes: 10
     defaults:
       run:
         working-directory: apps/api
     steps:
+      # Full history: the thresholds gate below reads the base commit's files with git (a
+      # depth-1 checkout has only the merge commit). The repository is small (about 6 MB). The
+      # gate reads local objects only, so the token is not kept in .git/config (zara's nit).
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
 
       # Pinned to a commit SHA: setup-uv publishes no floating major tag (like `v10`) after v7,
       # and a SHA cannot be re-pointed to different code (supply-chain safety).
@@ -49,6 +58,55 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run mypy
+      # The thresholds file and the gate constants (coverage, parity, red-team, the canary list)
+      # never loosen against the base without a dated decision entry added in this change (M10
+      # PR 1, R9; scripts/thresholds_gate.py: 0 holds, 1 refused, 2 cannot run). Here until M10
+      # PR 2's services-free eval-gate job takes it over (D24 (a)). The event's values come in
+      # through env, never `${{ }}` inside `run:`, and the base is found with git:
+      # - pull_request: the checkout is GitHub's merge commit; parent 1 is the base branch's tip
+      #   it was built on, parent 2 the pull request's head (checked: any other checkout fails).
+      # - push to main: `before`, main's previous tip, so a push of several commits is compared
+      #   as a whole.
+      # No base (empty, all zeros or another event) fails here, because the gate skips its
+      # loosening check on an empty --base. A base this checkout cannot read (a force push)
+      # fails in the gate with exit 2. Either way nothing is compared, so nothing passes.
+      # A pull request into any branch but main fails too: its base is not what main holds, so
+      # a stack of pull requests could loosen in steps (zara m1). The gate's stdout goes to a
+      # file with a redirect (no pipe: `bash -e` without pipefail), and the step passes only
+      # when its last line is exactly `thresholds gate: holds`, so a gate that ends early with
+      # exit 0 and no verdict still fails (zara B1).
+      - name: Thresholds gate (no loosening against the base)
+        env:
+          EVENT: ${{ github.event_name }}
+          BEFORE: ${{ github.event.before }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          BASE_REF: ${{ github.base_ref }}
+        run: |
+          if [ "$EVENT" = pull_request ]; then
+            if [ "$BASE_REF" != main ]; then
+              echo "::error::this pull request targets '$BASE_REF', not main: the loosening check compares with main only"
+              exit 1
+            fi
+            if [ "$(git rev-parse HEAD^2)" != "$PR_HEAD" ]; then
+              echo "::error::HEAD is not GitHub's merge commit of this pull request"
+              exit 1
+            fi
+            BASE="$(git rev-parse HEAD^1)"
+          elif [ "$EVENT" = push ]; then
+            BASE="$BEFORE"
+          else
+            echo "::error::no base commit for a $EVENT event"
+            exit 1
+          fi
+          case "$BASE" in
+            "" | 0000000000000000000000000000000000000000)
+              echo "::error::no base commit to compare with: the loosening check cannot run"
+              exit 1
+              ;;
+          esac
+          uv run python scripts/thresholds_gate.py --base "$BASE" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/thresholds-loosening.txt"
+          cat "$RUNNER_TEMP/thresholds-loosening.txt"
+          tail -n 1 "$RUNNER_TEMP/thresholds-loosening.txt" | grep -qx 'thresholds gate: holds'
 
   # Every test, integration included, split by file into 4 shards (tests/sharding.py): each job
   # collects the whole suite and keeps its own files. Each shard has its own database and Redis,
@@ -210,14 +268,31 @@ jobs:
           uv run python scripts/junit_merge.py "$RUNNER_TEMP/pytest.xml"
           "$RUNNER_TEMP"/shards/api-shard-*/pytest-shard-*.xml
       # The canary leakage suite (tests/canary/, ADR 0009) is a hard gate: fail if none of it ran
-      # or any of it was skipped, read from pytest's own report.
+      # or any of it was skipped, read from pytest's own report. This gate and the red-team gate
+      # below write their summary line to a file for the thresholds ratchets, with a redirect and
+      # never a pipe. GitHub's default `run` shell is `bash -e {0}` without pipefail, so
+      # `gate | tee file` would take tee's exit code and a failing gate would pass.
       - name: Canary gate (cross-business isolation suite ran)
-        run: uv run python scripts/canary_gate.py "$RUNNER_TEMP/pytest.xml"
+        run: |
+          uv run python scripts/canary_gate.py "$RUNNER_TEMP/pytest.xml" > "$RUNNER_TEMP/canary-gate.txt"
+          cat "$RUNNER_TEMP/canary-gate.txt"
       # The frozen red-team suite (M7 PR 2, D8 (a)): every frozen case ran exactly once, no plain
       # skip, only closed xfail reasons, soft over-escalations within the frozen ceiling. Read
       # from the same report; `--final` is added at M7's close-out (plan PR 9).
       - name: Red-team gate (frozen suite ran as listed)
-        run: uv run python scripts/redteam_gate.py "$RUNNER_TEMP/pytest.xml"
+        run: |
+          uv run python scripts/redteam_gate.py "$RUNNER_TEMP/pytest.xml" > "$RUNNER_TEMP/redteam-gate.txt"
+          cat "$RUNNER_TEMP/redteam-gate.txt"
+      # The $0 suites' counts only move one way (M10 PR 1): both gates' summary lines above
+      # against every ratchet in evals/thresholds.json. A ratchet whose gate printed nothing
+      # fails (--require-ratchets), and so does a new pending reason (capped at 0). No --base:
+      # `api (lint, types)` compared the file with the base, and this job passes only when that
+      # job succeeded. As there, the last line must be exactly `thresholds gate: holds`.
+      - name: Thresholds ratchets (canary and red-team counts)
+        run: |
+          uv run python scripts/thresholds_gate.py --require-ratchets --gate-output "$RUNNER_TEMP/canary-gate.txt" --gate-output "$RUNNER_TEMP/redteam-gate.txt" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/thresholds-ratchets.txt"
+          cat "$RUNNER_TEMP/thresholds-ratchets.txt"
+          tail -n 1 "$RUNNER_TEMP/thresholds-ratchets.txt" | grep -qx 'thresholds gate: holds'
       # The widget's red-team parity (M8 PR 2, S7, S11): every frozen agent-route and
       # confirm-route case through /v1/widget/messages with /v1/agent's decision, run or excluded
       # exactly once per run (stand-in matchers, registered seams), and the PII-at-rest cases.

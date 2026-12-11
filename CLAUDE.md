@@ -75,9 +75,18 @@ From the repository root (`make` lists everything):
 - `make down` · `make ps` · `make logs` · `make migrate` · `make reset-db` (deletes local data, asks first)
 - After adding a migration, run `make up` before `make migrate`: the API image bakes `migrations/` in,
   so `make migrate` only sees a new migration once the image is rebuilt.
-- `make check` — lint + types + tests under coverage, as CI · `make test-integration` — tests against the real stack
+- `make check` — lint + types + thresholds-check + tests under coverage, as CI · `make test-integration` — tests against the real stack
 - `VECTAPILOT_TEST_SHARD=k/N uv run pytest` (in `apps/api/`) runs one of N shards, as CI's 4
   `api tests` jobs do (`tests/sharding.py`; unset runs every test)
+- `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1: validate `evals/thresholds.json`
+  (fractions and counts only, a source on every entry, tier 1 `no_baseline` until a ledgered,
+  frozen live test run; §6's hard values fixed in the script) and refuse a loosening of it or of
+  the gate constants (read as literals, never imported) against the base (default `main`) without
+  a dated decision by shesha added in the same change (`scripts/thresholds_gate.py`; exit 0 holds
+  · 1 refused · 2 cannot run). Git only, no services; part of `make check`. In CI the loosening
+  check is the last step of `api (lint, types)` (a PR's base is the merge commit's parent 1 and
+  must be `main`), and the ratchets run in `api (lint, types, tests)` on the canary and red-team
+  gates' lines; both steps require the final line `thresholds gate: holds`
 - `make coverage` — tests under coverage, then the gateway gate (combined and branch-only ≥ 95 %, ADR 0006)
 - `make tool-check` · `make tool-dry-run` — M5 tool-call eval (`python -m vectapilot_api.tooleval
   check|report|freeze|run|summarize|label-sheet`; `run --live` is shesha's alone)
