@@ -14,18 +14,18 @@ The password is sent as an SQL literal (`ALTER ROLE` takes no bind parameters), 
 own `format('%L')`. Postgres stores only its SCRAM hash. Error messages carry the error's class
 name only, never the statement, which holds the password.
 
-**The deployment marker** (M10 PR 5): everything runs in one owner transaction, in this order:
-1. read the database's marker (`current_setting('vectapilot.deployment', true)`) and refuse,
-   before any write, a database marked for another environment than `VECTAPILOT_ENVIRONMENT`
-   (`provision_problem`): a `local`, `test` or `ci` run only an unmarked database; a deployed
-   run an unmarked one (its first provision) or one marked with its own name;
+**The deployment marker** (M10 PR 5; the database comment since 2026-12-11, shesha): everything
+runs in one owner transaction, in this order:
+1. read the database's comment (`db.READ_DEPLOYMENT`) and refuse, before any write, a database
+   marked for another environment than `VECTAPILOT_ENVIRONMENT`, or one whose comment is not
+   ours (`provision_problem`, `db.parse_marker`): a foreign comment is never overwritten;
 2. `ALTER ROLE vectapilot_app WITH LOGIN PASSWORD ...` as before;
-3. on a deployed environment only, `ALTER DATABASE <current_database()> SET
-   vectapilot.deployment = '<environment>'`, the database named by Postgres itself and both
-   names quoted by `format('%I', '%L')`. Postgres allows it only to the database's owner (or a
-   superuser): the owner role must own the database (D10 (a)); otherwise the transaction rolls
-   back whole, the password included, and the error names SQLSTATE 42501. A database-level
-   setting applies to sessions that start after the commit, so every later connection reads it.
+3. on a deployed environment only, `COMMENT ON DATABASE <current_database()> IS
+   'vectapilot.deployment=<environment>'`, the database named by Postgres itself and both
+   quoted by `format('%I', '%L')`. Postgres allows it to the database's owner: the owner role
+   must own the database (D10 (a)); otherwise the transaction rolls back whole, the password
+   included, and the error names SQLSTATE 42501. A comment needs no superuser and no
+   `GRANT SET ON PARAMETER`, unlike a database-level custom setting (PR 5's S1 test: 42501).
 """
 
 import asyncio
@@ -38,7 +38,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 
 from vectapilot_api.config import DEPLOYED_ENVIRONMENTS, MigrationSettings
-from vectapilot_api.db import APP_ROLE, DEPLOYMENT_SETTING, READ_DEPLOYMENT
+from vectapilot_api.db import (
+    APP_ROLE,
+    FOREIGN_COMMENT,
+    READ_DEPLOYMENT,
+    ForeignComment,
+    marker_comment,
+    parse_marker,
+)
 
 # format() takes arguments of any type, so Postgres cannot infer a bind parameter's type there:
 # without the casts it refuses the query ("could not determine data type of parameter $1").
@@ -48,8 +55,7 @@ _ALTER_ROLE: Final = text(
 )
 _READ_MARKER: Final = text(READ_DEPLOYMENT)
 _MARK_DATABASE: Final = text(
-    f"SELECT format('ALTER DATABASE %I SET {DEPLOYMENT_SETTING} = %L',"
-    " current_database(), CAST(:environment AS text))"
+    "SELECT format('COMMENT ON DATABASE %I IS %L', current_database(), CAST(:comment AS text))"
 )
 
 MARKED_FOR_ANOTHER: Final = (
@@ -79,12 +85,16 @@ def app_password(owner_url: str, app_url: str) -> str:
     return str(app.password)
 
 
-def provision_problem(marker: str | None, environment: str) -> str | None:
-    """Why provisioning as `environment` must not touch a database marked `marker`, or None.
-    Unlike `db.require_deployment`, a deployed environment may meet an unmarked database: that is
-    its first provision, which writes the marker."""
-    unmarked = marker is None or marker == ""
-    if unmarked or (environment in DEPLOYED_ENVIRONMENTS and marker == environment):
+def provision_problem(comment: str | None, environment: str) -> str | None:
+    """Why provisioning as `environment` must not touch a database whose comment is `comment`, or
+    None. Unlike `db.require_deployment`, a deployed environment may meet an unmarked database:
+    that is its first provision, which writes the marker. A comment that is not ours is refused
+    in every environment (`FOREIGN_COMMENT`): provisioning never overwrites it."""
+    try:
+        marker = parse_marker(comment)
+    except ForeignComment:
+        return FOREIGN_COMMENT
+    if marker is None or (environment in DEPLOYED_ENVIRONMENTS and marker == environment):
         return None
     return MARKED_FOR_ANOTHER
 
@@ -102,17 +112,18 @@ class MigrationRefused(RuntimeError):
     """`alembic` must not run against this database as this environment (fixed text)."""
 
 
-def migration_problem(marker: str | None, environment: str, *, downgrade: bool) -> str | None:
-    """Why `alembic` as `environment` must not migrate a database marked `marker`, or None.
+def migration_problem(comment: str | None, environment: str, *, downgrade: bool) -> str | None:
+    """Why `alembic` as `environment` must not migrate a database whose comment is `comment`, or
+    None.
 
     The rule is provisioning's (`provision_problem`): a database marked for another environment
     is refused, and an unmarked one is accepted, so a first deploy can upgrade before
     provisioning writes the marker. On top of it, a marked database is never downgraded
     (deployed data is restored from a backup, not migrated down); a local unmarked database
     still downgrades, e.g. `alembic downgrade 0005` after an integration run."""
-    if problem := provision_problem(marker, environment):
+    if problem := provision_problem(comment, environment):
         return problem
-    if downgrade and not (marker is None or marker == ""):
+    if downgrade and parse_marker(comment) is not None:  # parsed above: a marker of ours
         return DOWNGRADE_REFUSED
     return None
 
@@ -129,15 +140,15 @@ def migration_guard(connection: Connection, environment: str) -> Callable[..., N
     Alembic calls that callback after each step, inside the one transaction `env.py` runs every
     step in (no `transaction_per_migration`, no `autocommit_block` in any migration), so the
     raise rolls the step back with everything before it: Postgres DDL is transactional."""
-    marker = connection.exec_driver_sql(READ_DEPLOYMENT).scalar()
+    comment = connection.exec_driver_sql(READ_DEPLOYMENT).scalar()
     # The read autobegan a transaction. End it: alembic takes a connection already in one as
     # "external" and then never commits, so every migration would roll back with the connection.
     connection.rollback()
-    if problem := migration_problem(marker, environment, downgrade=False):
+    if problem := migration_problem(comment, environment, downgrade=False):
         raise MigrationRefused(problem)
 
     def on_version_apply(*, step: _VersionStep, **_: object) -> None:
-        if problem := migration_problem(marker, environment, downgrade=not step.is_upgrade):
+        if problem := migration_problem(comment, environment, downgrade=not step.is_upgrade):
             raise MigrationRefused(problem)
 
     return on_version_apply
@@ -173,12 +184,13 @@ async def provision_database(
     marker check before any write, the password, then (deployed only) the marker."""
     try:
         async with engine.begin() as connection:
-            marker = (await connection.execute(_READ_MARKER)).scalar_one()
-            if (problem := provision_problem(marker, environment)) is not None:
+            comment = (await connection.execute(_READ_MARKER)).scalar_one()
+            if (problem := provision_problem(comment, environment)) is not None:
                 raise ProvisionError(problem)
             await _alter_role(connection, role, password)
             if environment in DEPLOYED_ENVIRONMENTS:
-                result = await connection.execute(_MARK_DATABASE, {"environment": environment})
+                marker = {"comment": marker_comment(environment)}
+                result = await connection.execute(_MARK_DATABASE, marker)
                 await connection.exec_driver_sql(result.scalar_one())
     except (OSError, SQLAlchemyError) as error:
         raise _failed(error, f"provision {role} and the database's marker") from None

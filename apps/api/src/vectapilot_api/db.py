@@ -25,7 +25,7 @@ import asyncio
 import logging
 from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from typing import Final
+from typing import Final, get_args
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import event, text
@@ -210,19 +210,43 @@ def create_api_engine(
 
 # ── The database's deployment marker (M10 PR 5, ADR 0021 decision 3; ananya B1) ──────────────
 
-DEPLOYMENT_SETTING: Final = "vectapilot.deployment"
-"""The database-level setting provisioning writes on a deployed database
-(`ALTER DATABASE <db> SET vectapilot.deployment = '<environment>'`, `db_provision`). A custom
-placeholder, so any role reads it; unset (NULL) on local, test and ci databases."""
-READ_DEPLOYMENT: Final = f"SELECT current_setting('{DEPLOYMENT_SETTING}', true)"
-"""`true`: NULL instead of an error when the database was never marked."""
+DEPLOYMENT_MARKER: Final = "vectapilot.deployment"
+"""The marker's name. Since 2026-12-11 (shesha) the marker is the database's comment, written by
+provisioning as `COMMENT ON DATABASE <db> IS 'vectapilot.deployment=<environment>'`
+(`db_provision`): a database-level custom parameter needs a superuser or `GRANT SET ON PARAMETER`
+(SQLSTATE 42501 for a NOSUPERUSER owner, proved by PR 5's S1 test), and a comment needs only
+ownership. Any role reads it, and no session setting can mask it (zara's Q7, N6)."""
+MARKER_PREFIX: Final = f"{DEPLOYMENT_MARKER}="
+READ_DEPLOYMENT: Final = (
+    "SELECT shobj_description(d.oid, 'pg_database') FROM pg_database d"
+    " WHERE d.datname = current_database()"
+)
+"""The database's comment: NULL when it has none."""
+ENVIRONMENTS: Final = frozenset(get_args(Environment))
+
+
+def marker_comment(environment: str) -> str:
+    """The exact comment provisioning writes for `environment` (`parse_marker` reads it back)."""
+    return f"{MARKER_PREFIX}{environment}"
+
 
 DEPLOYMENT_MISMATCH: Final = (
     "the database's deployment marker (vectapilot.deployment) does not match"
     " VECTAPILOT_ENVIRONMENT: refused before any statement (ADR 0021; an unmarked database is"
     " local, test or ci, and a marked one only its own environment's)"
 )
-"""Fixed text (R7): it names the setting and the variable, never the marker or the environment."""
+"""Fixed text (R7): it names the marker and the variable, never the marker's value."""
+FOREIGN_COMMENT: Final = (
+    "the database has a comment that is not a deployment marker"
+    " (vectapilot.deployment=<environment>): refused, never read as unmarked (ADR 0021);"
+    " nothing was changed"
+)
+"""Fixed text (R7): never the comment itself."""
+MARKER_UNREAD: Final = (
+    "the database's deployment marker (vectapilot.deployment) could not be read: a marker that"
+    " cannot be read is not a match"
+)
+"""Fixed text (R7): the error's class name follows in parentheses, never its message or a URL."""
 
 
 class DeploymentMismatch(UnsafeDatabaseRole):
@@ -230,12 +254,36 @@ class DeploymentMismatch(UnsafeDatabaseRole):
     `UnsafeDatabaseRole`, so every caller that already stops on an unsafe database stops here."""
 
 
-def require_deployment(marker: str | None, environment: str) -> None:
-    """Raise `DeploymentMismatch` unless `marker` (the database's) fits `environment` (this
-    process's): an unmarked database (NULL or `''`) only for local, test and ci; a marked one
-    only for a deployed environment of the same name. Anything else, an unknown marker or a
-    `local` one included, is refused (fail closed)."""
-    if marker is None or marker == "":
+class MarkerUnread(DeploymentMismatch):
+    """The marker could not be read (a connection error or a timeout): refused as a mismatch."""
+
+
+class ForeignComment(MarkerUnread):
+    """The database's comment is neither empty nor exactly one of our markers: refused in every
+    environment (fail closed: a foreign comment is never "unmarked"), and never overwritten."""
+
+
+def parse_marker(comment: str | None) -> str | None:
+    """The one parser of the database comment (every reader goes through it): None for an
+    unmarked database (no comment, or ''), the environment for exactly
+    `vectapilot.deployment=<environment>` with an environment of `Environment`, and
+    `ForeignComment` for anything else: no trimming, no case folding."""
+    if comment is None or comment == "":
+        return None
+    if comment.startswith(MARKER_PREFIX):
+        environment = comment.removeprefix(MARKER_PREFIX)
+        if environment in ENVIRONMENTS:
+            return environment
+    raise ForeignComment(FOREIGN_COMMENT)
+
+
+def require_deployment(comment: str | None, environment: str) -> None:
+    """Raise `DeploymentMismatch` unless the database's comment fits `environment` (this
+    process's): an unmarked database only for local, test and ci; a marked one only for a
+    deployed environment of the same name. Anything else, a `local` marker or a foreign comment
+    included, is refused (fail closed)."""
+    marker = parse_marker(comment)
+    if marker is None:
         if environment in LOCAL_ENVIRONMENTS:
             return
     elif marker == environment and environment in DEPLOYED_ENVIRONMENTS:
@@ -257,8 +305,10 @@ def check_deployment_on_connect(engine: AsyncEngine, environment: Environment) -
     def check(dbapi_connection: DBAPIConnection, connection_record: ConnectionPoolEntry) -> None:
         if not isinstance(dbapi_connection, AdaptedConnection):
             raise TypeError("the deployment marker check needs an asyncio driver (asyncpg)")
-        marker = dbapi_connection.run_async(lambda connection: connection.fetchval(READ_DEPLOYMENT))
-        require_deployment(marker, environment)
+        comment = dbapi_connection.run_async(
+            lambda connection: connection.fetchval(READ_DEPLOYMENT)
+        )
+        require_deployment(comment, environment)
 
     event.listen(engine.sync_engine, "connect", check)
 
@@ -288,17 +338,6 @@ async def require_marked_for(
                 pass
         finally:
             await engine.dispose()
-
-
-MARKER_UNREAD: Final = (
-    "the database's deployment marker (vectapilot.deployment) could not be read: a marker that"
-    " cannot be read is not a match"
-)
-"""Fixed text (R7): the error's class name follows in parentheses, never its message or a URL."""
-
-
-class MarkerUnread(DeploymentMismatch):
-    """The marker could not be read (a connection error or a timeout): refused as a mismatch."""
 
 
 def require_markers(urls: Sequence[str | None], environment: Environment, timeout_s: float) -> None:

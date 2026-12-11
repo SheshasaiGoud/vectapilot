@@ -8,7 +8,7 @@ Every expected answer is written out here, never read from `LOCAL_ENVIRONMENTS` 
 from collections.abc import Awaitable, Callable, Coroutine
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import pytest
 from sqlalchemy.engine.interfaces import AdaptedConnection
@@ -17,14 +17,17 @@ from vectapilot_api import db as db_module
 from vectapilot_api import db_provision
 from vectapilot_api.db import (
     DEPLOYMENT_MISMATCH,
+    FOREIGN_COMMENT,
     MARKER_UNREAD,
     READ_DEPLOYMENT,
     DeploymentMismatch,
+    ForeignComment,
     MarkerUnread,
     UnsafeDatabaseRole,
     check_deployment_on_connect,
     create_api_engine,
     create_command_engine,
+    parse_marker,
     require_deployment,
     require_markers,
 )
@@ -38,6 +41,16 @@ from vectapilot_api.db_provision import (
 )
 
 URL = "postgresql+asyncpg://u:canary-pw-9c1e@127.0.0.1:1/db"
+
+
+def comment(marker: str | None) -> str | None:
+    """The database comment provisioning writes for `marker`, written out here (2026-12-11: the
+    marker is the database comment); None and '' stay as they are (unmarked)."""
+    return marker if marker in (None, "") else f"vectapilot.deployment={marker}"
+
+
+FOREIGN: Final = ("Staging", "demo")
+"""Markers whose comment `parse_marker` refuses as foreign (not exactly one of ours)."""
 
 
 @pytest.mark.parametrize(
@@ -65,12 +78,13 @@ def test_the_marker_must_match_the_processs_environment(
     marker: str | None, environment: str, allowed: bool
 ) -> None:
     if allowed:
-        require_deployment(marker, environment)
+        require_deployment(comment(marker), environment)
         return
     with pytest.raises(DeploymentMismatch) as refused:
-        require_deployment(marker, environment)
-    assert str(refused.value) == DEPLOYMENT_MISMATCH
-    if marker in ("Staging", "demo"):  # words the fixed text cannot contain by chance
+        require_deployment(comment(marker), environment)
+    expected = FOREIGN_COMMENT if marker in FOREIGN else DEPLOYMENT_MISMATCH
+    assert str(refused.value) == expected
+    if marker in FOREIGN:  # words the fixed text cannot contain by chance
         assert marker not in str(refused.value)  # R7: never the marker
 
 
@@ -78,7 +92,11 @@ def test_a_mismatch_is_an_unsafe_database_for_every_caller_that_stops_on_one() -
     assert issubclass(DeploymentMismatch, UnsafeDatabaseRole)
     assert "vectapilot.deployment" in DEPLOYMENT_MISMATCH  # names the setting
     assert "VECTAPILOT_ENVIRONMENT" in DEPLOYMENT_MISMATCH  # and the variable, no value
-    assert READ_DEPLOYMENT == "SELECT current_setting('vectapilot.deployment', true)"
+    assert READ_DEPLOYMENT == (
+        "SELECT shobj_description(d.oid, 'pg_database') FROM pg_database d"
+        " WHERE d.datname = current_database()"
+    )
+    assert "current_setting" not in READ_DEPLOYMENT  # no session setting can mask it (Q7, N6)
 
 
 class FakeDriver(AdaptedConnection):
@@ -91,7 +109,7 @@ class FakeDriver(AdaptedConnection):
 
     async def fetchval(self, query: str) -> str | None:
         self.queries.append(query)
-        return self.marker
+        return comment(self.marker)
 
     def run_async(self, fn: Callable[[Any], Awaitable[Any]]) -> Any:
         coroutine = fn(self)
@@ -182,7 +200,8 @@ async def test_the_owner_and_api_engines_carry_the_check_and_only_with_an_enviro
 def test_provisioning_refuses_a_database_marked_for_another_environment(
     marker: str | None, environment: str, allowed: bool
 ) -> None:
-    assert provision_problem(marker, environment) == (None if allowed else MARKED_FOR_ANOTHER)
+    refusal = FOREIGN_COMMENT if marker in FOREIGN else MARKED_FOR_ANOTHER
+    assert provision_problem(comment(marker), environment) == (None if allowed else refusal)
 
 
 def test_main_provisions_as_its_own_environment(
@@ -214,7 +233,7 @@ async def test_a_refused_provision_names_no_value() -> None:
 
     class Result:
         def scalar_one(self) -> str:
-            return "staging"
+            return "vectapilot.deployment=staging"
 
     class Transaction:
         async def __aenter__(self) -> "Transaction":
@@ -262,7 +281,7 @@ async def test_a_refused_provision_names_no_value() -> None:
 def test_the_migration_rule(
     marker: str | None, environment: str, downgrade: bool, problem: str | None
 ) -> None:
-    assert migration_problem(marker, environment, downgrade=downgrade) == problem
+    assert migration_problem(comment(marker), environment, downgrade=downgrade) == problem
 
 
 class FakeSyncConnection:
@@ -277,7 +296,7 @@ class FakeSyncConnection:
         return self
 
     def scalar(self) -> str | None:
-        return self.marker
+        return comment(self.marker)
 
     def rollback(self) -> None:
         self.calls.append("rollback")
@@ -362,3 +381,63 @@ def test_an_unreadable_marker_is_a_refusal_naming_only_the_error_class(
     assert str(refused.value) == f"{MARKER_UNREAD} (OperationalError)"
     assert "zq7canary" not in str(refused.value)
     assert issubclass(MarkerUnread, DeploymentMismatch)
+
+
+# ── 2026-12-11 (shesha): the marker is the database comment, parsed in one place ─────────────
+
+
+@pytest.mark.parametrize(
+    ("text", "marker"),
+    [
+        (None, None),
+        ("", None),
+        ("vectapilot.deployment=staging", "staging"),
+        ("vectapilot.deployment=production", "production"),
+        ("vectapilot.deployment=local", "local"),  # parsed; `require_deployment` refuses it
+    ],
+)
+def test_the_comment_parses_to_a_marker_or_unmarked(text: str | None, marker: str | None) -> None:
+    assert parse_marker(text) == marker
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "Production database, do not touch",  # someone else's comment
+        "vectapilot.deployment=",
+        "vectapilot.deployment=Staging",  # exact: never case-folded
+        "VECTAPILOT.DEPLOYMENT=staging",
+        "vectapilot.deployment=staging ",  # never trimmed
+        " vectapilot.deployment=staging",
+        "vectapilot.deployment=staging\n",
+        "vectapilot.deployment = staging",
+        "vectapilot.deployment=demo",  # not an environment
+        "vectapilot.deployment=staging;production",
+    ],
+)
+def test_any_other_comment_is_foreign_and_never_unmarked(text: str) -> None:
+    with pytest.raises(ForeignComment) as refused:
+        parse_marker(text)
+    assert str(refused.value) == FOREIGN_COMMENT
+    assert issubclass(ForeignComment, DeploymentMismatch)  # every caller stops on it
+
+
+@pytest.mark.parametrize("environment", ["local", "test", "ci", "staging", "production"])
+def test_a_foreign_comment_is_refused_in_every_environment(environment: str) -> None:
+    # Local, test and ci too: a foreign comment on a dev database is unexpected (fail closed).
+    with pytest.raises(ForeignComment):
+        require_deployment("a comment of someone else's", environment)
+    assert provision_problem("a comment of someone else's", environment) == FOREIGN_COMMENT
+    for downgrade in (False, True):
+        problem = migration_problem("a comment of someone else's", environment, downgrade=downgrade)
+        assert problem == FOREIGN_COMMENT
+
+
+def test_the_listener_refuses_a_foreign_comment() -> None:
+    class Foreign(FakeDriver):
+        async def fetchval(self, query: str) -> str | None:
+            self.queries.append(query)
+            return "a comment of someone else's"
+
+    with pytest.raises(ForeignComment):
+        connect_listener("local")(Foreign(None), object())

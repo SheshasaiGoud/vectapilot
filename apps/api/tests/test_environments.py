@@ -345,8 +345,9 @@ def test_the_static_check_refuses_a_constant_environment(value: str) -> None:
 
 
 CONNECTION_OPTIONS: Final = ("connect_args", "server_settings")
-"""Ways to set session settings at connect time, e.g. `-c vectapilot.deployment=...` (zara's Q7):
-only db.py and db_provision.py may build connections that way."""
+"""Ways to set session settings at connect time (zara's Q7): only db.py and db_provision.py may
+build connections that way. Kept as hygiene: since 2026-12-11 the marker is the database comment,
+which no session setting can mask."""
 
 
 def test_no_connection_options_outside_the_database_modules() -> None:

@@ -1,5 +1,6 @@
 """M10 PR 5's red proof against real Postgres (integration; ADR 0021 decision 3, ananya B1): a
-`local` process pointed at a database marked `staging` refuses before any write.
+`local` process pointed at a database marked `staging` refuses before any write. Since 2026-12-11
+(shesha) the marker is the database comment `vectapilot.deployment=<environment>`.
 
 Isolated from the shared database: each test creates its own scratch database (the owner URL's
 server, a random name), marks it as provisioning does, and drops it after (`WITH (FORCE)`), so
@@ -7,6 +8,7 @@ no other test, and no developer's `make up` database, ever sees a marker. Provis
 write is tested on a throwaway role, never `vectapilot_app` (its password is the suite's).
 """
 
+import asyncio
 import io
 import secrets
 from collections.abc import AsyncIterator
@@ -15,7 +17,6 @@ from typing import Final
 
 import pytest
 from sqlalchemy import make_url, pool, text
-from sqlalchemy.exc import DBAPIError
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 from tests.conftest import integration
@@ -24,9 +25,13 @@ from vectapilot_api import db_provision
 from vectapilot_api.config import MigrationSettings
 from vectapilot_api.db import (
     DEPLOYMENT_MISMATCH,
+    FOREIGN_COMMENT,
+    READ_DEPLOYMENT,
     DeploymentMismatch,
+    ForeignComment,
     create_api_engine,
     create_command_engine,
+    parse_marker,
     require_marked_for,
 )
 from vectapilot_api.db_provision import MARKED_FOR_ANOTHER, ProvisionError, provision_database
@@ -65,16 +70,20 @@ async def scratch() -> AsyncIterator[Scratch]:
         await admin.dispose()
 
 
-async def mark(database: Scratch, environment: str) -> None:
-    """What provisioning writes (`db_provision`), as the owner."""
+async def comment_on(database: Scratch, comment: str | None) -> None:
+    """Set the scratch database's comment as the owner (None removes it)."""
+    value = "NULL" if comment is None else f"'{comment}'"
     engine = await autocommit(owner_url())
     try:
         async with engine.connect() as connection:
-            await connection.exec_driver_sql(
-                f"ALTER DATABASE \"{database.name}\" SET vectapilot.deployment = '{environment}'"
-            )
+            await connection.exec_driver_sql(f'COMMENT ON DATABASE "{database.name}" IS {value}')
     finally:
         await engine.dispose()
+
+
+async def mark(database: Scratch, environment: str) -> None:
+    """What provisioning writes (`db_provision`), written out here."""
+    await comment_on(database, f"vectapilot.deployment={environment}")
 
 
 async def public_tables(database: Scratch) -> int:
@@ -90,17 +99,19 @@ async def public_tables(database: Scratch) -> int:
         await engine.dispose()
 
 
-async def marker_of(database: Scratch) -> str | None:
-    engine = await autocommit(database.url)
+async def comment_of(url: str) -> str | None:
+    """The database's comment as the role in `url` reads it (the readers' own query)."""
+    engine = await autocommit(url)
     try:
         async with engine.connect() as connection:
-            result = await connection.execute(
-                text("SELECT current_setting('vectapilot.deployment', true)")
-            )
-            value: str | None = result.scalar_one()
+            value: str | None = (await connection.execute(text(READ_DEPLOYMENT))).scalar_one()
             return value
     finally:
         await engine.dispose()
+
+
+async def marker_of(database: Scratch) -> str | None:
+    return parse_marker(await comment_of(database.url))
 
 
 # ── The red proof ────────────────────────────────────────────────────────────────────────────
@@ -115,8 +126,10 @@ async def test_a_local_owner_command_refuses_a_staging_database_before_any_write
     # The sandbox reset is allowed on staging (SANDBOX_RESET_ENVIRONMENTS), but this shell says
     # `local`: the real reset runs against the marked database and must stop at the marker. Its
     # first write would have failed with a missing table instead (an empty database), so the
-    # refusal's own text proves that no statement of the reset ran.
-    code = main(
+    # refusal's own text proves that no statement of the reset ran. The CLI is synchronous (its
+    # `run_reset` calls `asyncio.run`), so it runs in a worker thread, off this test's loop.
+    code = await asyncio.to_thread(
+        main,
         ["sandbox", "reset", "--business", "paws-and-co"],
         settings=lambda: ToolsCliSettings.model_validate(
             {"environment": "local", "tools_config_dir": SANDBOX_DIR}
@@ -223,19 +236,49 @@ async def test_a_local_provision_never_marks(scratch: Scratch, throwaway_role: s
     assert await marker_of(scratch) is None
 
 
-# ── zara's PR 5 review, S1: can an owner that is no superuser write the marker? ─────────────
-#
-# Locally and in CI the owner is the bootstrap superuser, so the tests above never meet a
-# privilege check. On a managed Postgres (DigitalOcean, D10) the database's owner is an ordinary
-# role. Postgres 15+ may require `GRANT SET ON PARAMETER vectapilot.deployment` before such a
-# role can `ALTER DATABASE ... SET` an unknown placeholder. These two tests answer it on the
-# local server; the mechanism is not changed here (a decision for shesha, plan Q1).
+# ── A comment that is not ours: refused everywhere, never overwritten ────────────────────────
 
-GRANT_SET_NEEDED: Final = (
-    "SQLSTATE 42501 as a NOSUPERUSER NOCREATEROLE owner: Postgres requires GRANT SET ON PARAMETER"
-    " vectapilot.deployment for this mechanism (or the COMMENT ON DATABASE fallback): a decision"
-    " for shesha (M10 plan, PR 5, Q1)"
-)
+FOREIGN_TEXT: Final = "zq7 a note about this database, not a marker"
+
+
+async def test_a_foreign_comment_is_refused_on_connect_in_every_environment(
+    scratch: Scratch,
+) -> None:
+    await comment_on(scratch, FOREIGN_TEXT)
+    for environment in ("local", "test", "ci", "staging", "production"):
+        engine = create_command_engine(scratch.url, environment=environment)
+        try:
+            with pytest.raises(ForeignComment) as refused:
+                async with engine.connect():
+                    pass
+            assert str(refused.value) == FOREIGN_COMMENT
+            assert "zq7" not in str(refused.value)  # R7: never the comment
+        finally:
+            await engine.dispose()
+
+
+async def test_provisioning_never_overwrites_a_foreign_comment(
+    scratch: Scratch, throwaway_role: str
+) -> None:
+    await comment_on(scratch, FOREIGN_TEXT)
+    engine = create_async_engine(scratch.url, poolclass=pool.NullPool)
+    try:
+        with pytest.raises(ProvisionError) as refused:
+            await provision_database(engine, throwaway_role, secrets.token_hex(8), "staging")
+    finally:
+        await engine.dispose()
+
+    assert str(refused.value) == FOREIGN_COMMENT
+    assert await comment_of(scratch.url) == FOREIGN_TEXT  # untouched
+
+
+# ── S1 (zara's PR 5 review): an owner that is no superuser writes and reads the marker ───────
+#
+# On a managed Postgres (DigitalOcean, D10) the database's owner is an ordinary role. The first
+# marker, a database-level custom parameter, failed there with SQLSTATE 42501 ("permission denied
+# to set parameter", proved by this test's first version on 2026-12-11), so the marker became the
+# database comment, which needs ownership only. These tests prove it as a NOSUPERUSER
+# NOCREATEROLE owner, and that the app role reads it.
 
 
 @dataclass(frozen=True)
@@ -272,38 +315,105 @@ async def plain_owner() -> AsyncIterator[PlainOwner]:
         await admin.dispose()
 
 
-async def test_s1_a_nosuperuser_owner_can_set_the_marker_or_needs_grant_set_on_parameter(
+def app_url_for(database: Scratch) -> str:
+    """The suite's app role (`vectapilot_app`, from Settings) on the scratch database."""
+    from vectapilot_api.config import Settings
+
+    app = make_url(str(Settings().database_url.get_secret_value()))
+    return app.set(database=database.name).render_as_string(hide_password=False)
+
+
+async def test_s1_a_nosuperuser_owner_writes_the_marker_and_the_app_role_reads_it(
     plain_owner: PlainOwner,
 ) -> None:
-    """The marker step alone, the exact statement provisioning builds (`_MARK_DATABASE`)."""
+    """The marker step alone: the exact statement provisioning builds (`_MARK_DATABASE`)."""
     engine = create_async_engine(plain_owner.database.url, poolclass=pool.NullPool)
     try:
         async with engine.begin() as connection:
             built = await connection.execute(
-                db_provision._MARK_DATABASE, {"environment": "staging"}
+                db_provision._MARK_DATABASE, {"comment": "vectapilot.deployment=staging"}
             )
-            try:
-                await connection.exec_driver_sql(built.scalar_one())
-            except DBAPIError as error:
-                if getattr(error.orig, "sqlstate", None) == "42501":
-                    pytest.fail(GRANT_SET_NEEDED)
-                raise
+            await connection.exec_driver_sql(built.scalar_one())
     finally:
         await engine.dispose()
 
-    assert await marker_of(plain_owner.database) == "staging"
+    assert await comment_of(plain_owner.database.url) == "vectapilot.deployment=staging"
+    assert await comment_of(app_url_for(plain_owner.database)) == "vectapilot.deployment=staging"
+    # The app role's own engine passes the check for staging and refuses it for local.
+    await require_marked_for((app_url_for(plain_owner.database),), "staging", timeout_s=5.0)
+    with pytest.raises(DeploymentMismatch):
+        await require_marked_for((app_url_for(plain_owner.database),), "local", timeout_s=5.0)
 
 
-async def test_s1_provision_database_as_a_nosuperuser_owner_marks_staging(
+ROLE_STEP_NEEDS_CREATEROLE: Final = (
+    "provisioning's password step (ALTER ROLE ... WITH LOGIN PASSWORD) is refused with SQLSTATE"
+    " 42501 for a NOSUPERUSER NOCREATEROLE owner: the owner needs CREATEROLE, with ADMIN on"
+    " vectapilot_app (Postgres 16+)"
+)
+
+
+async def test_s1_finding_a_nocreaterole_owner_cannot_run_provisionings_password_step(
     plain_owner: PlainOwner,
 ) -> None:
-    """The whole of `provision_database` for staging as that owner. Its role step targets the
-    owner itself (a role may set its own password): an owner without CREATEROLE could not set
-    `vectapilot_app`'s. If this fails but the test above passes, the role step is the cause."""
+    """A finding, reported rather than hidden (2026-12-11, Postgres 18.6): with neither
+    SUPERUSER nor CREATEROLE, `ALTER ROLE ... WITH LOGIN PASSWORD` fails with 42501, even on the
+    owner itself, so the whole provisioning transaction rolls back and nothing is marked. The
+    marker itself is fine (the test above); the role step decides which owner provisioning
+    needs. If Postgres ever allows it, this test turns red and the finding is re-read."""
     engine = create_async_engine(plain_owner.database.url, poolclass=pool.NullPool)
     try:
-        await provision_database(engine, plain_owner.role, plain_owner.password, "staging")
+        with pytest.raises(ProvisionError) as refused:
+            await provision_database(engine, plain_owner.role, plain_owner.password, "staging")
     finally:
         await engine.dispose()
 
-    assert await marker_of(plain_owner.database) == "staging"
+    assert "SQLSTATE 42501" in str(refused.value), ROLE_STEP_NEEDS_CREATEROLE
+    assert await marker_of(plain_owner.database) is None  # rolled back whole
+
+
+@pytest.fixture
+async def createrole_owner() -> AsyncIterator[PlainOwner]:
+    """A NOSUPERUSER CREATEROLE login role that owns a scratch database: a managed Postgres's
+    usual admin user (on DigitalOcean `doadmin` has CREATEROLE but no SUPERUSER; [to verify])."""
+    role = f"vp_marker_cr_{secrets.token_hex(4)}"
+    password = secrets.token_hex(16)
+    name = f"vp_marker_{secrets.token_hex(4)}"
+    admin = await autocommit(owner_url())
+    try:
+        async with admin.connect() as connection:
+            await connection.exec_driver_sql(
+                f'CREATE ROLE "{role}" LOGIN NOSUPERUSER CREATEROLE NOCREATEDB'
+                f" PASSWORD '{password}'"
+            )
+            await connection.exec_driver_sql(f'CREATE DATABASE "{name}" OWNER "{role}"')
+        url = (
+            make_url(owner_url())
+            .set(database=name, username=role, password=password)
+            .render_as_string(hide_password=False)
+        )
+        yield PlainOwner(role, password, Scratch(name, url))
+    finally:
+        async with admin.connect() as connection:
+            await connection.exec_driver_sql(f'DROP DATABASE IF EXISTS "{name}" WITH (FORCE)')
+            # Roles this owner created (it administers them) go before the owner itself.
+            app_role = f"vp_marker_app_{role[-8:]}"  # the test's own name, never input
+            await connection.exec_driver_sql(f'DROP ROLE IF EXISTS "{app_role}"')
+            await connection.exec_driver_sql(f'DROP ROLE IF EXISTS "{role}"')
+        await admin.dispose()
+
+
+async def test_s1_a_createrole_owner_provisions_its_own_app_role_and_marks_staging(
+    createrole_owner: PlainOwner,
+) -> None:
+    """The whole of `provision_database` for staging, as on a managed Postgres: the owner
+    created the app role (migration 0002 runs as the owner), so it administers it."""
+    app_role = f"vp_marker_app_{createrole_owner.role[-8:]}"
+    engine = create_async_engine(createrole_owner.database.url, poolclass=pool.NullPool)
+    try:
+        async with engine.begin() as connection:
+            await connection.exec_driver_sql(f'CREATE ROLE "{app_role}" NOLOGIN')
+        await provision_database(engine, app_role, secrets.token_hex(8), "staging")
+    finally:
+        await engine.dispose()
+
+    assert await marker_of(createrole_owner.database) == "staging"

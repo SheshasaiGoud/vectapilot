@@ -937,11 +937,16 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   owner URL typed in would pass every local-only check (`evalrun ingest` creating eval
   businesses, `--fresh` deleting), and a table-driven test of the process's environment cannot
   catch that. So:
-  - provision sets a database-side marker, for example `ALTER DATABASE … SET
-    vectapilot.deployment = 'staging'` (the owner must own the database: D10);
-  - every CLI and `create_app` read `current_setting('vectapilot.deployment', true)` on first
-    connect and refuse when it differs from their own `Settings.environment`; a missing marker
-    means local, test or ci (so local, test and ci behaviour is unchanged);
+  - provision sets a database-side marker: the database comment
+    `vectapilot.deployment=<environment>` (`COMMENT ON DATABASE`; the owner must own the
+    database: D10). 2026-12-11 (shesha): the marker is the database comment, since a
+    non-superuser owner cannot set a custom parameter (SQLSTATE 42501, proved by PR 5's S1
+    test); a session setting can no longer mask it, which closes zara's Q7 and N6;
+  - every CLI, `create_app` and `alembic` (`migrations/env.py`) read the comment on first
+    connect (`db.READ_DEPLOYMENT`, parsed by `db.parse_marker` alone) and refuse when it differs
+    from their own `Settings.environment`; a missing or empty comment means local, test or ci
+    (so local, test and ci behaviour is unchanged); any other comment is refused in every
+    environment and never overwritten;
   - remote runs set `VECTAPILOT_ENVIRONMENT=<target>` explicitly (D11 (a)); the marker enforces
     it, and the `.env` source is ignored on deployed environments as the table says;
   - red proof: a `local` process pointed at a marked database refuses before any write (an
@@ -962,18 +967,21 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   for later PRs:
   - **N2 (PR 16 runbook):** provisioning a local database while `VECTAPILOT_ENVIRONMENT=staging`
     is set marks it, and every local command then refuses it. To recover, run
-    `ALTER DATABASE vectapilot RESET vectapilot.deployment` as the owner. Never use
-    `make reset-db` for this.
+    `COMMENT ON DATABASE vectapilot IS NULL` as the owner. Never use `make reset-db` for this.
   - **N3 (PR 14):** the release task checks that provisioning printed "; database marked".
   - **Q5 (after M3's window):** `evalrun`'s engines get the connect listener. Then
     `require_markers`' entry call in `evalrun/cli.py` and the static test's `evalrun/` exception
     are removed.
   - **Q8 (follow-up in PR 8):** `seed.json` becomes optional when `enabled_tools` is empty, and a
     seed is refused in `TOOLS_OFF_ENVIRONMENTS`.
-  - **Q1 (PR 7/14, read on the day):** S1's integration tests
-    (`tests/test_deployment_marker_db.py`, `test_s1_…`) show whether an owner that is no
-    superuser needs `GRANT SET ON PARAMETER vectapilot.deployment`. If DO's owner cannot set the
-    placeholder, the fallback is `COMMENT ON DATABASE`. The choice is shesha's.
+  - **Q1, answered 2026-12-11 (shesha):** S1's integration test proved that a NOSUPERUSER
+    NOCREATEROLE owner gets SQLSTATE 42501 setting the custom parameter, so the marker is the
+    database comment (above). The S1 tests now prove that such an owner writes and reads the
+    comment, and that `vectapilot_app` reads it. They also record a finding: that owner cannot
+    run provisioning's password step (`ALTER ROLE … WITH LOGIN PASSWORD`, 42501 on
+    Postgres 18.6, even on itself). A NOSUPERUSER CREATEROLE owner that created the app role
+    provisions and marks in full, which matches D10 (a). PR 7/14 read DO's owner's attributes
+    on the day.
 
 ## PR 6 — `m10/hardening` (diego; zara reviews, sofia the compose part) · M · after PR 5 · [D15, D16]
 - `db_provision.py` builds the SCRAM-SHA-256 verifier client-side and sends it instead of the
@@ -1519,7 +1527,7 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   - (a) **A dedicated owner role (`vectapilot`), created once by the provider's admin user:
     NOSUPERUSER, CREATEROLE, NOBYPASSRLS, owning the `vectapilot` database (since PostgreSQL 15
     `public` belongs to `pg_database_owner`, and owning the database is also what PR 5's
-    `ALTER DATABASE` marker needs; ananya m2), which the admin user creates explicitly
+    `COMMENT ON DATABASE` marker needs; ananya m2), which the admin user creates explicitly
     (`TEMPLATE template0`, `ENCODING 'UTF8'`, an explicit locale); the admin user only creates
     the role, the database and the `vector` extension [whether it can: to verify]; every later
     data migration per business or refusing; preflight checks `rolbypassrls`. Dumps and
