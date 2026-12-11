@@ -541,10 +541,15 @@ def test_ci_keeps_the_shard_artifacts_short_lived_and_narrow() -> None:
 
 
 def test_ci_tokens_stay_read_only() -> None:
+    """Read-only everywhere but one job: `deploy-image-push` may write packages (M10 PR 13,
+    D5 (i)), on a push to main only (tests/deploy/test_dockerfile_deploy.py)."""
     workflow = WORKFLOW.read_text("utf-8")
 
-    assert workflow.count("permissions:") == 1  # no job widens it
-    assert "\npermissions:\n  contents: read\n" in workflow
+    assert workflow.count("permissions:") == 2  # the workflow's, and the push job's below
+    # The workflow-level block holds `contents: read` and nothing more (zara's PR 13 review, S2):
+    # the next line is not another indented permission (`  id-token: write` would be).
+    assert re.search(r"\npermissions:\n  contents: read\n(?!  )", workflow) is not None
+    assert "\n    permissions:\n      packages: write\n    outputs:\n" in job("deploy-image-push")
 
 
 def test_junit_reports_carry_no_captured_output() -> None:

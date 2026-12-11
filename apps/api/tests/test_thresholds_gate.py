@@ -1773,7 +1773,11 @@ RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
         mutate(RESCORE_LITERAL, RESCORE_LITERAL.replace(", [0-9]+ stale", ".*")),
         mutate(" python -I scripts/eval_gate.py run", " python scripts/eval_gate.py run"),  # N2
         mutate(LOOSENING_TAIL[0], LOOSENING_COMMAND + ' | tee "$RUNNER_TEMP/out.txt"'),
-        mutate("          persist-credentials: false\n", ""),
+        # the eval gate's own line (M10 PR 13's deploy-image checkout has one too)
+        mutate(
+            "          fetch-depth: 0\n          persist-credentials: false\n",
+            "          fetch-depth: 0\n",
+        ),
         mutate("          BASE_REF: ${{ github.base_ref }}\n", ""),
         mutate(BASE_REF_CHECK, 'if [ "$BASE_REF" = never ]; then'),
         mutate(LOOSENING_STEP_LINE, LOOSENING_STEP_LINE + "        continue-on-error: true\n"),

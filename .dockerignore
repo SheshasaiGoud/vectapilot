@@ -1,0 +1,55 @@
+# The deploy image's build context (M10 PR 13, apps/api/Dockerfile.deploy): the repository root.
+# apps/api/.dockerignore applies only to builds whose context is apps/api (compose's dev image).
+#
+# An allow-list, read top to bottom, where the LAST matching line decides (Docker's rule):
+#   1. everything out;
+#   2. only what the deploy image needs comes back in;
+#   3. the never-in rules come last, so they win over any re-include above them, even inside a
+#      folder that step 2 lets in (zara m3).
+# apps/api/tests/deploy/test_build_context.py checks this file against `git ls-files` and
+# untracked hazards (a `.env` symlink, `node_modules`, a virtualenv), without Docker.
+
+# 1. Everything out: a new top-level folder never enters by accident.
+*
+
+# 2. What the image needs: the API's package, lock and migrations; the web app's sources (its
+#    build stage runs `npm ci && npm run build:ui`; only out-ui/ reaches the image); the
+#    configuration folders; and from the corpus only each business's manifest, never a document
+#    (the documents are ingested from shesha's machine, M10 PR 8).
+!apps/api/pyproject.toml
+!apps/api/uv.lock
+!apps/api/alembic.ini
+!apps/api/src
+!apps/api/migrations
+!apps/web
+!data/sandbox
+!data/extraction
+!data/safety
+!data/widget
+!data/sample/*/manifest.json
+
+# 3. Never in, whatever step 2 says.
+**/.env*
+.git
+**/.git
+evals
+docs
+**/node_modules
+**/.venv
+**/__pycache__
+**/*.pyc
+**/.DS_Store
+**/*.pem
+**/*.key
+**/*.p12
+**/id_*
+**/.npmrc
+**/.netrc
+apps/web/.next
+apps/web/out
+apps/web/out-ui
+apps/web/test-results
+apps/web/playwright-report
+apps/web/blob-report
+apps/web/next-env.d.ts
+apps/web/**/*.tsbuildinfo
