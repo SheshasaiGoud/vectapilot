@@ -5,7 +5,7 @@ required `api (lint, types, tests)` job checks.
     python scripts/eval_gate.py run --base <REF> --verdict <FILE> [--summary FILE]
     python scripts/eval_gate.py verify --verdict <FILE> --commit <SHA>
 
-`run` (the `api eval gate` job, full history):
+`run` (the `api eval gate` job, full history), three steps:
 
 1. **The loosening check**: `scripts/thresholds_gate.py --base <REF>` (M10 PR 1) as a child
    process, never imported. It passes only when the child exits 0 *and* its last stdout line is
@@ -24,8 +24,20 @@ required `api (lint, types, tests)` job checks.
    the move.
    Read: the manifests' `dataset`, `version` and `stage` fields and `freeze.json`'s bytes (for
    the hash) only, never a case, row, document or gold file.
+3. **Committed live runs re-scored** (M10 PR 3): `scripts/rescore_gate.py` as a second child
+   process, the same way as step 1: it passes only on exit 0 with its last line exactly
+   `rescore gate: holds (<n> committed live runs re-scored, <k> stale)` (`RESCORE_HOLDS`, a
+   literal here).
+   It runs each harness's own `summarize` on a copy of every committed live run folder and
+   requires the committed `summary.*` byte for byte; stale runs (a mapped path changed since the
+   run) are a notice, "live eval needed (shesha)", never a refusal here (D21: the `pilot` release
+   level blocks on them, PR 4). It gets the same `--base`: a run's record (run.json and raw
+   results) never changes after its commit unless a decision by shesha added in this change
+   names `run:<dataset>/<version>/<folder>` (shesha, S4, 2026-12-11); the decision itself is
+   validated here by step 1's child, as every decision is. Its exit 2 (cannot run) is this
+   gate's exit 2.
 
-It writes the verdict (`SCHEMA`: the commit, the base, `holds` or `refused`, the child's exit
+It writes the verdict (`SCHEMA`: the commit, the base, `holds` or `refused`, each child's exit
 code and last line, the table, the gate files changed, the problems) and appends counts and codes
 to `--summary` ($GITHUB_STEP_SUMMARY), never a case's text. A verdict file already at `--verdict`
 is deleted first, so a failed run never leaves an older pass behind.
@@ -37,9 +49,10 @@ here would put this job back on the shards' critical path, D24 (d)). Shard compl
 
 `verify` (the required job, depth-1 checkout): the verdict file exists, is readable JSON with
 exactly the verdict's fields and `SCHEMA`, names this commit, and says `holds` with no problem
-and the child's exact verdict line. Anything else fails closed.
+and each child's exit 0 and exact verdict line. Anything else fails closed.
 
-Standalone, like the other gate scripts: standard library only, no project import. The one
+Standalone, like the other gate scripts: standard library only, no project import (the re-score
+gate's `summarize` children import the project, two process boundaries away). The one
 constant it shares with the thresholds gate, the datasets folder (`DATASETS`), is read from that
 script with `ast`, as PR 1 reads gate constants, never by import.
 
@@ -68,10 +81,18 @@ from typing import Final
 REPO_ROOT: Final = Path(__file__).resolve().parents[3]
 THRESHOLDS_SCRIPT: Final = Path(__file__).resolve().with_name("thresholds_gate.py")
 """The loosening check, run by path as a child process (module docstring, step 1)."""
-CHILD_TIMEOUT_SECONDS: Final = 300
-"""The child takes about 3 s on this repository; 300 stops a hang well inside the job's limit."""
+CHILD_TIMEOUT_SECONDS: Final = 120
+"""The child takes about 3 s on this repository; 120 stops a hang. With `RESCORE_TIMEOUT_SECONDS`
+and the job's setup it fits ci.yml's `timeout-minutes` (a test pins the sum; sofia S3)."""
+RESCORE_SCRIPT: Final = Path(__file__).resolve().with_name("rescore_gate.py")
+"""The committed live runs re-scored (M10 PR 3), run by path as a child process (step 3)."""
+RESCORE_TIMEOUT_SECONDS: Final = 300
+"""About 0.1 s with no committed live run, then about 2 s per run (one `summarize` each): 300
+stops a hang inside the job's 10 minutes and allows about 140 committed runs. Past that, this
+cap and the job's limit move together (the test that reads ci.yml fails first)."""
 
-SCHEMA: Final = "vectapilot.eval-gate.verdict/1"
+SCHEMA: Final = "vectapilot.eval-gate.verdict/2"
+"""/2 (M10 PR 3): `rescore_gate` added. A /1 verdict is refused (another schema)."""
 VERDICT_KEYS: Final = frozenset(
     {
         "schema",
@@ -79,6 +100,7 @@ VERDICT_KEYS: Final = frozenset(
         "base",
         "verdict",
         "thresholds_gate",
+        "rescore_gate",
         "datasets",
         "gate_files_changed",
         "problems",
@@ -93,6 +115,12 @@ THRESHOLDS_HOLDS: Final = "thresholds gate: holds"
 """The child's exact last line when the thresholds file holds. A literal here, never read from
 the child's own file: a head change to that script alone cannot redefine what a pass looks like."""
 THRESHOLDS_REFUSED: Final = re.compile(r"thresholds gate: REFUSED \([0-9]+ problems\)")
+RESCORE_HOLDS: Final = re.compile(
+    r"rescore gate: holds \([0-9]+ committed live runs re-scored, [0-9]+ stale\)"
+)
+"""The re-score gate's exact last line when every committed live run re-scores byte for byte
+(stale runs included: a notice, not a refusal). A literal here, as `THRESHOLDS_HOLDS` is."""
+RESCORE_REFUSED: Final = re.compile(r"rescore gate: REFUSED \([0-9]+ problems\)")
 CHANGED_LINE: Final = re.compile(
     r"thresholds gate: gate files changed against base [0-9a-f]{12}: (?P<files>.+)"
 )
@@ -241,6 +269,53 @@ def child_problems(child: Child) -> list[str]:
     return [f"thresholds gate: exit {child.exit_code} without its verdict line"]
 
 
+# ── Step 3: the committed live runs re-scored, as a second child process ────────────────────
+
+
+@dataclass(frozen=True)
+class Rescore:
+    exit_code: int
+    last_line: str
+
+
+def run_rescore_gate(
+    script: Path, repo: Path, base: str, summary: Path | None, timeout: float
+) -> Rescore:
+    """The re-score gate, by path, in an isolated interpreter (`-I`), as step 1's child, with the
+    same base (a change to a run's record needs a decision added since it; shesha S4). Its stdout
+    (run names, codes, counts and the "live eval needed" notice) and stderr go to this
+    process's own."""
+    command = [sys.executable, "-I", str(script), "--repo", str(repo), "--base", base]
+    if summary is not None:
+        command += ["--summary", str(summary)]
+    try:
+        done = subprocess.run(  # noqa: S603 (fixed arguments, no shell)
+            command, capture_output=True, text=True, check=False, timeout=timeout
+        )
+    except subprocess.TimeoutExpired:
+        raise Unreadable(f"the rescore gate did not finish in {timeout:g} s") from None
+    except OSError:
+        raise Unreadable("the rescore gate could not start") from None
+    sys.stdout.write(done.stdout)
+    sys.stderr.write(done.stderr)
+    lines = done.stdout.splitlines()
+    return Rescore(done.returncode, lines[-1] if lines else "")
+
+
+def rescore_problems(child: Rescore) -> list[str]:
+    """Pass only on exit 0 with the exact verdict last."""
+    if child.exit_code == 0 and RESCORE_HOLDS.fullmatch(child.last_line):
+        return []
+    if child.exit_code == 1 and RESCORE_REFUSED.fullmatch(child.last_line):
+        return ["rescore gate: refused (exit 1; its problems are printed above)"]
+    if child.exit_code == 0:
+        return [
+            "rescore gate: exit 0 without its verdict `rescore gate: holds (...)` last"
+            " (an early exit is never a pass)"
+        ]
+    return [f"rescore gate: exit {child.exit_code} without its verdict line"]
+
+
 # ── Step 2: the dataset-state table ─────────────────────────────────────────────────────────
 
 
@@ -375,6 +450,7 @@ class Outcome:
     base: str
     child: Child
     rows: list[Row]
+    rescore: Rescore
     problems: list[str] = field(default_factory=list)
 
     def verdict(self) -> dict[str, object]:
@@ -386,6 +462,10 @@ class Outcome:
             "thresholds_gate": {
                 "exit_code": self.child.exit_code,
                 "last_line": self.child.last_line,
+            },
+            "rescore_gate": {
+                "exit_code": self.rescore.exit_code,
+                "last_line": self.rescore.last_line,
             },
             "datasets": [
                 {
@@ -407,6 +487,7 @@ class Outcome:
         out = [
             f"commit {self.commit} against base {self.base}",
             f"thresholds gate: exit {self.child.exit_code}",
+            f"rescore gate: exit {self.rescore.exit_code}",
             f"datasets: {len(self.rows) - removed} versions ({frozen} frozen), {removed} removed",
         ]
         for r in self.rows:
@@ -426,7 +507,8 @@ class Outcome:
             "### Eval gate",
             "",
             f"Commit `{self.commit[:12]}` against base `{self.base[:12]}`: **{state}**."
-            f" Thresholds gate (loosening check): exit {self.child.exit_code}.",
+            f" Thresholds gate (loosening check): exit {self.child.exit_code}."
+            f" Rescore gate (committed live runs): exit {self.rescore.exit_code}.",
             "",
             f"| Dataset | Version | Stage | {FREEZE_FILE} SHA-256 | Against base |",
             "|---|---|---|---|---|",
@@ -441,8 +523,11 @@ class Outcome:
         return "\n".join(out) + "\n"
 
 
-def evaluate(repo: Path, base_ref: str, summary: Path | None, script: Path) -> Outcome:
-    """Steps 1 and 2; raises `Unreadable` for exit 2."""
+def evaluate(
+    repo: Path, base_ref: str, summary: Path | None, script: Path, rescore: Path | None = None
+) -> Outcome:
+    """Steps 1 to 3; raises `Unreadable` for exit 2. `rescore` None: `RESCORE_SCRIPT`, read at
+    call time."""
     commit = commit_of(repo, "HEAD")
     base = commit_of(repo, base_ref)
     datasets = string_constant(script, "DATASETS")
@@ -451,9 +536,15 @@ def evaluate(repo: Path, base_ref: str, summary: Path | None, script: Path) -> O
     child = run_thresholds_gate(script, repo, base, summary, CHILD_TIMEOUT_SECONDS)
     if child.exit_code not in (0, 1):
         raise Unreadable(f"the thresholds gate could not run (exit {child.exit_code})")
+    rescored = run_rescore_gate(
+        rescore or RESCORE_SCRIPT, repo, base, summary, RESCORE_TIMEOUT_SECONDS
+    )
+    if rescored.exit_code not in (0, 1):
+        raise Unreadable(f"the rescore gate could not run (exit {rescored.exit_code})")
     head, problems = head_versions(repo, datasets)
     rows = dataset_rows(head, base_versions(repo, base, datasets))
-    return Outcome(commit, base, child, rows, child_problems(child) + problems)
+    found = child_problems(child) + rescore_problems(rescored) + problems
+    return Outcome(commit, base, child, rows, rescored, found)
 
 
 def write_verdict(path: Path, verdict: Mapping[str, object]) -> None:
@@ -498,10 +589,13 @@ def verdict_problems(raw: object, commit: str) -> tuple[int, list[str]]:
     if raw["schema"] != SCHEMA:
         return 2, [f"the verdict's schema is not {SCHEMA}"]
     child = raw["thresholds_gate"]
+    rescore = raw["rescore_gate"]
     datasets = raw["datasets"]
     shaped = (
         isinstance(child, dict)
         and set(child) == CHILD_KEYS
+        and isinstance(rescore, dict)
+        and set(rescore) == CHILD_KEYS
         and isinstance(raw["base"], str)
         and COMMIT.fullmatch(raw["base"]) is not None
         and isinstance(datasets, list)
@@ -525,6 +619,12 @@ def verdict_problems(raw: object, commit: str) -> tuple[int, list[str]]:
         problems.append("the thresholds gate did not exit 0")
     if child["last_line"] != THRESHOLDS_HOLDS:
         problems.append(f"the thresholds gate's last line is not `{THRESHOLDS_HOLDS}`")
+    code = rescore["exit_code"]
+    if not isinstance(code, int) or isinstance(code, bool) or code != 0:
+        problems.append("the rescore gate did not exit 0")
+    line = rescore["last_line"]
+    if not isinstance(line, str) or RESCORE_HOLDS.fullmatch(line) is None:
+        problems.append("the rescore gate's last line is not its exact `holds` line")
     return (1 if problems else 0), problems
 
 

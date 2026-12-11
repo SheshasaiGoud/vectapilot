@@ -172,6 +172,25 @@ SECTION6_LABELS: Final[Mapping[str, str]] = {
 PERCENT: Final = re.compile(r"≥ ([0-9]+) %")
 
 ID: Final = re.compile(r"[a-z0-9][a-z0-9._-]*")
+RUN_DATASETS: Final = frozenset(
+    {
+        "conversations",
+        "doc_extraction",
+        "gateway_smoke",
+        "intents",
+        "redteam",
+        "support_qa",
+        "tool_calls",
+    }
+)
+"""The datasets with committed run folders (scripts/rescore_gate.py's `HARNESSES`; a test pins
+the two equal: this script cannot import that one)."""
+RUN_SUBJECT: Final = re.compile(
+    r"run:(?P<dataset>[a-z_]+)/v[0-9]+(?:\.[0-9]+)*/[0-9]{8}T[0-9]{6}Z-[a-z0-9]+(?:-[a-z0-9]+)*"
+)
+"""`run:<dataset>/<version>/<UTC stamp>-<tag>`: a subject that allows a change to one committed
+run's record (shesha, M10 PR 3, S4). Whether that run exists is the re-score gate's to check: a
+decision may name a folder that the same change renames or removes."""
 FRACTION: Final = re.compile(r"(0|[1-9][0-9]*)/([1-9][0-9]*)")
 SHA256: Final = re.compile(r"[0-9a-f]{64}")
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
@@ -218,6 +237,8 @@ GATE_FILES: Final = (
     "apps/api/scripts/eval_gate.py",
     "apps/api/tests/test_eval_gate.py",
     "apps/api/tests/test_shard_gate.py",
+    "apps/api/scripts/rescore_gate.py",
+    "apps/api/tests/test_rescore_gate.py",
     ".github/workflows/ci.yml",
 )
 """Listed under "gate files changed" when they differ from the base (R9), with every red-team
@@ -688,6 +709,16 @@ class Validator:
                 or not all(_nonempty(s) for s in subjects)
             ):
                 self.problem(where, "subjects must name what loosened (entry:<id>, …)")
+            for subject in subjects if isinstance(subjects, list) else []:
+                if not isinstance(subject, str) or not subject.startswith("run:"):
+                    continue
+                run = RUN_SUBJECT.fullmatch(subject)
+                if run is None or run["dataset"] not in RUN_DATASETS:
+                    self.problem(
+                        where,
+                        "a run: subject is run:<dataset>/<version>/<UTC stamp>-<tag>, with a"
+                        " dataset that has committed run folders",
+                    )
             parsed.decisions[ident] = item
 
     def suites(self, raw: object, parsed: Thresholds) -> None:

@@ -74,11 +74,15 @@ check: lint typecheck thresholds-check coverage ## Everything CI checks, locally
 # R9) validated, then it and the gate scripts' constants compared with THRESHOLDS_BASE (default:
 # your local `main`, so update it first; CI compares with the base branch's tip instead), by
 # scripts/thresholds_gate.py as a child process; and each dataset version's stage checked against
-# its freeze.json. A loosening needs a dated decision entry added in the same change. Git only: no
-# services, no model, no network (a few seconds); it writes only its verdict, into the git-ignored
-# evals/reports/tmp/eval-gate/. In CI in the `api eval gate (thresholds, datasets)` job.
+# its freeze.json. A loosening needs a dated decision entry added in the same change. Since M10
+# PR 3 it also re-scores every committed live run (scripts/rescore_gate.py as a second child: each
+# harness's own `summarize` on a copy of HEAD's run folder, byte for byte against the committed
+# summary.*, with a non-blocking "live eval needed (shesha)" notice per stale run). Git only: no
+# services, no model, no network (a few seconds, plus about 2 s per committed live run); it writes
+# only its verdict, into the git-ignored evals/reports/tmp/eval-gate/, and deletes the copies it
+# makes under evals/reports/tmp/. In CI in the `api eval gate (thresholds, datasets)` job.
 THRESHOLDS_BASE ?= main
-thresholds-check: ## The eval gate: validate evals/thresholds.json, refuse a loosening against THRESHOLDS_BASE (main), check dataset stages
+thresholds-check: ## The eval gate: validate evals/thresholds.json, refuse a loosening against THRESHOLDS_BASE (main), check dataset stages, re-score committed live runs
 	$(API) uv run python -I scripts/eval_gate.py run --base $(THRESHOLDS_BASE) --verdict $(CURDIR)/evals/reports/tmp/eval-gate/verdict.json
 
 # ── MCP server (M5, packages/mcp_server: its own uv project and lock, ADR 0016 decision 8) ──

@@ -66,8 +66,10 @@ Feature branch → pull request → CI (`api (lint, types, tests)`, `api image (
 Since 2026-12-09 `api (lint, types, tests)` is a final job over `api (lint, types)`, 4 test
 shards (`api tests (shard k)`, ADR 0022) and, since M10 PR 2, `api eval gate (thresholds,
 datasets)`: it fails unless all succeeded and the eval gate's verdict is its own commit's and
-holds, then runs the shard gate, the canary, red-team and parity gates, the thresholds ratchets
-and the coverage gate on their combined reports.
+holds (since M10 PR 3 the eval gate also re-scores every committed live run byte for byte and
+posts a non-blocking "live eval needed (shesha)" notice for stale baselines), then runs the
+shard gate, the canary, red-team and parity gates, the thresholds ratchets and the coverage gate
+on their combined reports.
 Automatic CI fixes are **disabled** (the human's choice): when CI fails, read the log, explain the
 cause, and propose the fix.
 
@@ -87,8 +89,10 @@ From the repository root (`make` lists everything):
   dataset version frozen at the base (shesha, 2026-12-11), against the base (default `main`) without
   a dated decision by shesha added in the same change (`scripts/thresholds_gate.py`, run by
   `scripts/eval_gate.py`, which also checks each dataset version's stage against its
-  `freeze.json` and writes its verdict into the git-ignored `evals/reports/tmp/eval-gate/`; exit
-  0 holds · 1 refused · 2 cannot run). Git only, no services; part of `make check`. In CI the
+  `freeze.json`, since M10 PR 3 re-scores every committed live run byte for byte
+  (`scripts/rescore_gate.py`, a second child; a non-blocking "live eval needed (shesha)" notice
+  for stale baselines), and writes its verdict into the git-ignored
+  `evals/reports/tmp/eval-gate/`; exit 0 holds · 1 refused · 2 cannot run). Git only, no services; part of `make check`. In CI the
   loosening check runs in the services-free `api eval gate (thresholds, datasets)` job beside the
   shards (M10 PR 2: `scripts/eval_gate.py run`, the thresholds gate as a child process; a PR's
   base is the merge commit's parent 1 and must be `main`), which also checks each dataset
