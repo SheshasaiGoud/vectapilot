@@ -47,7 +47,11 @@ whenever one was used (both, or neither).
 RLS is stored for it in `trace_drops` (`drop_rows`): per `StoredDrop` reason, a count and the
 first and last time it was counted (`Lost`); the writer keeps the counts and writes them in that
 business's next transaction. A KB request's lost records (`BusinessRecords.records_dropped`, and
-any refused here) are its `records_lost`, stored the same way.
+any refused here) are its `records_lost`, stored the same way. Since M10 PR 12 (D28 (a)) an app
+error that left no trace (`UntracedError`) is one too: `app_error`, one row per class name
+(`DropKey`), the class name in `error_type` (O1: a class name and a count, never a message); every
+other reason's `error_type` is None (migration 0013's CHECK). It has no row of its own: the writer
+counts it as the business's pending drop.
 
 **Retention (D4 (a)).** Each row carries its business's retention in days (`Retention`): spans 14,
 calls and drops 90 by default. Placeholders, not measurements; the migration's column defaults are
@@ -61,7 +65,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import dataclass, replace
 from datetime import date, datetime, timedelta
 from decimal import Decimal
-from typing import Final
+from typing import Final, NamedTuple
 from uuid import UUID
 
 from vectapilot_api.embeddings.catalog import EmbeddingCatalog
@@ -79,6 +83,7 @@ from vectapilot_api.trace.types import (
     SpanStatus,
     StoredDrop,
     Traced,
+    UntracedError,
     checked_attrs,
     new_span_id,
 )
@@ -201,20 +206,36 @@ class Lost:
         )
 
 
+class DropKey(NamedTuple):
+    """What one `trace_drops` row counts: its reason and, for `app_error` alone, the exception's
+    class name (None for every other reason, and for an `app_error` whose name was not
+    class-shaped; migration 0013's CHECKs). M10 PR 12."""
+
+    reason: StoredDrop
+    error_type: str | None = None
+
+
+def _drop_order(item: tuple[DropKey, Lost]) -> tuple[str, str]:
+    key, _ = item
+    return key.reason.value, key.error_type or ""
+
+
 def drop_rows(
-    business_id: str, lost: Mapping[StoredDrop, Lost], *, retention: Retention
+    business_id: str, lost: Mapping[DropKey, Lost], *, retention: Retention
 ) -> tuple[Row, ...]:
-    """One `trace_drops` row per reason with a count, in the reasons' order (module docstring)."""
+    """One `trace_drops` row per reason (and class name) with a count, in the reasons' order
+    (module docstring)."""
     return tuple(
         {
             "business_id": business_id,
-            "reason": reason.value,
+            "reason": key.reason.value,
             "count": item.count,
             "first_at": item.first_at,
             "last_at": item.last_at,
             "retention_days": retention.calls,
+            "error_type": key.error_type,
         }
-        for reason, item in sorted(lost.items())
+        for key, item in sorted(lost.items(), key=_drop_order)
     )
 
 
@@ -565,7 +586,10 @@ def _business_rows(item: BusinessRecords, *, retention: Retention, prices: Price
 
 
 def trace_rows(item: Traced, *, retention: Retention, prices: Prices) -> TraceRows:
-    """Every row of one request (module docstring)."""
+    """Every row of one request (module docstring). An untraced app error has none: the writer
+    counts it as its business's pending drop (`app_error`)."""
     if isinstance(item, FinishedTrace):
         return _finished_rows(item, retention=retention, prices=prices)
+    if isinstance(item, UntracedError):
+        return TraceRows(item.business_id)
     return _business_rows(item, retention=retention, prices=prices)

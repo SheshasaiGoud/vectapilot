@@ -26,6 +26,7 @@ from typing import Any, Final
 
 import pytest
 
+from tests.auth.fakes import BUSINESS
 from tests.trace.stores import use_memory_store
 from tests.trace.test_edge_app import (
     ORIGINAL_TRACE_SINK,
@@ -277,14 +278,16 @@ class StrayTimeoutGuard:
         raise TimeoutError("raised inside, not the bound")
 
 
-def test_a_stray_timeout_error_through_the_widget_route_stores_no_trace(
+def test_a_stray_timeout_error_through_the_widget_route_stores_no_trace_but_its_count(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
-    # Today such a request never reaches the report: the exception leaves `TraceRoot` before
-    # Starlette's outer error middleware sends the 500, so it saw no `X-Trace-Id` and stores
-    # nothing (`untraced`, `app_error`: a log line, no `trace_drops` row). The report's rule for
-    # the shape (`timeout` with `error_type` is never the bound) is pinned on fixture rows in
-    # test_traffic.py; if a later change stores these traces, this test fails first.
+    # Such a request never reaches the report as a turn: the exception leaves `TraceRoot` before
+    # Starlette's outer error middleware sends the 500, so it saw no `X-Trace-Id` and stores no
+    # span (`untraced`, `app_error`). The report's rule for the shape (`timeout` with
+    # `error_type` is never the bound) is pinned on fixture rows in test_traffic.py; if a later
+    # change stores these traces, this test fails first. M10 PR 12 (D28 (a)): the crashed turn is
+    # counted for its session's business, by class name alone (`trace_drops`, `app_error`), so
+    # the report lists it among the stored drops and marks the business's totals lower bounds.
     written = use_memory_store(monkeypatch)
     monkeypatch.setattr(main, "trace_sink", ORIGINAL_TRACE_SINK)
     store = RecordingHandoffStore()
@@ -297,6 +300,11 @@ def test_a_stray_timeout_error_through_the_widget_route_stores_no_trace(
 
     assert (store.turns, written.spans()) == ([], [])
     assert untraced == {(Untraced.APP_ERROR, WIDGET_MESSAGES_ROUTE): 1}
+    assert [
+        (row["business_id"], row["reason"], row["error_type"], row["count"])
+        for row in written.drops()
+    ] == [(BUSINESS, "app_error", "TimeoutError", 1)]
+    assert "raised inside" not in repr(written.written)  # the class name, never the message
 
 
 # ── Normal turns with a row: the row still decides ───────────────────────────────────────────

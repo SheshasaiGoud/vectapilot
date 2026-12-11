@@ -441,6 +441,17 @@ def test_stored_drops_are_counted_by_reason_with_their_units() -> None:
     assert "queue_full 3 requests, records_dropped 5 records" in render_markdown(report)
 
 
+def test_untraced_app_errors_are_counted_as_requests() -> None:
+    # M10 PR 12 (D28 (a)): one row per class name; the report sums them under `app_error`, in
+    # requests (`rows.DROP_UNITS`), never by class name or message.
+    rows = rows_of(requests(), Planted(drops=(drop("app_error", 2), drop("app_error"))))
+
+    report = build_report(rows, business_id=BUSINESS, window=WINDOW, context=CONTEXT)
+
+    assert report.traffic.drops == {"app_error": 3}
+    assert "app_error 3 requests" in render_markdown(report)
+
+
 def test_an_unknown_drop_reason_is_counted_without_a_unit() -> None:
     rows = rows_of(requests(), Planted(drops=(drop("disk_full"),)))
 

@@ -53,9 +53,10 @@ DROP_UNITS: Final[Mapping[str, str]] = {
     "write_failed": "requests",
     "write_timeout": "requests",
     "records_dropped": "records",
+    "app_error": "requests",
 }
-"""`trace.types.STORED_DROP_UNITS`: each stored drop reason (0012's `trace_drops_reason`) and what
-its `count` counts."""
+"""`trace.types.STORED_DROP_UNITS`: each stored drop reason (`trace_drops_reason`: 0012's, and
+0013's `app_error`, M10 PR 12) and what its `count` counts."""
 
 
 class RowShapeError(ValueError):
@@ -189,10 +190,11 @@ class ConfirmedTraceRow:
 
 @dataclass(frozen=True, slots=True)
 class DropRow:
-    """`trace_drops` (0012, noah F2 (c)): what the trace writer lost for this business, stored in
-    its next transaction. `count` is in `DROP_UNITS[reason]`; `first_at` and `last_at` are when the
-    first and the last of them were counted. A drop that overlaps the window makes every total of
-    the business a lower bound (the report cannot tell which session it hit)."""
+    """`trace_drops` (0012, noah F2 (c)): what the trace writer lost for this business, and since
+    0013 its requests ended by an error before a response (`app_error`, M10 PR 12), stored in
+    the writer's next transaction. `count` is in `DROP_UNITS[reason]`; `first_at` and `last_at`
+    are when the first and the last of them were counted. A drop that overlaps the window makes
+    every total of the business a lower bound (the report cannot tell which session it hit)."""
 
     business_id: str
     reason: str

@@ -164,3 +164,14 @@ table list only, the extraction tables included; never `tool_audit` or the new `
 stacks uses TLS and the default user's password with trusted sources (D15 (a′)). No external
 error tracker in M10: untraced app errors are counted in-house per business (D28 (a)); the OTLP
 exporter waits for Q4b, and `traceresponse` is declined (D27 (a)).
+
+**Amended 2026-12-11 (M10 PR 12, D28 (a)).** The in-house count lives in `trace_drops`, not a new
+table: a stored reason `app_error` and a nullable `error_type` (the class name only, O1), added by
+migration 0013, so RLS, the expiry, the purge and the readers are the trace store's own. The
+middleware hands the writer's sink the request's verified business and class name; the writer
+counts it at once as that business's pending drop and wakes its task through the same bounded
+queue (a full queue never loses the count), one wake-up per business at a time, with at most 32
+class names pending per business (more are counted unnamed). A crash with no verified business
+stays a log line. Until M11, a KB ingest or reindex that crashes with KB records in its buffer is
+stored as its business-level records (`BusinessRecords`), with no `app_error` row and no
+`trace_untraced app_error` log line.

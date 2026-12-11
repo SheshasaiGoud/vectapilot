@@ -5,7 +5,8 @@ without importing PR 2's code, so its names are written out here and in `opsrepo
 - **Against migration 0012** (`test_the_reader_reads_only_columns_migration_0012_has`): every
   column `reader.COLUMNS` reads exists in 0012 (an insert column, or one the database fills:
   `id`, `created_at`, `expires_at`), and the report's closed lists are 0012's (drop reasons, call
-  outcomes, span names, statuses, attribute keys, KB operations, the span retention default).
+  outcomes, span names, statuses, attribute keys, KB operations, the span retention default). The
+  drop reasons are 0013's since M10 PR 12 (`app_error`, a re-added CHECK: 0012 is never edited).
 - **Against PR 2's code** (`test_the_mirrors_match_pr2s_code`): `MAYBE_BILLED_OUTCOMES`, the
   maybe-billed rule on a grid of rows, the drop units, the retention, `agent_turn`'s missing
   kind on an error, and the `turn` span's name and `timeout` status (PR 3's reading, 2026-12-07).
@@ -50,6 +51,9 @@ from vectapilot_api.trace import types as trace_types
 
 API_ROOT: Final = Path(__file__).resolve().parents[2]
 MIGRATION_0012: Final = API_ROOT / "migrations" / "versions" / "0012_trace_store.py"
+MIGRATION_0013: Final = API_ROOT / "migrations" / "versions" / "0013_untraced_app_errors.py"
+"""M10 PR 12: re-adds `trace_drops_reason` with `app_error`, and lets the app insert `error_type`
+(a column PR 4 does not read)."""
 FILLED_BY_THE_DATABASE: Final = frozenset({"id", "created_at", "expires_at"})
 """Columns the app role never inserts (0012's grants): read, never in an insert list."""
 PR2_TABLES: Final = ("trace_spans", "embedding_calls", "trace_drops", "llm_calls")
@@ -173,8 +177,26 @@ def code_differences(trace_rows: ModuleType, trace_types: ModuleType) -> list[st
     return found
 
 
+def trace_store_at_head() -> ModuleType:
+    """0012 as the database holds it at head: its drop reasons and insert columns are 0013's."""
+    module, later = load_migration(MIGRATION_0012), load_migration(MIGRATION_0013)
+    setattr(module, "DROP_REASONS", later.DROP_REASONS)  # noqa: B010 (mypy: a ModuleType)
+    columns = (*module.DROP_INSERT_COLUMNS, *later.DROP_INSERT_COLUMNS)
+    setattr(module, "DROP_INSERT_COLUMNS", columns)  # noqa: B010
+    return module
+
+
 def test_the_reader_reads_only_columns_migration_0012_has() -> None:
-    assert migration_differences(load_migration(MIGRATION_0012)) == []
+    assert migration_differences(trace_store_at_head()) == []
+
+
+def test_0012s_own_drop_reasons_lack_only_0013s_app_error() -> None:
+    # M10 PR 12: the head's list is 0012's plus `app_error`, in that order (0012 never edited).
+    earlier, later = load_migration(MIGRATION_0012), load_migration(MIGRATION_0013)
+
+    assert later.PREVIOUS_DROP_REASONS == earlier.DROP_REASONS
+    assert (*earlier.DROP_REASONS, "app_error") == later.DROP_REASONS
+    assert "trace_drops.reason" in " ".join(migration_differences(earlier))
 
 
 def test_the_mirrors_match_pr2s_code() -> None:

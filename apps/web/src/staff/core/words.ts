@@ -388,6 +388,7 @@ const DROP_REASONS: Readonly<Record<string, string>> = {
   write_failed: "a write failed",
   write_timeout: "a write timed out",
   records_dropped: "records were dropped inside a trace",
+  app_error: "requests ended by an error before a response, server cancellations included",
 };
 
 /** One stored drop: its count in its own unit, and why ("lost 3 requests (the write queue was

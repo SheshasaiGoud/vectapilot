@@ -32,6 +32,14 @@ route template (`Untraced`; `app_error` when an exception escaped before a respo
 request that named two businesses, or whose records name another trace id, is dropped whole and
 counted (zara Z7). Otherwise the sink gets one `FinishedTrace`, root first.
 
+**App errors that leave no trace (M10 PR 12, D28 (a)).** An `app_error` request whose business is
+verified, as a traced request's would be (the one its session bound, with no record naming another,
+or else the one every record names; its records naming one trace id at most), also hands the sink
+an `UntracedError`: that business and the exception's class name (already through the allow-list:
+None if it failed), nothing else, so the writer stores a count per business (`trace_drops`,
+`app_error`). One with no business, or two, stays a log line only, as before. Never the exception,
+its message, the route or the session.
+
 **KB ingest and reindex (PR 2; decided 2026-12-01, shesha: (b)).** `/v1/kb/documents` and
 `/v1/kb/reindex` set no `X-Trace-Id`, and their `embedding_call` records carry no trace id. A
 request without a trace id whose every record is such a call (`KB_OPERATIONS`), all naming one
@@ -77,6 +85,7 @@ from vectapilot_api.trace.types import (
     TraceDrop,
     TraceSink,
     Untraced,
+    UntracedError,
     checked_attrs,
     valid_trace_id,
 )
@@ -241,7 +250,7 @@ class _Request:
                 return business_level
             crashed = self.error_type is not None and not self.started
             counts.untraced(Untraced.APP_ERROR if crashed else Untraced.NO_TRACE_ID, route)
-            return None
+            return self._untraced_error(records, attrs.get("error_type")) if crashed else None
         business = self._business(records, trace_id, route)
         if business is None:
             return None
@@ -295,6 +304,34 @@ class _Request:
             return None
         return BusinessRecords(
             business_id=valid, records=records, records_dropped=self.buffer.records_dropped
+        )
+
+    def _untraced_error(
+        self, records: tuple[RecordEntry, ...], error_type: object
+    ) -> UntracedError | None:
+        """A crashed request's verified business and class name (module docstring), or None: no
+        business, two of them, a malformed one, or records naming two trace ids (`_business`'s
+        rule, zara N1; there is no response's id to compare with): the `app_error` log line
+        only."""
+        buffer = self.buffer
+        if buffer.mismatch:
+            return None
+        if len({record.fields.get("trace_id") for record in records}) > 1:
+            return None
+        named = {record.fields.get("business_id") for record in records}
+        business = buffer.business_id
+        if business is None:
+            if len(named) != 1:
+                return None
+            [value] = named
+            business = checked_business(value)
+        elif named - {business}:
+            return None
+        if business is None:
+            return None
+        return UntracedError(
+            business_id=business,
+            error_type=error_type if isinstance(error_type, str) else None,
         )
 
     def _status(self) -> SpanStatus:

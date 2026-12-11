@@ -37,7 +37,14 @@ from vectapilot_api.embeddings.runner import EmbeddingCallRecord
 from vectapilot_api.gateway.types import CallRecord
 from vectapilot_api.trace import writer as writer_module
 from vectapilot_api.trace.context import TraceCounts
-from vectapilot_api.trace.rows import Lost, Retention, TraceRows, catalog_prices, drop_rows
+from vectapilot_api.trace.rows import (
+    DropKey,
+    Lost,
+    Retention,
+    TraceRows,
+    catalog_prices,
+    drop_rows,
+)
 from vectapilot_api.trace.types import (
     DROP_UNITS,
     STORED_DROP_UNITS,
@@ -634,10 +641,13 @@ async def test_the_task_logs_what_the_middleware_counted_even_with_nothing_queue
 def test_every_drop_code_has_a_unit_and_the_stored_ones_keep_the_writers() -> None:
     assert set(DROP_UNITS) == set(TraceDrop)
     assert set(STORED_DROP_UNITS) == set(StoredDrop)
-    for reason in StoredDrop:  # the writer's own codes keep their unit when stored
-        if reason is not StoredDrop.RECORDS_DROPPED:
-            assert DROP_UNITS[TraceDrop(reason.value)] == STORED_DROP_UNITS[reason] == "requests"
+    # The writer's own codes keep their unit when stored; records and app errors (M10 PR 12: a
+    # request, counted untraced in the log, never a `TraceDrop`) are stored drops only.
+    for reason in set(StoredDrop) - {StoredDrop.RECORDS_DROPPED, StoredDrop.APP_ERROR}:
+        assert DROP_UNITS[TraceDrop(reason.value)] == STORED_DROP_UNITS[reason] == "requests"
     assert STORED_DROP_UNITS[StoredDrop.RECORDS_DROPPED] == "records"
+    assert STORED_DROP_UNITS[StoredDrop.APP_ERROR] == "requests"
+    assert StoredDrop.APP_ERROR.value not in {code.value for code in TraceDrop}
 
 
 # ── Every drop a business can be told of, stored for it (noah F2 (c)) ───────────────────────
@@ -664,6 +674,7 @@ async def test_a_drop_is_stored_for_its_business_in_its_next_write_and_only_once
             "first_at": NOW,
             "last_at": NOW,
             "retention_days": 90,
+            "error_type": None,
         },
     )
     assert len(first.spans) == 4 and second.drops == ()  # stored once, beside its rows
@@ -871,7 +882,7 @@ def test_the_statements_name_exactly_the_granted_columns_and_the_records_fields(
         "price_checked",
         "retention_days",
     }
-    lost = {StoredDrop.QUEUE_FULL: Lost(1, NOW, NOW)}
+    lost = {DropKey(StoredDrop.QUEUE_FULL): Lost(1, NOW, NOW)}
     assert tuple(drop_rows(BUSINESS, lost, retention=Retention())[0]) == DROP_COLUMNS
     for statement, columns in (
         (INSERT_SPANS, SPAN_COLUMNS),

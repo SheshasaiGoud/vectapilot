@@ -4,7 +4,8 @@
 tests replace that function (`use_memory_sink`), so the app is built exactly as production builds
 it, with no test-only argument (as tests/test_fastapi_telemetry.py does for its providers). Since
 PR 2 the record sink is installed too (the app's lifespan), so a trace carries its records; a KB
-ingest or reindex hands on `BusinessRecords` instead of a trace.
+ingest or reindex hands on `BusinessRecords` instead of a trace. Since M10 PR 12 a request that
+crashed before its response, with a verified business, hands on an `UntracedError` too.
 """
 
 import dataclasses
@@ -15,20 +16,29 @@ import pytest
 from vectapilot_api import main
 from vectapilot_api.config import Settings
 from vectapilot_api.trace.context import TraceCounts
-from vectapilot_api.trace.types import BusinessRecords, FinishedTrace, Traced, TraceSink
+from vectapilot_api.trace.types import (
+    BusinessRecords,
+    FinishedTrace,
+    Traced,
+    TraceSink,
+    UntracedError,
+)
 
 
 class MemorySink:
-    """Every finished trace, in order, and every request's business-level records. A test sink
-    only: unbounded."""
+    """Every finished trace, in order, every request's business-level records and every untraced
+    app error (M10 PR 12). A test sink only: unbounded."""
 
     def __init__(self) -> None:
         self.traces: list[FinishedTrace] = []
         self.business_level: list[BusinessRecords] = []
+        self.errors: list[UntracedError] = []
 
     def __call__(self, trace: Traced) -> None:
         if isinstance(trace, FinishedTrace):
             self.traces.append(trace)
+        elif isinstance(trace, UntracedError):
+            self.errors.append(trace)
         else:
             self.business_level.append(trace)
 
