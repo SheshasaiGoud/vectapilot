@@ -1,8 +1,11 @@
-"""M10 PR 2: the eval gate (`scripts/eval_gate.py`; D24 (a), R9) and its CI wiring.
+"""M10 PR 2: the eval gate (`scripts/eval_gate.py`; D24 (a), R9) and its CI wiring; M10 PR 3:
+its third step, the committed live runs re-scored (`scripts/rescore_gate.py` as a second child,
+tested on its own in tests/test_rescore_gate.py).
 
 Three layers, each with a positive control beside its red proofs:
-- the script's parts: the thresholds gate as a child process (a silent exit 0 never passes), the
-  dataset-state table on small git repositories, and `verify` on hand-made verdicts;
+- the script's parts: the thresholds gate and the re-score gate as child processes (a silent
+  exit 0 never passes), the dataset-state table on small git repositories, and `verify` on
+  hand-made verdicts; in-process tests run a holding stand-in for the re-score gate (`autouse`);
 - end to end on a copy of this repository (one commit): the verdict holds, then is refused on a
   loosened threshold and on a head thresholds gate that exits 0 early, and a missing verdict fails;
 - ci.yml's text: the job, its upload, the required job's `needs` and verdict check, with the real
@@ -11,6 +14,7 @@ No file of this repository changes: the end-to-end edits land in the temporary c
 """
 
 import json
+import re
 import shutil
 import subprocess
 import sys
@@ -22,11 +26,16 @@ import pytest
 
 from scripts.eval_gate import (
     CHANGED_LINE,
+    CHILD_TIMEOUT_SECONDS,
+    RESCORE_HOLDS,
+    RESCORE_SCRIPT,
+    RESCORE_TIMEOUT_SECONDS,
     SCHEMA,
     THRESHOLDS_HOLDS,
     THRESHOLDS_SCRIPT,
     VERDICT_KEYS,
     Child,
+    Rescore,
     Unreadable,
     Version,
     against,
@@ -36,6 +45,8 @@ from scripts.eval_gate import (
     evaluate,
     head_versions,
     main,
+    rescore_problems,
+    run_rescore_gate,
     run_thresholds_gate,
     string_constant,
     verdict_problems,
@@ -62,8 +73,27 @@ SHA_A: Final = "a" * 40
 SHA_B: Final = "b" * 40
 
 
+RESCORE_LINE: Final = "rescore gate: holds (0 committed live runs re-scored, 0 stale)"
+
+
 def holding_child(changed: str = "none") -> Child:
     return Child(0, THRESHOLDS_HOLDS, [] if changed == "none" else changed.split(", "))
+
+
+def fake_rescore(tmp_path: Path, body: str) -> Path:
+    """A stand-in re-score gate: `body` at the top level."""
+    script = tmp_path / "fake_rescore.py"
+    script.write_text(body)
+    return script
+
+
+@pytest.fixture(autouse=True)
+def holding_rescore(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
+    """In-process tests get a re-score gate that holds at once (their small repositories have no
+    thresholds file); the end-to-end tests run the real script by path, unpatched."""
+    script = fake_rescore(tmp_path, f'print("{RESCORE_LINE}")\n')
+    monkeypatch.setattr("scripts.eval_gate.RESCORE_SCRIPT", script)
+    return script
 
 
 # ── The one shared constant, read with ast ─────────────────────────────────────────────────
@@ -182,6 +212,87 @@ def test_the_changed_line_is_the_thresholds_gate_s() -> None:
     match = CHANGED_LINE.fullmatch(line)
     assert match is not None
     assert match["files"] == "none"
+
+
+# ── Step 3: the re-score gate's verdict ─────────────────────────────────────────────────────
+
+
+def test_the_real_rescore_gate_is_the_sibling_script() -> None:
+    assert (
+        RESCORE_SCRIPT.name == "rescore_gate.py"
+        and RESCORE_SCRIPT.parent == THRESHOLDS_SCRIPT.parent
+    )
+
+
+@pytest.mark.parametrize(
+    "line",
+    [RESCORE_LINE, "rescore gate: holds (12 committed live runs re-scored, 3 stale)"],
+)
+def test_a_holding_rescore_gate_passes(line: str) -> None:
+    assert rescore_problems(Rescore(0, line)) == []
+
+
+@pytest.mark.parametrize(
+    "child",
+    [
+        pytest.param(Rescore(0, ""), id="exit-0-silent"),
+        pytest.param(Rescore(0, "rescore gate: REFUSED (1 problems)"), id="refused-exit-0"),
+        pytest.param(Rescore(0, f" {RESCORE_LINE}"), id="holds-not-exact"),
+        pytest.param(Rescore(0, f"{RESCORE_LINE}."), id="holds-suffix"),
+        pytest.param(
+            Rescore(0, "rescore gate: holds (1 committed live runs re-scored)"), id="no-stale"
+        ),
+        pytest.param(
+            Rescore(0, "rescore gate: holds (x committed live runs re-scored, 0 stale)"), id="nan"
+        ),
+        pytest.param(
+            Rescore(0, "rescore gate: holds (1 committed live runs, 0 stale)"), id="old-wording"
+        ),
+        pytest.param(Rescore(1, "rescore gate: REFUSED (2 problems)"), id="refused"),
+        pytest.param(Rescore(1, RESCORE_LINE), id="holds-but-exit-1"),
+    ],
+)
+def test_red_proof_a_rescore_gate_without_its_exact_verdict_is_refused(child: Rescore) -> None:
+    assert rescore_problems(child) != []
+
+
+def test_the_rescore_child_s_lines_are_read_and_passed_on(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    body = f'import sys\nprint("rescore gate: run x: identical")\nprint("{RESCORE_LINE}")\n'
+    child = run_rescore_gate(fake_rescore(tmp_path, body), tmp_path, SHA_A, None, 30)
+    assert child == Rescore(0, RESCORE_LINE)
+    assert "rescore gate: run x: identical" in capsys.readouterr().out
+
+
+def test_the_rescore_child_runs_isolated(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """`-I`: neither PYTHONPATH nor the script's folder is on the path, so a planted `json.py`
+    in either cannot run before the gate's own code."""
+    monkeypatch.setenv("PYTHONPATH", str(tmp_path))
+    (tmp_path / "json.py").write_text("raise SystemExit(0)\n")
+    body = f'import json\nprint("{RESCORE_LINE}")\n'
+    assert (
+        run_rescore_gate(fake_rescore(tmp_path, body), tmp_path, SHA_A, None, 30).last_line
+        == RESCORE_LINE
+    )
+
+
+def test_the_rescore_child_gets_the_same_base(tmp_path: Path) -> None:
+    """shesha S4: a run record changed in this change needs a decision added since the base, so
+    the child compares with the eval gate's own base, passed by argument."""
+    seen = tmp_path / "argv.txt"
+    body = (
+        f"import sys\nopen({str(seen)!r}, 'w').write(repr(sys.argv[1:]))\nprint({RESCORE_LINE!r})\n"
+    )
+    assert run_rescore_gate(fake_rescore(tmp_path, body), tmp_path, SHA_A, None, 30).exit_code == 0
+    assert seen.read_text() == repr(["--repo", str(tmp_path), "--base", SHA_A])
+
+
+def test_a_hung_rescore_child_cannot_run(tmp_path: Path) -> None:
+    with pytest.raises(Unreadable, match="did not finish"):
+        run_rescore_gate(
+            fake_rescore(tmp_path, "import time\ntime.sleep(5)\n"), tmp_path, SHA_A, None, 0.5
+        )
 
 
 # ── Step 2: the dataset-state table ─────────────────────────────────────────────────────────
@@ -387,6 +498,46 @@ def test_run_that_cannot_run_leaves_no_verdict(
     assert not verdict.exists()
 
 
+@pytest.mark.parametrize(
+    ("body", "child_exit", "line"),
+    [
+        ('print("rescore gate: REFUSED (1 problems)")\nraise SystemExit(1)\n', 1, "refused"),
+        ("raise SystemExit(0)\n", 0, "exit 0 without its verdict"),
+    ],
+)
+def test_run_refuses_on_a_rescore_gate_that_does_not_hold(
+    datasets_repo: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    body: str,
+    child_exit: int,
+    line: str,
+) -> None:
+    """Either way the eval gate refuses (exit 1); the verdict records the child's own exit code."""
+    monkeypatch.setattr("scripts.eval_gate.RESCORE_SCRIPT", fake_rescore(tmp_path, body))
+    verdict = tmp_path / "verdict.json"
+    assert run_main(datasets_repo, verdict, fake_gate(tmp_path, HOLDING_BODY), monkeypatch) == 1
+    captured = capsys.readouterr()
+    assert captured.out.splitlines()[-1] == "eval gate: REFUSED (1 problems)"
+    assert f"rescore gate: {line}" in captured.err
+    written = json.loads(verdict.read_text())
+    assert written["verdict"] == "refused" and written["rescore_gate"]["exit_code"] == child_exit
+    assert verdict_problems(written, written["commit"])[0] == 1
+
+
+def test_a_rescore_gate_that_cannot_run_leaves_no_verdict(
+    datasets_repo: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    verdict = tmp_path / "verdict.json"
+    verdict.write_text('{"verdict": "holds"}')
+    monkeypatch.setattr(
+        "scripts.eval_gate.RESCORE_SCRIPT", fake_rescore(tmp_path, "raise SystemExit(2)\n")
+    )
+    assert run_main(datasets_repo, verdict, fake_gate(tmp_path, HOLDING_BODY), monkeypatch) == 2
+    assert not verdict.exists()
+
+
 @pytest.mark.parametrize("value", ["", " "])
 def test_an_explicit_empty_base_cannot_run(
     value: str, tmp_path: Path, capsys: pytest.CaptureFixture[str]
@@ -405,6 +556,7 @@ def good_verdict(commit: str = SHA_A) -> dict[str, Any]:
         "base": SHA_B,
         "verdict": "holds",
         "thresholds_gate": {"exit_code": 0, "last_line": THRESHOLDS_HOLDS},
+        "rescore_gate": {"exit_code": 0, "last_line": RESCORE_LINE},
         "datasets": [
             {
                 "dataset": "a",
@@ -459,6 +611,14 @@ def test_verify_passes_this_commit_s_holding_verdict(tmp_path: Path) -> None:
         pytest.param(b"{", 2, id="not-json"),
         pytest.param(b"[]", 2, id="not-an-object"),
         pytest.param(changed(schema="vectapilot.eval-gate.verdict/0"), 2, id="other-schema"),
+        pytest.param(changed(schema="vectapilot.eval-gate.verdict/1"), 2, id="pr2-schema"),
+        pytest.param(
+            json.dumps({k: v for k, v in good_verdict().items() if k != "rescore_gate"}).encode(),
+            2,
+            id="no-rescore-gate",
+        ),
+        pytest.param(changed(rescore_gate={"exit_code": 0}), 2, id="rescore-malformed"),
+        pytest.param(changed(rescore_gate=[0, RESCORE_LINE]), 2, id="rescore-not-an-object"),
         pytest.param(
             json.dumps({k: v for k, v in good_verdict().items() if k != "datasets"}).encode(),
             2,
@@ -486,6 +646,34 @@ def test_verify_passes_this_commit_s_holding_verdict(tmp_path: Path) -> None:
         ),
         pytest.param(
             changed(thresholds_gate={"exit_code": 0, "last_line": ""}), 1, id="child-silent"
+        ),
+        pytest.param(
+            changed(rescore_gate={"exit_code": 1, "last_line": RESCORE_LINE}),
+            1,
+            id="rescore-exit-1",
+        ),
+        pytest.param(
+            changed(rescore_gate={"exit_code": True, "last_line": RESCORE_LINE}),
+            1,
+            id="rescore-exit-true",
+        ),
+        pytest.param(
+            changed(rescore_gate={"exit_code": 0, "last_line": ""}), 1, id="rescore-silent"
+        ),
+        pytest.param(
+            changed(
+                rescore_gate={"exit_code": 0, "last_line": "rescore gate: REFUSED (1 problems)"}
+            ),
+            1,
+            id="rescore-refused",
+        ),
+        pytest.param(
+            changed(rescore_gate={"exit_code": 0, "last_line": f"{RESCORE_LINE} "}),
+            1,
+            id="rescore-not-exact",
+        ),
+        pytest.param(
+            changed(rescore_gate={"exit_code": 0, "last_line": 7}), 1, id="rescore-line-int"
         ),
     ],
 )
@@ -573,6 +761,12 @@ def test_positive_control_the_copy_holds_and_verifies(repo_copy: Path, tmp_path:
     done, verdict = run_copy(repo_copy, tmp_path, {})
     assert done.returncode == 0, (done.stdout[-800:], done.stderr[-800:])
     assert done.stdout.splitlines()[-1] == HEAD_LINE
+    # The real re-score gate, with any counts (sofia S1: a committed live run must not turn
+    # this red; "0 today" is said in the pull request, never pinned here).
+    rescore = json.loads(verdict.read_text())["rescore_gate"]
+    assert rescore["exit_code"] == 0
+    assert RESCORE_HOLDS.fullmatch(rescore["last_line"]) is not None
+    assert rescore["last_line"] in done.stdout.splitlines()
     checked = verify_copy(repo_copy, verdict)
     assert checked.returncode == 0, checked.stderr
     head = _git_out(repo_copy, "rev-parse", "HEAD")
@@ -620,6 +814,19 @@ def test_red_proof_an_unfrozen_version_reaches_the_eval_gate_through_the_child(
     assert "dataset:redteam/v0.1: un-frozen" in done.stderr
     assert "thresholds gate: refused (exit 1" in done.stderr
     assert json.loads(verdict.read_text())["verdict"] == "refused"
+
+
+def test_red_proof_a_head_rescore_gate_that_exits_0_early_is_refused(
+    repo_copy: Path, tmp_path: Path
+) -> None:
+    """zara B1 for step 3 (M10 PR 3): the head's re-score gate exits 0 at import; the eval gate
+    refuses, and its verdict does not verify."""
+    script = "apps/api/scripts/rescore_gate.py"
+    hostile = b"raise SystemExit(0)\n" + (REPO_ROOT / script).read_bytes()
+    done, verdict = run_copy(repo_copy, tmp_path, {script: hostile})
+    assert done.returncode == 1, (done.stdout[-800:], done.stderr[-800:])
+    assert "rescore gate: exit 0 without its verdict" in done.stderr
+    assert verify_copy(repo_copy, verdict).returncode == 1
 
 
 def test_red_proof_a_head_thresholds_gate_that_exits_0_early_is_refused(
@@ -730,6 +937,46 @@ def test_the_eval_gate_job_keeps_full_history_without_the_token() -> None:
         "          persist-credentials: false\n"
         "\n"
     )
+
+
+SETUP_MARGIN_SECONDS: Final = 180
+"""Checkout with full history, uv's setup and `uv sync --locked`, the verdict upload: about a
+minute with uv's cache, three without it (sofia S3)."""
+
+
+def caps_problems(workflow: str) -> list[str]:
+    """Both children at their caps, one after the other, plus setup, end before the eval gate
+    job's `timeout-minutes` (sofia S3)."""
+    found = re.findall(r"^    timeout-minutes: ([0-9]+)$", job_text(workflow, EVAL_JOB), re.M)
+    if len(found) != 1:
+        return [f"{EVAL_JOB}: {len(found)} job-level timeout-minutes lines (one expected)"]
+    needed = CHILD_TIMEOUT_SECONDS + RESCORE_TIMEOUT_SECONDS + SETUP_MARGIN_SECONDS
+    if needed > int(found[0]) * 60:
+        return [f"{EVAL_JOB}: {found[0]} minutes hold less than the caps and setup ({needed} s)"]
+    return []
+
+
+def test_the_eval_gate_s_child_caps_fit_its_job() -> None:
+    """A hang ends as the gate's own exit 2, never as a cancelled job."""
+    assert (CHILD_TIMEOUT_SECONDS, RESCORE_TIMEOUT_SECONDS) == (120, 300)
+    assert caps_problems(workflow_text()) == []
+    assert "\n    timeout-minutes: 10\n" in job_text(workflow_text(), EVAL_JOB)
+
+
+@pytest.mark.parametrize(
+    "new",
+    [
+        pytest.param("    timeout-minutes: 9\n", id="too-short"),
+        pytest.param("", id="no-limit"),
+        pytest.param("    timeout-minutes: 10\n    timeout-minutes: 10\n", id="twice"),
+    ],
+)
+def test_red_proof_a_job_limit_below_the_caps_is_seen(new: str) -> None:
+    workflow = workflow_text()
+    job = job_text(workflow, EVAL_JOB)
+    changed = workflow.replace(job, job.replace("    timeout-minutes: 10\n", new, 1), 1)
+    assert changed != workflow
+    assert caps_problems(changed) != []
 
 
 def test_the_lint_job_no_longer_needs_full_history() -> None:

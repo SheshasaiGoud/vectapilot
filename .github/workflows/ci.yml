@@ -57,15 +57,19 @@ jobs:
   # The eval gate (M10 PR 2, D24 (a)): the $0 checks that need neither services nor the tests, in
   # parallel with the shards so its full-history checkout and uv setup stay off their critical
   # path. scripts/eval_gate.py runs the thresholds loosening check (scripts/thresholds_gate.py as
-  # a child process; this job is its only home, moved here from `api (lint, types)`) and the
-  # dataset-state table (stage and freeze.json hash per dataset version), then writes a JSON
-  # verdict for `api` below, which fails without it (missing, malformed or another commit's).
+  # a child process; this job is its only home, moved here from `api (lint, types)`), the
+  # dataset-state table (stage and freeze.json hash per dataset version) and, since M10 PR 3,
+  # scripts/rescore_gate.py as a second child: every committed live run folder re-summarized by
+  # its harness from a copy, byte for byte, with a non-blocking "live eval needed (shesha)" notice
+  # per stale run (D21). Then it writes a JSON verdict for `api` below, which fails without it
+  # (missing, malformed or another commit's).
   # Not a required check of its own (D24 (a), not (c)): `api` requires it.
   eval-gate:
     name: api eval gate (thresholds, datasets)
     runs-on: ubuntu-24.04
-    # Git and two standard-library scripts, no database: about a minute with uv's cache; 10 stops
-    # a hang.
+    # Git and three standard-library scripts, no database: about a minute with uv's cache; 10 stops
+    # a hang. It holds the eval gate's two child caps (120 s + 300 s, scripts/eval_gate.py) plus
+    # setup; tests/test_eval_gate.py pins that sum against this number.
     timeout-minutes: 10
     defaults:
       run:
@@ -105,8 +109,9 @@ jobs:
       # and no verdict still fails (zara B1). The gate itself requires the thresholds gate's
       # exact `thresholds gate: holds` the same way, and writes the verdict file last; this step
       # also requires that line in the output, so the child's literal is held here too and not
-      # only inside eval_gate.py. `-I`: no PYTHON* variables, user site or script folder on the
-      # interpreter's path.
+      # only inside eval_gate.py, and the same for the re-score gate's exact line (M10 PR 3; its
+      # counts vary, so `grep -E` on the whole line). `-I`: no PYTHON* variables, user site or
+      # script folder on the interpreter's path.
       - name: Eval gate (no loosening against the base, dataset state)
         env:
           EVENT: ${{ github.event_name }}
@@ -139,6 +144,7 @@ jobs:
           uv run python -I scripts/eval_gate.py run --base "$BASE" --verdict "$RUNNER_TEMP/eval-gate/verdict.json" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/eval-gate.txt"
           cat "$RUNNER_TEMP/eval-gate.txt"
           grep -qx 'thresholds gate: holds' "$RUNNER_TEMP/eval-gate.txt"
+          grep -qxE 'rescore gate: holds \([0-9]+ committed live runs re-scored, [0-9]+ stale\)' "$RUNNER_TEMP/eval-gate.txt"
           tail -n 1 "$RUNNER_TEMP/eval-gate.txt" | grep -qx 'eval gate: holds'
       # Only after a holding gate (no `if:` here), so a refused run uploads nothing and `api`
       # fails on the missing verdict too. The repository is public: anyone signed in to GitHub

@@ -610,6 +610,44 @@ def test_a_decision_is_dated_signed_and_names_its_subjects(
     assert any(p.startswith("decision d-2026-12-10-test:") and why in p for p in found), found
 
 
+RUN_STAMP: Final = "20261211T090000Z"
+
+
+@pytest.mark.parametrize(
+    ("subject", "holds"),
+    [
+        pytest.param(f"run:support_qa/v0.1/{RUN_STAMP}-live-dev", True, id="support_qa"),
+        pytest.param(f"run:conversations/v0.1/{RUN_STAMP}-live-paws-and-co", True, id="convo"),
+        pytest.param(f"run:intents/v0.1/{RUN_STAMP}-live-embed", True, id="embed"),
+        pytest.param(f"run:gateway_smoke/v0.1/{RUN_STAMP}-live", True, id="smoke"),
+        pytest.param(f"run:support_qa/v0.1/{RUN_STAMP}-live-dev/", False, id="trailing-slash"),
+        pytest.param(f"run:support_qa/v0.1/{RUN_STAMP}-live-dev/run.json", False, id="a-file"),
+        pytest.param(f"run:support_qa/../{RUN_STAMP}-live-dev", False, id="dot-dot"),
+        pytest.param(f"run:support_qa/0.1/{RUN_STAMP}-live-dev", False, id="no-v"),
+        pytest.param(f"run:widgets/v0.1/{RUN_STAMP}-live-dev", False, id="unknown-dataset"),
+        pytest.param(f"run:tmp/v0.1/{RUN_STAMP}-live-dev", False, id="tmp"),
+        pytest.param("run:support_qa/v0.1/live-dev", False, id="no-stamp"),
+        pytest.param(f"run:support_qa/v0.1/{RUN_STAMP}-Live-Dev", False, id="upper-case"),
+        pytest.param(f"run:support_qa/v0.1/{RUN_STAMP}-live dev", False, id="space"),
+        pytest.param("entry:leaks.canary", True, id="not-a-run-subject"),
+        pytest.param("run:", False, id="empty"),
+    ],
+)
+def test_a_run_subject_names_one_run_folder(subject: str, holds: bool) -> None:
+    """M10 PR 3, S4: `run:<dataset>/<version>/<UTC stamp>-<tag>` exactly, a dataset with run
+    folders and a safe folder name; whether the run exists is the re-score gate's check."""
+    doc = shipped()
+    doc["decisions"].append(decision(subject))
+    found = [p for p in problems(with_doc(doc), None) if p.startswith("decision d-2026-12-10")]
+    assert (found == []) is holds, found
+    if not holds:
+        assert found == [
+            "decision d-2026-12-10-test: a run: subject is"
+            " run:<dataset>/<version>/<UTC stamp>-<tag>, with a dataset that has committed run"
+            " folders"
+        ]
+
+
 def test_a_ratchet_needs_gate_output_as_its_source() -> None:
     doc = shipped()
     entry(doc, "ratchet.canary.passed")["source"] = {"type": "proposal", "ref": "noah"}
@@ -1425,6 +1463,8 @@ GATE_PATHS: Final = [
     "apps/api/scripts/eval_gate.py",
     "apps/api/tests/test_eval_gate.py",
     "apps/api/tests/test_shard_gate.py",
+    "apps/api/scripts/rescore_gate.py",
+    "apps/api/tests/test_rescore_gate.py",
     ".github/workflows/ci.yml",
     "apps/api/tests/canary/read_paths.py",
     "apps/api/tests/redteam/__init__.py",
@@ -1436,7 +1476,7 @@ GATE_PATHS: Final = [
 
 def test_the_gate_file_list_is_pinned() -> None:
     assert [*GATE_FILES, CANARY_DIR, *GATE_DIRS] == [
-        *GATE_PATHS[:15],
+        *GATE_PATHS[:17],
         "apps/api/tests/canary/",
         "apps/api/tests/redteam/",
         "apps/api/tests/parity/",
@@ -1507,9 +1547,18 @@ def verdict_tail(command: str, written: str, holds: str = HOLDS) -> list[str]:
 CHILD_LITERAL: Final = f"grep -qx '{HOLDS}' \"$RUNNER_TEMP/eval-gate.txt\""
 """The eval gate step also requires the thresholds gate's own verdict line in its output, so
 ci.yml holds that literal independently of eval_gate.py (sofia N1, M10 PR 2)."""
+RESCORE_HOLDS: Final = "rescore gate: holds (0 committed live runs re-scored, 0 stale)"
+"""A re-score gate verdict line (M10 PR 3); any counts hold."""
+RESCORE_LITERAL: Final = (
+    "grep -qxE 'rescore gate: holds \\([0-9]+ committed live runs re-scored, [0-9]+ stale\\)'"
+    ' "$RUNNER_TEMP/eval-gate.txt"'
+)
+"""The eval gate step also requires the re-score gate's own verdict line, a whole-line pattern
+because its counts vary (M10 PR 3), as it requires the thresholds gate's (sofia N1)."""
 LOOSENING_TAIL: Final = [
     *verdict_tail(LOOSENING_COMMAND, "eval-gate.txt", EVAL_HOLDS)[:2],
     CHILD_LITERAL,
+    RESCORE_LITERAL,
     verdict_tail(LOOSENING_COMMAND, "eval-gate.txt", EVAL_HOLDS)[2],
 ]
 RATCHET_LINES: Final = verdict_tail(RATCHET_COMMAND, "thresholds-ratchets.txt")
@@ -1621,7 +1670,7 @@ def loosening_wiring(workflow: str) -> list[str]:
         problems.append("loosening: the event's values do not come in through env")
     if "${{" in script:
         problems.append("loosening: an expression inside `run:` (pass it through env)")
-    if script.rstrip("\n").split("\n")[-4:] != LOOSENING_TAIL:
+    if script.rstrip("\n").split("\n")[-len(LOOSENING_TAIL) :] != LOOSENING_TAIL:
         problems.append("loosening: the step does not end with the gate's exact verdict, as pinned")
     if BASE_REF_CHECK not in script:
         problems.append("loosening: a pull request into another branch than main is not refused")
@@ -1717,6 +1766,11 @@ RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
         mutate("          " + CHILD_LITERAL + "\n", ""),
         mutate(CHILD_LITERAL, CHILD_LITERAL.replace("grep -qx", "grep -q")),
         mutate(CHILD_LITERAL, CHILD_LITERAL.replace(HOLDS, "thresholds gate")),
+        # M10 PR 3: the re-score gate's own verdict line, held in ci.yml as well
+        mutate("          " + RESCORE_LITERAL + "\n", ""),
+        mutate(RESCORE_LITERAL, RESCORE_LITERAL.replace("grep -qxE", "grep -qE")),
+        mutate(RESCORE_LITERAL, RESCORE_LITERAL.replace("grep -qxE", "grep -qx")),
+        mutate(RESCORE_LITERAL, RESCORE_LITERAL.replace(", [0-9]+ stale", ".*")),
         mutate(" python -I scripts/eval_gate.py run", " python scripts/eval_gate.py run"),  # N2
         mutate(LOOSENING_TAIL[0], LOOSENING_COMMAND + ' | tee "$RUNNER_TEMP/out.txt"'),
         mutate("          persist-credentials: false\n", ""),
@@ -2032,14 +2086,35 @@ def verdicts(holds: str, before: str = "") -> list[Any]:
 
 
 VERDICTS: Final = verdicts(HOLDS)
-EVAL_HOLDING: Final = f"{HOLDS}\n{EVAL_HOLDS}\n"
-"""The eval gate's stdout when it holds: the child's verdict line, then its own last."""
+EVAL_HOLDING: Final = f"{HOLDS}\n{RESCORE_HOLDS}\n{EVAL_HOLDS}\n"
+"""The eval gate's stdout when it holds: each child's verdict line, then its own last."""
 EVAL_VERDICTS: Final = [
-    *verdicts(EVAL_HOLDS, before=f"{HOLDS}\n"),
-    # sofia N1: the eval gate's own line alone is not enough; the child's must be there too
+    *verdicts(EVAL_HOLDS, before=f"{HOLDS}\n{RESCORE_HOLDS}\n"),
+    # sofia N1: the eval gate's own line alone is not enough; each child's must be there too
     pytest.param(f"{EVAL_HOLDS}\n", 1, id="no-child-verdict"),
-    pytest.param(f" {HOLDS}\n{EVAL_HOLDS}\n", 1, id="child-verdict-not-exact"),
-    pytest.param(f"{HOLDS}s\n{EVAL_HOLDS}\n", 1, id="child-verdict-prefix"),
+    pytest.param(f" {HOLDS}\n{RESCORE_HOLDS}\n{EVAL_HOLDS}\n", 1, id="child-verdict-not-exact"),
+    pytest.param(f"{HOLDS}s\n{RESCORE_HOLDS}\n{EVAL_HOLDS}\n", 1, id="child-verdict-prefix"),
+    # M10 PR 3: the re-score gate's line, exact and whole, with any counts
+    pytest.param(f"{HOLDS}\n{EVAL_HOLDS}\n", 1, id="no-rescore-verdict"),
+    pytest.param(f"{HOLDS}\n {RESCORE_HOLDS}\n{EVAL_HOLDS}\n", 1, id="rescore-not-exact"),
+    pytest.param(
+        f"{HOLDS}\nrescore gate: holds (2 committed live runs re-scored)\n{EVAL_HOLDS}\n",
+        1,
+        id="rescore-no-stale-count",
+    ),
+    pytest.param(
+        f"{HOLDS}\nrescore gate: REFUSED (1 problems)\n{EVAL_HOLDS}\n", 1, id="rescore-refused"
+    ),
+    pytest.param(
+        f"{HOLDS}\nrescore gate: holds (12 committed live runs re-scored, 3 stale)\n{EVAL_HOLDS}\n",
+        0,
+        id="rescore-other-counts",
+    ),
+    pytest.param(
+        f"{HOLDS}\nrescore gate: holds (0 committed live runs, 0 stale)\n{EVAL_HOLDS}\n",
+        1,
+        id="rescore-old-wording",
+    ),
 ]
 
 

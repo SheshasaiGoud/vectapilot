@@ -761,8 +761,62 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   (PR 4).
 - Touches no fenced module: it calls the `summarize` commands as they are. Positive control: a
   fixture run folder; negative control: a mutated stored value fails. Today the gate prints "0
-  committed live runs".
+  committed live runs re-scored".
 - **Window:** may merge.
+- **Built (noah, 2026-12-11; proposals where marked, for shesha's review):**
+  `apps/api/scripts/rescore_gate.py`, standalone like the other gate scripts, run by
+  `scripts/eval_gate.py` as a second child process (its step 3) in the `api eval gate` job, off
+  the shards' critical path. The verdict schema moves to `/2` with a `rescore_gate` field
+  (exit code and last line), which `verify` requires (exit 0, the exact line); ci.yml also
+  requires the line, `rescore gate: holds (<n> committed live runs re-scored, <k> stale)`, as
+  it does the thresholds gate's. Discovery reads HEAD's tree under `evals/reports/` and refuses anything it
+  does not recognise (a committed `tmp/` file, a dry or unknown folder name, an unknown file
+  name, a deeper path); run folders are found by name, never from the ledgers (a dev run has no
+  ledger line; the ledgers' run discipline is PR 4's). Each run folder's inputs are copied from
+  HEAD's blobs into the git-ignored `evals/reports/tmp/`, the harness's own `summarize` runs
+  there with no DSN, no key and a closed proxy, and its output is discarded; the copy sets are
+  literal and pinned, never a file with model or customer text. No `summarize` needs a database
+  or the network. Not re-scored, by name [proposal]: intents' `-live-embed` and `-local-model`
+  folders (inputs, no summary) and gateway_smoke's `-live` folders (M1's CLI has no
+  `summarize`); a folder with only `recorded-spend.json`. Staleness reasons are codes:
+  `no_path_map_entry`, `uncommitted_changes_at_run`, `no_run_commit`, `run_commit_unknown`,
+  `run_commit_not_reachable`, `mapped_paths_changed:<n>`.
+- **sofia's review (2026-12-11), applied:** a folder without `run.json` is listed as not
+  re-scored only when `recorded-spend.json` is its one file (B1); no test pins today's count of
+  0 runs (S1; "0 today" is said in the PR text only); intents' `summarize` gets the run's own
+  `--dataset evals/datasets/intents/<version>` (S2); the eval gate's child caps are 120 s
+  (thresholds) and 300 s (re-score), and a test holds their sum plus 3 minutes of setup inside
+  the job's 10 (S3); `-I -B` children in their own process group, killed whole at the cap, the
+  copy removed in `finally` (N1, N6); only `run.json`, the inputs and the summaries are ever
+  read as blobs (N2); `evals/reports` in HEAD must be a folder or absent (N3); the line counts
+  runs re-scored, never a folder listed as not re-scored (N4).
+- **Decided 2026-12-11 (shesha): committed run records are immutable** (the review's S4, as
+  recommended). A committed live run folder's record, its `run.json` and raw result file
+  (`results.jsonl`; `outcomes.jsonl` for conversations), is never modified, renamed or removed
+  after the commit that added it. Labels and `summary.*` may change (re-labelling and
+  re-summarizing stay allowed). A folder named for a split must hold a `run.json` with that
+  `split`. The only way out is a dated decision by shesha in `evals/thresholds.json`'s
+  `decisions`, subject `run:<dataset>/<version>/<folder>`, added in the same change, under PR 1's
+  rules (the thresholds gate validates the date, the decider and the append-only list). Built
+  as the re-score gate's step 4: full history (`git log --no-renames` under `evals/reports/`,
+  each commit's own diff, a rename read as a removal) plus each record blob at HEAD against the
+  blob its adding commit wrote (a change made while resolving a merge); the eval gate passes its
+  own `--base`, so a record changed in this change needs a decision this change adds. Fails
+  closed: a shallow history cannot run (exit 2), and a record path no commit adds is a problem.
+- **Settled 2026-12-11 (as noah recommended):** the run records also cover intents'
+  `-live-embed` folders (`run.json`, `embeddings.jsonl`) and gateway_smoke's `-live` folders
+  (`calls_made.jsonl` and both summaries, which nothing re-derives), compared by blob id and
+  never read (Q2); `thresholds_gate.py` refuses a `run:` subject that is not exactly
+  `run:<dataset>/<version>/<UTC stamp>-<tag>` with a dataset that has run folders, and leaves
+  whether the run exists to the re-score gate, since a decision may name a folder its change
+  renames or removes (Q3); a summarize grandchild of a re-score gate killed at the eval gate's
+  cap is left as is (Q4).
+- **Settled (2026-12-11, as sofia and noah recommended):** gateway_smoke's `-live` folders stay
+  listed as not re-scored; red-team's file list stays strict; a run with uncommitted changes
+  stays stale.
+- **Runbook line (shesha's live runs):** commit the run folder before the next live run; never
+  rebase a branch after a live run (a rebased run commit is not reachable from HEAD, so the
+  run reads stale for good).
 
 ## PR 4 — `m10/release-check` (noah; sofia calls it from the deploy) · M · after PR 3 · [D21, D23]
 - `python -m vectapilot_api.evalgate release --level demo|pilot`: reads the ledgers, the
@@ -808,6 +862,9 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   so nothing new lands under `evals/datasets/`). The release check verifies the hash.
 - Shown on PRs as information; a step inside the deploy workflow (PR 14).
 - Refuses to run if a provider key is present in its environment [proposal]. Uses H1 and H2.
+- Blocks on a leak exit (sofia N5): PR 3 accepts a re-scored run whose `summarize` exits 4 (a
+  leak recorded: tooleval, extracteval, convoeval), or convoeval's 3 (a red flag answered), since
+  the summary is still reproduced byte for byte; `pilot` reads those exits and blocks on them.
 - **Window:** a new package outside the fenced paths; may merge.
 
 ## H1 and H2 — `[HAND-WRITE]` (D33 (a), decided 2026-12-09)
