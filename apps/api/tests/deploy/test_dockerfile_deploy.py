@@ -179,6 +179,17 @@ def test_dependencies_come_from_the_lock_without_dev_tools(
     assert all("--locked" in sync and "--no-dev" in sync for sync in syncs)
 
 
+def test_the_build_stage_drops_uvs_world_writable_lock_after_the_last_sync(
+    deploy: dict[str, list[tuple[str, str]]],
+) -> None:
+    # uv creates `.venv/.lock` with mode 0666; copied into the runtime it would be writable by
+    # `app` (the first CI run of the image check refused exactly that).
+    build = [arguments for _, arguments in deploy["build"]]
+    last_sync = max(i for i, arguments in enumerate(build) if "uv sync" in arguments)
+    removals = [i for i, arguments in enumerate(build) if arguments == "rm -f /app/.venv/.lock"]
+    assert removals and min(removals) > last_sync
+
+
 def test_the_web_stage_installs_from_the_lock_and_builds_the_product_pages(
     deploy: dict[str, list[tuple[str, str]]],
 ) -> None:

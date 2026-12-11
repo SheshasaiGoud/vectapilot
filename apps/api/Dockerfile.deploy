@@ -42,6 +42,9 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 COPY apps/api/src ./src
 RUN --mount=type=cache,target=/root/.cache/uv \
     uv sync --locked --no-dev --no-editable
+# uv leaves an empty `.venv/.lock` with mode 0666 (its own lock while it changes the venv). The
+# runtime has no uv, and a file `app` can write fails the image check, so it stays here.
+RUN rm -f /app/.venv/.lock
 
 # ── Build stage 2: the product pages (`npm run build:ui` → out-ui/), Node 24 as .nvmrc ────────
 # Only out-ui/ leaves this stage: node_modules, the sources and the team site never reach the
