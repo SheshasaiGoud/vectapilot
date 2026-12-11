@@ -12,7 +12,7 @@ LOCAL_OWNER_URL := postgresql+asyncpg://vectapilot:$${POSTGRES_PASSWORD:-vectapi
 LOCAL_REDIS_URL := redis://127.0.0.1:6379/0
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
+.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check thresholds-check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
 
 help: ## List the available commands
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-17s %s\n", $$1, $$2}'
@@ -65,7 +65,21 @@ test-integration: up ## API tests including real Postgres + Redis (starts the st
 mcp-lock: ## Re-lock the MCP server after apps/api's dependencies change (reads PyPI)
 	$(MCP) uv lock && uv run pytest -p no:cacheprovider tests/test_lock.py
 
-check: lint typecheck coverage ## Everything CI checks, locally
+# thresholds-check runs before coverage: a few seconds, so a loosening shows up before the
+# long test run. The ratchets need the integration suite's canary and red-team gates, so they
+# run in CI only (the `api (lint, types, tests)` job).
+check: lint typecheck thresholds-check coverage ## Everything CI checks, locally
+
+# The eval gate (M10 PR 2), as CI runs it: the thresholds file (evals/thresholds.json, M10 PR 1,
+# R9) validated, then it and the gate scripts' constants compared with THRESHOLDS_BASE (default:
+# your local `main`, so update it first; CI compares with the base branch's tip instead), by
+# scripts/thresholds_gate.py as a child process; and each dataset version's stage checked against
+# its freeze.json. A loosening needs a dated decision entry added in the same change. Git only: no
+# services, no model, no network (a few seconds); it writes only its verdict, into the git-ignored
+# evals/reports/tmp/eval-gate/. In CI in the `api eval gate (thresholds, datasets)` job.
+THRESHOLDS_BASE ?= main
+thresholds-check: ## The eval gate: validate evals/thresholds.json, refuse a loosening against THRESHOLDS_BASE (main), check dataset stages
+	$(API) uv run python -I scripts/eval_gate.py run --base $(THRESHOLDS_BASE) --verdict $(CURDIR)/evals/reports/tmp/eval-gate/verdict.json
 
 # ── MCP server (M5, packages/mcp_server: its own uv project and lock, ADR 0016 decision 8) ──
 mcp-check: ## MCP server: format check, lint, strict types and the tests that need no services

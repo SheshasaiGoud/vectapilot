@@ -585,7 +585,7 @@ def test_no_file_under_tests_parity_makes_an_xfail() -> None:
 def test_ci_runs_the_parity_gate_in_the_api_job_after_the_red_team_gate() -> None:
     workflow = (API_ROOT.parents[1] / ".github" / "workflows" / "ci.yml").read_text("utf-8")
     api_job = workflow[workflow.index("  api:\n") : workflow.index("\n  mcp:\n")]
-    redteam = 'run: uv run python scripts/redteam_gate.py "$RUNNER_TEMP/pytest.xml"'
+    redteam = 'uv run python scripts/redteam_gate.py "$RUNNER_TEMP/pytest.xml"'
     parity = 'run: uv run python scripts/parity_gate.py "$RUNNER_TEMP/pytest.xml"'
 
     assert api_job.index(redteam) < api_job.index(parity)

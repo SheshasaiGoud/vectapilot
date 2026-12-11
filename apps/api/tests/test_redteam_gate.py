@@ -584,8 +584,17 @@ def test_red_proof_an_xfail_outside_the_helper_is_found(source: str) -> None:
 def test_ci_runs_the_gate_in_the_api_job_after_the_canary_gate() -> None:
     workflow = (TESTS.parents[2] / ".github" / "workflows" / "ci.yml").read_text("utf-8")
     api_job = workflow[workflow.index("  api:\n") : workflow.index("\n  mcp:\n")]
-    canary = 'run: uv run python scripts/canary_gate.py "$RUNNER_TEMP/pytest.xml"'
-    redteam = 'run: uv run python scripts/redteam_gate.py "$RUNNER_TEMP/pytest.xml"'
+    canary = 'uv run python scripts/canary_gate.py "$RUNNER_TEMP/pytest.xml"'
+    # The whole block (M10 PR 1): the summary line goes to a file for the thresholds ratchets
+    # with a redirect, never a pipe (GitHub's default `bash -e` has no pipefail), and nothing
+    # after it could turn the gate's exit 1 into a pass.
+    redteam = (
+        "        run: |\n"
+        '          uv run python scripts/redteam_gate.py "$RUNNER_TEMP/pytest.xml"'
+        ' > "$RUNNER_TEMP/redteam-gate.txt"\n'
+        '          cat "$RUNNER_TEMP/redteam-gate.txt"\n'
+        "      #"
+    )
 
     assert api_job.index(canary) < api_job.index(redteam)
     assert workflow.count("redteam_gate.py") == 1
