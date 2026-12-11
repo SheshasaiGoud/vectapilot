@@ -63,9 +63,11 @@ live runs are not done keeps a `pending` note (it shows "Code done", never "Done
 Feature branch → pull request → CI (`api (lint, types, tests)`, `api image (docker build)`,
 `web (lint, build)` and `mcp (lint, types, tests)`, required since 2026-11-11) must pass → the human reviews and merges. `main` is branch-protected; never push to it directly.
 `[HAND-WRITE]` work happens on the human's own branch and PR.
-Since 2026-12-09 `api (lint, types, tests)` is a final job over `api (lint, types)` and 4 test
-shards (`api tests (shard k)`, ADR 0022): it fails unless all succeeded, then runs the shard gate,
-the canary, red-team and parity gates and the coverage gate on their combined reports.
+Since 2026-12-09 `api (lint, types, tests)` is a final job over `api (lint, types)`, 4 test
+shards (`api tests (shard k)`, ADR 0022) and, since M10 PR 2, `api eval gate (thresholds,
+datasets)`: it fails unless all succeeded and the eval gate's verdict is its own commit's and
+holds, then runs the shard gate, the canary, red-team and parity gates, the thresholds ratchets
+and the coverage gate on their combined reports.
 Automatic CI fixes are **disabled** (the human's choice): when CI fails, read the log, explain the
 cause, and propose the fix.
 
@@ -81,12 +83,19 @@ From the repository root (`make` lists everything):
 - `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1: validate `evals/thresholds.json`
   (fractions and counts only, a source on every entry, tier 1 `no_baseline` until a ledgered,
   frozen live test run; §6's hard values fixed in the script) and refuse a loosening of it or of
-  the gate constants (read as literals, never imported) against the base (default `main`) without
-  a dated decision by shesha added in the same change (`scripts/thresholds_gate.py`; exit 0 holds
-  · 1 refused · 2 cannot run). Git only, no services; part of `make check`. In CI the loosening
-  check is the last step of `api (lint, types)` (a PR's base is the merge commit's parent 1 and
-  must be `main`), and the ratchets run in `api (lint, types, tests)` on the canary and red-team
-  gates' lines; both steps require the final line `thresholds gate: holds`
+  the gate constants (read as literals, never imported), or a re-freeze, un-freeze or removal of a
+  dataset version frozen at the base (shesha, 2026-12-11), against the base (default `main`) without
+  a dated decision by shesha added in the same change (`scripts/thresholds_gate.py`, run by
+  `scripts/eval_gate.py`, which also checks each dataset version's stage against its
+  `freeze.json` and writes its verdict into the git-ignored `evals/reports/tmp/eval-gate/`; exit
+  0 holds · 1 refused · 2 cannot run). Git only, no services; part of `make check`. In CI the
+  loosening check runs in the services-free `api eval gate (thresholds, datasets)` job beside the
+  shards (M10 PR 2: `scripts/eval_gate.py run`, the thresholds gate as a child process; a PR's
+  base is the merge commit's parent 1 and must be `main`), which also checks each dataset
+  version's stage against its `freeze.json` and uploads a verdict that `api (lint, types, tests)`
+  verifies for its own commit; the ratchets run in `api (lint, types, tests)` on the canary and
+  red-team gates' lines. Each step requires its exact final line (`eval gate: holds`, `eval gate:
+  verdict holds for <sha>`, `thresholds gate: holds`)
 - `make coverage` — tests under coverage, then the gateway gate (combined and branch-only ≥ 95 %, ADR 0006)
 - `make tool-check` · `make tool-dry-run` — M5 tool-call eval (`python -m vectapilot_api.tooleval
   check|report|freeze|run|summarize|label-sheet`; `run --live` is shesha's alone)

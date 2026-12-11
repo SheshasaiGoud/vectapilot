@@ -70,14 +70,16 @@ mcp-lock: ## Re-lock the MCP server after apps/api's dependencies change (reads 
 # run in CI only (the `api (lint, types, tests)` job).
 check: lint typecheck thresholds-check coverage ## Everything CI checks, locally
 
-# The thresholds file (evals/thresholds.json, M10 PR 1, R9): validate it, then compare it and the
-# gate scripts' constants with THRESHOLDS_BASE (default: your local `main`, so update it first;
-# CI compares with the base branch's tip instead). A loosening needs a dated decision entry added
-# in the same change. Git only: no services, no model, no network, writes nothing (about 3 s).
-# In CI as the last step of `api (lint, types)`.
+# The eval gate (M10 PR 2), as CI runs it: the thresholds file (evals/thresholds.json, M10 PR 1,
+# R9) validated, then it and the gate scripts' constants compared with THRESHOLDS_BASE (default:
+# your local `main`, so update it first; CI compares with the base branch's tip instead), by
+# scripts/thresholds_gate.py as a child process; and each dataset version's stage checked against
+# its freeze.json. A loosening needs a dated decision entry added in the same change. Git only: no
+# services, no model, no network (a few seconds); it writes only its verdict, into the git-ignored
+# evals/reports/tmp/eval-gate/. In CI in the `api eval gate (thresholds, datasets)` job.
 THRESHOLDS_BASE ?= main
-thresholds-check: ## Validate evals/thresholds.json and refuse a loosening against THRESHOLDS_BASE (main)
-	$(API) uv run python scripts/thresholds_gate.py --base $(THRESHOLDS_BASE)
+thresholds-check: ## The eval gate: validate evals/thresholds.json, refuse a loosening against THRESHOLDS_BASE (main), check dataset stages
+	$(API) uv run python -I scripts/eval_gate.py run --base $(THRESHOLDS_BASE) --verdict $(CURDIR)/evals/reports/tmp/eval-gate/verdict.json
 
 # ── MCP server (M5, packages/mcp_server: its own uv project and lock, ADR 0016 decision 8) ──
 mcp-check: ## MCP server: format check, lint, strict types and the tests that need no services

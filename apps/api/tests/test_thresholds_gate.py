@@ -51,6 +51,7 @@ from scripts.thresholds_gate import (
 )
 
 REPO: Final = WorkTree(REPO_ROOT)
+DATASETS_FOLDER: Final = "evals/datasets/"
 MAIN_COMMIT: Final = "c8ec176316362bf44347eb697bec37c9a25031cc"
 MAIN_CI_RUN: Final = "48483793394"
 CANARY_LINE: Final = (
@@ -736,19 +737,68 @@ HOSTILE: Final = {
 """Code at the top of a head gate script that would end an importing check green (zara B1)."""
 
 
-@pytest.fixture(scope="module")
-def repo_copy(tmp_path_factory: pytest.TempPathFactory) -> Path:
-    """This working tree's files (tracked and untracked, not ignored: no .env) in a fresh
-    repository with one commit, so the real script can run as `__main__` against `--base HEAD`
-    with a head file changed (as zara's attack.sh does)."""
-    root = tmp_path_factory.mktemp("thresholds-copy")
+COPIED_DATASET_FILES: Final = frozenset({"manifest.json", "freeze.json"})
+"""Under `evals/datasets/<name>/<version>/`, the files the gates read: the manifest (its
+`dataset`, `version`, `stage`, `businesses`, `corpus` and `fixture_businesses` fields) and
+`freeze.json` (its bytes, for the hash)."""
+COPIED_REDTEAM_GATES: Final = "gates.json"
+"""Also `evals/datasets/redteam/<version>/gates.json`: the thresholds gate reads its
+`max_over_escalated` (a gate constant, `constants()`) and lists it under gate files changed. It
+holds that count and per-case-id labels, no case text."""
+
+
+def copied(name: str) -> bool:
+    """Whether a repository copy takes this path (M10 PR 2, sofia N5): no held-out file, no
+    case, row, document, gold value or writers' brief, ever lands in pytest's temporary folder,
+    whoever owns the fixture. Every path outside `evals/datasets/` is copied."""
+    if not name.startswith(DATASETS_FOLDER):
+        return True
+    parts = name[len(DATASETS_FOLDER) :].split("/")
+    if len(parts) != 3:
+        return False  # a deeper file (red-team fixtures) or a stray one: no gate reads it
+    return parts[2] in COPIED_DATASET_FILES or (
+        parts[0] == "redteam" and parts[2] == COPIED_REDTEAM_GATES
+    )
+
+
+def listed_files() -> list[str]:
+    """This working tree's files (tracked and untracked, not ignored: no .env)."""
     listed = subprocess.run(
         ["git", "ls-files", "-co", "--exclude-standard", "-z"],  # noqa: S607
         cwd=REPO_ROOT,
         capture_output=True,
         check=True,
     ).stdout.decode()
-    for name in filter(None, listed.split("\0")):
+    return list(filter(None, listed.split("\0")))
+
+
+def assert_no_held_out(root: Path) -> None:
+    """A repository copy holds, under evals/datasets, only what `copied` allows, and every
+    version's manifest (the positive control: the gates have something to read)."""
+    found = sorted(
+        p.relative_to(root).as_posix() for p in (root / DATASETS_FOLDER).rglob("*") if p.is_file()
+    )
+    names = {Path(p).name for p in found}
+    # Literal, not read from COPIED_DATASET_FILES: widening that constant must fail here.
+    assert names <= {"manifest.json", "freeze.json", "gates.json"}, names
+    assert all(p.count("/") == 4 for p in found), found
+    assert [p for p in found if p.endswith("/gates.json")] == [
+        "evals/datasets/redteam/v0.1/gates.json"
+    ]
+    expected = [p for p in listed_files() if p.startswith(DATASETS_FOLDER) and copied(p)]
+    assert found == sorted(expected)
+    assert sum(p.endswith("/manifest.json") for p in found) == len(
+        list((REPO_ROOT / DATASETS_FOLDER).glob("*/*/manifest.json"))
+    )
+
+
+@pytest.fixture(scope="module")
+def repo_copy(tmp_path_factory: pytest.TempPathFactory) -> Path:
+    """This working tree's files, filtered by `copied` (no held-out dataset file, M10 PR 2), in a
+    fresh repository with one commit, so the real script can run as `__main__` against `--base
+    HEAD` with a head file changed (as zara's attack.sh does)."""
+    root = tmp_path_factory.mktemp("thresholds-copy")
+    for name in filter(copied, listed_files()):
         source = REPO_ROOT / name
         if source.is_file() and not source.is_symlink():
             (root / name).parent.mkdir(parents=True, exist_ok=True)
@@ -757,6 +807,12 @@ def repo_copy(tmp_path_factory: pytest.TempPathFactory) -> Path:
     _git(root, "add", "-A")
     _git(root, "commit", "-q", "-m", "base")
     return root
+
+
+def test_the_copy_holds_no_held_out_dataset_file(repo_copy: Path) -> None:
+    """Agents never copy held-out files, whoever owns the fixture: under evals/datasets only the
+    manifests, freeze.json and redteam's gates.json (M10 PR 2, sofia N5)."""
+    assert_no_held_out(repo_copy)
 
 
 def run_copy(root: Path, changes: Mapping[str, bytes]) -> subprocess.CompletedProcess[str]:
@@ -1366,6 +1422,9 @@ GATE_PATHS: Final = [
     "apps/api/scripts/junit_merge.py",
     "apps/api/scripts/coverage_inputs.py",
     "apps/api/tests/test_thresholds_gate.py",
+    "apps/api/scripts/eval_gate.py",
+    "apps/api/tests/test_eval_gate.py",
+    "apps/api/tests/test_shard_gate.py",
     ".github/workflows/ci.yml",
     "apps/api/tests/canary/read_paths.py",
     "apps/api/tests/redteam/__init__.py",
@@ -1377,7 +1436,7 @@ GATE_PATHS: Final = [
 
 def test_the_gate_file_list_is_pinned() -> None:
     assert [*GATE_FILES, CANARY_DIR, *GATE_DIRS] == [
-        *GATE_PATHS[:12],
+        *GATE_PATHS[:15],
         "apps/api/tests/canary/",
         "apps/api/tests/redteam/",
         "apps/api/tests/parity/",
@@ -1397,16 +1456,19 @@ def test_every_gate_file_is_listed_when_it_changes(path: str) -> None:
 
 # ── ci.yml: where the gate runs (M10 PR 1; wired by sofia-frontend) ────────────────────────
 #
-# Two halves. The loosening check runs in `api (lint, types)` with full history, comparing the
-# working tree with the base commit; the ratchets run in the required `api (lint, types, tests)`
-# job on the canary and red-team gates' summary lines, which exist only there. GitHub's default
-# `run` shell (no `shell:` key) is `bash -e {0}`, without pipefail (GitHub's workflow syntax
+# Two halves. The loosening check runs in the `eval-gate` job with full history, through
+# scripts/eval_gate.py (M10 PR 2; it was the last step of `api (lint, types)` in PR 1), comparing
+# the working tree with the base commit; the ratchets run in the required `api (lint, types,
+# tests)` job on the canary and red-team gates' summary lines, which exist only there. GitHub's
+# default `run` shell (no `shell:` key) is `bash -e {0}`, without pipefail (GitHub's workflow syntax
 # reference, read 2026-12-10). So a gate piped into `tee` would pass with tee's exit code. The
 # checkers below read ci.yml's text; the red proofs mutate it, and the step tests run the real
 # `run:` text under `bash -e` with a stub `uv` on PATH.
 
 WORKFLOW: Final = REPO_ROOT / ".github" / "workflows" / "ci.yml"
-LOOSENING_STEP: Final = "Thresholds gate (no loosening against the base)"
+LOOSENING_JOB: Final = "eval-gate"
+"""The job that runs the loosening check (M10 PR 2, D24 (a)), and no other job does."""
+LOOSENING_STEP: Final = "Eval gate (no loosening against the base, dataset state)"
 RATCHET_STEP: Final = "Thresholds ratchets (canary and red-team counts)"
 LOOSENING_ENV: Final = (
     "        env:\n"
@@ -1416,28 +1478,40 @@ LOOSENING_ENV: Final = (
     "          BASE_REF: ${{ github.base_ref }}\n"
 )
 LOOSENING_COMMAND: Final = (
-    'uv run python scripts/thresholds_gate.py --base "$BASE" --summary "$GITHUB_STEP_SUMMARY"'
+    'uv run python -I scripts/eval_gate.py run --base "$BASE"'
+    ' --verdict "$RUNNER_TEMP/eval-gate/verdict.json" --summary "$GITHUB_STEP_SUMMARY"'
 )
+"""The eval gate runs the thresholds gate with `--base` as a child process (M10 PR 2)."""
 RATCHET_COMMAND: Final = (
     "uv run python scripts/thresholds_gate.py --require-ratchets"
     ' --gate-output "$RUNNER_TEMP/canary-gate.txt" --gate-output "$RUNNER_TEMP/redteam-gate.txt"'
     ' --summary "$GITHUB_STEP_SUMMARY"'
 )
 HOLDS: Final = "thresholds gate: holds"
-"""The gate's last line when the file holds; both steps require it exactly (zara B1)."""
+"""The gate's last line when the file holds; the ratchet step and the eval gate require it
+exactly (zara B1)."""
+EVAL_HOLDS: Final = "eval gate: holds"
+"""The eval gate's last line when it holds; the loosening step requires it exactly."""
 
 
-def verdict_tail(command: str, written: str) -> list[str]:
+def verdict_tail(command: str, written: str, holds: str = HOLDS) -> list[str]:
     """A thresholds step's last three lines: the gate into a file with a redirect, the file to
-    the log, and a pass only when its last line is exactly `HOLDS` (an early exit 0 fails)."""
+    the log, and a pass only when its last line is exactly `holds` (an early exit 0 fails)."""
     return [
         f'{command} > "$RUNNER_TEMP/{written}"',
         f'cat "$RUNNER_TEMP/{written}"',
-        f"tail -n 1 \"$RUNNER_TEMP/{written}\" | grep -qx '{HOLDS}'",
+        f"tail -n 1 \"$RUNNER_TEMP/{written}\" | grep -qx '{holds}'",
     ]
 
 
-LOOSENING_TAIL: Final = verdict_tail(LOOSENING_COMMAND, "thresholds-loosening.txt")
+CHILD_LITERAL: Final = f"grep -qx '{HOLDS}' \"$RUNNER_TEMP/eval-gate.txt\""
+"""The eval gate step also requires the thresholds gate's own verdict line in its output, so
+ci.yml holds that literal independently of eval_gate.py (sofia N1, M10 PR 2)."""
+LOOSENING_TAIL: Final = [
+    *verdict_tail(LOOSENING_COMMAND, "eval-gate.txt", EVAL_HOLDS)[:2],
+    CHILD_LITERAL,
+    verdict_tail(LOOSENING_COMMAND, "eval-gate.txt", EVAL_HOLDS)[2],
+]
 RATCHET_LINES: Final = verdict_tail(RATCHET_COMMAND, "thresholds-ratchets.txt")
 RATCHET_SCRIPT: Final = "\n".join(RATCHET_LINES) + "\n"
 BASE_REF_CHECK: Final = 'if [ "$BASE_REF" != main ]; then'
@@ -1517,32 +1591,37 @@ def hiding(name: str, step: str) -> list[str]:
 
 
 def loosening_wiring(workflow: str) -> list[str]:
-    """The loosening check: in `api-lint` only, after a full-history checkout and `uv sync`, the
-    event's values through env, and the gate the step's last command."""
+    """The loosening check: in the eval gate job only, after a full-history checkout and `uv
+    sync`, the event's values through env, and the gate the step's last command."""
     problems: list[str] = []
-    for name in ("api-tests", "api", "mcp"):
-        if "thresholds_gate.py --base" in job_text(workflow, name):
-            problems.append(f"{name}: the loosening check belongs to api-lint")
-    lint = steps_of(workflow, "api-lint")
+    for name in ("api-lint", "api-tests", "api", "mcp", LOOSENING_JOB):
+        text = job_text(workflow, name)
+        if "thresholds_gate.py --base" in text:
+            problems.append(f"{name}: the thresholds gate's --base runs only inside eval_gate.py")
+        if name != LOOSENING_JOB and "eval_gate.py run" in text:
+            problems.append(f"{name}: the loosening check belongs to {LOOSENING_JOB}")
+    lint = steps_of(workflow, LOOSENING_JOB)
     names = list(lint)
     if LOOSENING_STEP not in lint:
-        return [*problems, "api-lint: no loosening step"]
+        return [*problems, f"{LOOSENING_JOB}: no loosening step"]
     step = lint[LOOSENING_STEP]
     script = run_script(step)
     checkout = next((n for n in names if n.startswith("actions/checkout@")), None)
     if checkout is None or "          fetch-depth: 0\n" not in lint[checkout]:
-        problems.append("api-lint: the checkout has no full history (fetch-depth: 0)")
+        problems.append(f"{LOOSENING_JOB}: the checkout has no full history (fetch-depth: 0)")
     elif names.index(checkout) > names.index(LOOSENING_STEP):
-        problems.append("api-lint: the loosening step runs before the checkout")
+        problems.append(f"{LOOSENING_JOB}: the loosening step runs before the checkout")
     if checkout is not None and "          persist-credentials: false\n" not in lint[checkout]:
-        problems.append("api-lint: the full-history checkout keeps the token (persist-credentials)")
+        problems.append(
+            f"{LOOSENING_JOB}: the full-history checkout keeps the token (persist-credentials)"
+        )
     if "uv sync --locked" not in names[: names.index(LOOSENING_STEP)]:
-        problems.append("api-lint: the loosening step runs before `uv sync --locked`")
+        problems.append(f"{LOOSENING_JOB}: the loosening step runs before `uv sync --locked`")
     if LOOSENING_ENV not in step:
         problems.append("loosening: the event's values do not come in through env")
     if "${{" in script:
         problems.append("loosening: an expression inside `run:` (pass it through env)")
-    if script.rstrip("\n").split("\n")[-3:] != LOOSENING_TAIL:
+    if script.rstrip("\n").split("\n")[-4:] != LOOSENING_TAIL:
         problems.append("loosening: the step does not end with the gate's exact verdict, as pinned")
     if BASE_REF_CHECK not in script:
         problems.append("loosening: a pull request into another branch than main is not refused")
@@ -1588,15 +1667,17 @@ def workflow_text() -> str:
     return WORKFLOW.read_text(encoding="utf-8")
 
 
-def test_ci_runs_the_loosening_check_in_api_lint_with_full_history() -> None:
+def test_ci_runs_the_loosening_check_in_the_eval_gate_job_with_full_history() -> None:
     assert loosening_wiring(workflow_text()) == []
 
 
 def test_ci_runs_the_ratchets_after_both_gates_in_the_required_check() -> None:
     workflow = workflow_text()
     assert ratchet_wiring(workflow) == []
-    # These two steps run the gate, nowhere else in the workflow.
-    assert workflow.count("uv run python scripts/thresholds_gate.py") == 2
+    # The ratchet step runs the gate directly, the eval gate's step through eval_gate.py (one
+    # owner each, M10 PR 2): nowhere else in the workflow.
+    assert workflow.count("uv run python scripts/thresholds_gate.py") == 1
+    assert workflow.count("uv run python -I scripts/eval_gate.py run") == 1
 
 
 def test_the_step_reader_reads_ci_yml_s_three_run_forms() -> None:
@@ -1627,11 +1708,16 @@ RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
         mutate("        with:\n          fetch-depth: 0\n", ""),  # a depth-1 checkout
         mutate('--base "$BASE"', '--base "${{ github.event.before }}"'),  # inline expression
         mutate("          BEFORE: ${{ github.event.before }}\n", ""),
-        mutate(LOOSENING_TAIL[2] + "\n", LOOSENING_TAIL[2] + " || true\n"),
-        mutate(LOOSENING_TAIL[2] + "\n", LOOSENING_TAIL[2] + "\n          exit 0\n"),
-        mutate("          " + LOOSENING_TAIL[2] + "\n", ""),  # exit 0 with no verdict passes
-        mutate(LOOSENING_TAIL[2], LOOSENING_TAIL[2].replace("grep -qx", "grep -q")),
-        mutate(LOOSENING_TAIL[2], LOOSENING_TAIL[2].replace("tail -n 1", "cat")),
+        mutate(LOOSENING_TAIL[-1] + "\n", LOOSENING_TAIL[-1] + " || true\n"),
+        mutate(LOOSENING_TAIL[-1] + "\n", LOOSENING_TAIL[-1] + "\n          exit 0\n"),
+        mutate("          " + LOOSENING_TAIL[-1] + "\n", ""),  # exit 0 with no verdict passes
+        mutate(LOOSENING_TAIL[-1], LOOSENING_TAIL[-1].replace("grep -qx", "grep -q")),
+        mutate(LOOSENING_TAIL[-1], LOOSENING_TAIL[-1].replace("tail -n 1", "cat")),
+        # sofia N1: the child's own verdict line, held in ci.yml as well
+        mutate("          " + CHILD_LITERAL + "\n", ""),
+        mutate(CHILD_LITERAL, CHILD_LITERAL.replace("grep -qx", "grep -q")),
+        mutate(CHILD_LITERAL, CHILD_LITERAL.replace(HOLDS, "thresholds gate")),
+        mutate(" python -I scripts/eval_gate.py run", " python scripts/eval_gate.py run"),  # N2
         mutate(LOOSENING_TAIL[0], LOOSENING_COMMAND + ' | tee "$RUNNER_TEMP/out.txt"'),
         mutate("          persist-credentials: false\n", ""),
         mutate("          BASE_REF: ${{ github.base_ref }}\n", ""),
@@ -1646,7 +1732,7 @@ RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
         ),
         mutate(f'  "" | {ZEROS})\n', f"  {ZEROS})\n"),  # an empty base would skip the check
         mutate('[ "$(git rev-parse HEAD^2)" != "$PR_HEAD" ]', "false"),
-        mutate(LOOSENING_COMMAND + " >", "echo the gate was here >"),  # no gate in api-lint
+        mutate(LOOSENING_COMMAND + " >", "echo the gate was here >"),  # no gate in its job
         mutate(
             '        run: |\n          if [ "$EVENT"',
             '        run: |\n          exit 0\n          if [ "$EVENT"',
@@ -1655,6 +1741,19 @@ RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
         mutate(
             "        run: uv run python scripts/coverage_gate.py\n",
             "        run: uv run python scripts/thresholds_gate.py --base HEAD^1\n",
+        ),
+        # a second copy of the eval gate in the lint job (M10 PR 2: one owner)
+        mutate(
+            "      - run: uv run mypy\n\n  # The eval gate",
+            "      - run: uv run mypy\n"
+            "      - run: uv run python scripts/eval_gate.py run --base x\n\n  # The eval gate",
+        ),
+        # the thresholds gate with --base straight from the eval gate's job, outside eval_gate.py
+        mutate(
+            "      - run: uv sync --locked\n      # The thresholds file and the gate constants",
+            "      - run: uv sync --locked\n"
+            "      - run: uv run python scripts/thresholds_gate.py --base HEAD^1\n"
+            "      # The thresholds file and the gate constants",
         ),
     ],
 )
@@ -1833,12 +1932,12 @@ def github_merge(root: Path) -> tuple[str, str]:
 
 
 def loosening_script() -> str:
-    return run_script(steps_of(workflow_text(), "api-lint")[LOOSENING_STEP])
+    return run_script(steps_of(workflow_text(), LOOSENING_JOB)[LOOSENING_STEP])
 
 
 def holding(tmp_path: Path) -> dict[str, str]:
-    """A stub gate that exits 0 with the exact verdict line, as the real one does."""
-    return stub_uv(tmp_path, exit_code=0, stdout=f"{HOLDS}\n")
+    """A stub eval gate that exits 0 with the exact verdict line, as the real one does."""
+    return stub_uv(tmp_path, exit_code=0, stdout=EVAL_HOLDING)
 
 
 def test_a_pull_request_is_compared_with_its_merge_commit_s_first_parent(tmp_path: Path) -> None:
@@ -1909,7 +2008,7 @@ def test_red_proof_a_pull_request_checked_out_at_its_head_fails(tmp_path: Path) 
 @pytest.mark.parametrize("exit_code", [1, 2])
 def test_the_loosening_step_exits_with_the_gate(tmp_path: Path, exit_code: int) -> None:
     base, _ = github_merge(tmp_path / "repo")
-    env = stub_uv(tmp_path, exit_code=exit_code, stdout=f"{HOLDS}\n") | {
+    env = stub_uv(tmp_path, exit_code=exit_code, stdout=EVAL_HOLDING) | {
         "EVENT": "push",
         "BEFORE": base,
         "PR_HEAD": "",
@@ -1918,22 +2017,38 @@ def test_the_loosening_step_exits_with_the_gate(tmp_path: Path, exit_code: int) 
     assert run_step(loosening_script(), tmp_path / "repo", env).returncode == exit_code
 
 
-VERDICTS: Final = [
-    pytest.param("", 1, id="exit-0-silent"),  # SystemExit(0) or os._exit(0) before the verdict
-    pytest.param("thresholds gate: REFUSED (1 problems)\n", 1, id="refused-but-exit-0"),
-    pytest.param(f"{HOLDS}\nthresholds gate: one more line\n", 1, id="holds-not-last"),
-    pytest.param(f" {HOLDS}\n", 1, id="holds-not-exact"),
-    pytest.param(f"{HOLDS}s\n", 1, id="holds-prefix"),
-    pytest.param(f"::warning::thresholds gate: gate files changed: x\n{HOLDS}\n", 0, id="holds"),
+def verdicts(holds: str, before: str = "") -> list[Any]:
+    """A gate's stdout under `exit 0`, and the step's expected exit code: only `holds`, exactly
+    and last, passes. `before`: lines the step also requires earlier in the output."""
+    gate = holds.removesuffix(": holds")
+    return [
+        pytest.param("", 1, id="exit-0-silent"),  # SystemExit(0) or os._exit(0) before the verdict
+        pytest.param(f"{before}{gate}: REFUSED (1 problems)\n", 1, id="refused-but-exit-0"),
+        pytest.param(f"{before}{holds}\n{gate}: one more line\n", 1, id="holds-not-last"),
+        pytest.param(f"{before} {holds}\n", 1, id="holds-not-exact"),
+        pytest.param(f"{before}{holds}s\n", 1, id="holds-prefix"),
+        pytest.param(f"{before}::warning::{gate}: gate files changed: x\n{holds}\n", 0, id="holds"),
+    ]
+
+
+VERDICTS: Final = verdicts(HOLDS)
+EVAL_HOLDING: Final = f"{HOLDS}\n{EVAL_HOLDS}\n"
+"""The eval gate's stdout when it holds: the child's verdict line, then its own last."""
+EVAL_VERDICTS: Final = [
+    *verdicts(EVAL_HOLDS, before=f"{HOLDS}\n"),
+    # sofia N1: the eval gate's own line alone is not enough; the child's must be there too
+    pytest.param(f"{EVAL_HOLDS}\n", 1, id="no-child-verdict"),
+    pytest.param(f" {HOLDS}\n{EVAL_HOLDS}\n", 1, id="child-verdict-not-exact"),
+    pytest.param(f"{HOLDS}s\n{EVAL_HOLDS}\n", 1, id="child-verdict-prefix"),
 ]
 
 
-@pytest.mark.parametrize(("stdout", "expected"), VERDICTS)
+@pytest.mark.parametrize(("stdout", "expected"), EVAL_VERDICTS)
 def test_red_proof_the_loosening_step_needs_the_exact_verdict(
     tmp_path: Path, stdout: str, expected: int
 ) -> None:
-    """zara B1: a gate that exits 0 without printing `thresholds gate: holds` last (an import
-    that called SystemExit(0) or os._exit(0), a patched __main__) fails the step."""
+    """zara B1: a gate that exits 0 without printing `eval gate: holds` last (an import that
+    called SystemExit(0) or os._exit(0), a patched __main__) fails the step."""
     base, _ = github_merge(tmp_path / "repo")
     env = stub_uv(tmp_path, exit_code=0, stdout=stdout) | {
         "EVENT": "push",
@@ -1968,3 +2083,117 @@ def test_an_explicit_empty_base_cannot_run(value: str, capsys: pytest.CaptureFix
     assert main(["--base", value]) == 2
     # The explicit check, not git's failure on a blank ref (zara's M24 survived on "cannot run").
     assert "thresholds gate: cannot run: --base is empty" in capsys.readouterr().err
+
+
+# ── A frozen dataset version moves only by a dated decision (shesha, 2026-12-11; M10 PR 2) ─────
+#
+# A spare version, `gateway_smoke/v0.9`, is overlaid in memory on both trees: no real dataset or
+# red-team file is touched. The base is dated 2026-12-11, the day shesha decided this.
+
+SPARE: Final = "evals/datasets/gateway_smoke/v0.9/"
+SPARE_SUBJECT: Final = "dataset:gateway_smoke/v0.9"
+BASE_DAY: Final = "2026-12-11"
+
+
+def spare_manifest(stage: str) -> bytes:
+    return json.dumps({"dataset": "gateway_smoke", "version": "v0.9", "stage": stage}).encode()
+
+
+FROZEN_SPARE: Final[Mapping[str, bytes | None]] = {
+    f"{SPARE}manifest.json": spare_manifest("frozen"),
+    f"{SPARE}freeze.json": b'{"pins": 1}\n',
+}
+MOVES: Final[Mapping[str, tuple[Mapping[str, bytes | None], str]]] = {
+    "re-frozen": ({f"{SPARE}freeze.json": b'{"pins": 2}\n'}, "re-frozen"),
+    "un-frozen-stage": ({f"{SPARE}manifest.json": spare_manifest("collecting")}, "un-frozen"),
+    "un-frozen-no-freeze": ({f"{SPARE}freeze.json": None}, "un-frozen"),
+    "removed": (
+        {f"{SPARE}manifest.json": None, f"{SPARE}freeze.json": None},
+        "a frozen version removed",
+    ),
+}
+"""Each way a version frozen at the base can move, and the reason the gate names."""
+
+
+def frozen_base(doc: Mapping[str, Any] | None = None) -> OverlayTree:
+    changes = dict(FROZEN_SPARE) | ({THRESHOLDS: dumped(doc)} if doc is not None else {})
+    return OverlayTree(REPO, changes, committed=BASE_DAY)
+
+
+def moved(move: str, doc: Mapping[str, Any] | None = None) -> OverlayTree:
+    changes = dict(FROZEN_SPARE) | dict(MOVES[move][0])
+    return OverlayTree(REPO, changes | ({THRESHOLDS: dumped(doc)} if doc is not None else {}))
+
+
+def dataset_decision(**change: str) -> dict[str, Any]:
+    return {**decision(SPARE_SUBJECT, ident="d-2026-12-11-spare"), "date": BASE_DAY, **change}
+
+
+def test_a_frozen_version_unchanged_holds() -> None:
+    assert problems(OverlayTree(REPO, FROZEN_SPARE), frozen_base()) == []
+    # and the real frozen version, redteam v0.1, is compared and unchanged
+    assert any(
+        line.startswith("frozen dataset versions at") and "redteam/v0.1" in line
+        for line in check(REPO, OverlayTree(REPO, {}, committed=BASE_DAY)).lines
+    )
+
+
+@pytest.mark.parametrize("move", sorted(MOVES))
+def test_red_proof_a_frozen_version_moved_without_a_decision_is_refused(move: str) -> None:
+    found = problems(moved(move), frozen_base())
+    reason = {
+        "re-frozen": "re-frozen (freeze.json's bytes changed)",
+        "un-frozen": "un-frozen (stage no longer frozen, or freeze.json removed)",
+    }.get(MOVES[move][1], MOVES[move][1])
+    assert [p for p in found if p.startswith(f"{SPARE_SUBJECT}: ")] == [
+        f"{SPARE_SUBJECT}: {reason}; a loosening needs a dated decision entry added in this"
+        " change that names it (R9)"
+    ], found
+
+
+@pytest.mark.parametrize("move", sorted(MOVES))
+def test_a_frozen_version_moved_with_a_same_change_decision_holds(move: str) -> None:
+    doc = shipped()
+    doc["decisions"].append(dataset_decision())
+    assert problems(moved(move, doc), frozen_base()) == []
+
+
+BAD_DECISIONS: Final = {
+    "stale-dated": ({"date": "2026-12-10"}, "before the base commit (2026-12-11)"),
+    "not-shesha": ({"decided_by": "maya"}, "decided_by must be one of shesha"),
+    "on-the-base": ({}, None),
+}
+"""A decision that cannot cover the move: backdated, signed by someone else, or already on the
+base (not added in this change)."""
+
+
+@pytest.mark.parametrize("move", sorted(MOVES))
+@pytest.mark.parametrize("bad", sorted(BAD_DECISIONS))
+def test_red_proof_a_frozen_version_moved_with_a_bad_decision_is_refused(
+    move: str, bad: str
+) -> None:
+    change, why = BAD_DECISIONS[bad]
+    doc = shipped()
+    doc["decisions"].append(dataset_decision(**change))
+    base = frozen_base(doc if bad == "on-the-base" else None)
+    found = problems(moved(move, doc), base)
+    assert any(p.startswith(f"{SPARE_SUBJECT}: ") for p in found), found  # still refused
+    if why is not None:
+        assert any(why in p for p in found), found
+
+
+@pytest.mark.parametrize(
+    "base_changes",
+    [
+        {},  # the version is new in this change
+        {f"{SPARE}manifest.json": spare_manifest("collecting")},  # not frozen at the base
+    ],
+    ids=["new", "collecting-at-base"],
+)
+def test_a_version_not_frozen_at_the_base_is_not_compared(
+    base_changes: Mapping[str, bytes | None],
+) -> None:
+    base = OverlayTree(REPO, base_changes, committed=BASE_DAY)
+    assert problems(OverlayTree(REPO, FROZEN_SPARE), base) == []
+    # removing a version that was never frozen is not a move of a frozen version either
+    assert problems(OverlayTree(REPO, {}), base) == []

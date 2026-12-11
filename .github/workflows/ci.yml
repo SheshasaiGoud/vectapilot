@@ -1,10 +1,12 @@
 # Lint, type-check and test every pull request and every push to main.
 # Branch protection on main requires api, api image, web and mcp (mcp since 2026-11-11); web e2e
 # is not required until shesha changes the setting (rule 1). Since 2026-12-09 the required `api`
-# check is a final job over `api-lint` and 4 test shards (`api-tests`): it fails unless all of them
-# succeeded and every gate holds on their combined reports. The thresholds gate (M10 PR 1,
-# evals/thresholds.json) runs in two halves: its loosening check against the base commit in
-# `api-lint`, its ratchets on the canary and red-team gates' lines in `api`.
+# check is a final job over `api-lint`, 4 test shards (`api-tests`) and, since M10 PR 2, the eval
+# gate (`eval-gate`): it fails unless all of them succeeded, the eval gate's verdict is this
+# commit's and holds, and every gate holds on the shards' combined reports. The thresholds gate
+# (M10 PR 1, evals/thresholds.json) runs in two halves: its loosening check against the base commit
+# in `eval-gate` (through scripts/eval_gate.py), its ratchets on the canary and red-team gates'
+# lines in `api`, the only job that has those lines.
 name: CI
 
 on:
@@ -22,29 +24,22 @@ concurrency:
   cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
 
 jobs:
-  # The API's checks run as three jobs (ADR 0022; shesha, 2026-12-09: "Shard into 4 parallel
-  # jobs"; M10 plan PR A, D24 (a), D25 (a): no automatic retry): lint, types and the thresholds
-  # loosening check; the tests as 4 parallel shards; and `api` below, the required check, which
-  # passes only when both succeeded and every gate holds on the shards' combined reports. One
+  # The API's checks run as four jobs (ADR 0022; shesha, 2026-12-09: "Shard into 4 parallel
+  # jobs"; M10 plan PR A, D24 (a), D25 (a): no automatic retry): lint and types; the eval gate
+  # (M10 PR 2); the tests as 4 parallel shards; and `api` below, the required check, which passes
+  # only when all of them succeeded and every gate holds on the shards' combined reports. One
   # job took 22-32 minutes, 21-31 of them in the tests under coverage, near its 35-minute limit
   # (measured by the lead on CI, 2026-12-09).
   api-lint:
     name: api (lint, types)
     runs-on: ubuntu-24.04
-    # Format, lint, strict types and the thresholds loosening check, no database: a few minutes;
-    # 10 stops a hang.
+    # Format, lint and strict types, no database: a few minutes; 10 stops a hang.
     timeout-minutes: 10
     defaults:
       run:
         working-directory: apps/api
     steps:
-      # Full history: the thresholds gate below reads the base commit's files with git (a
-      # depth-1 checkout has only the merge commit). The repository is small (about 6 MB). The
-      # gate reads local objects only, so the token is not kept in .git/config (zara's nit).
       - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-          persist-credentials: false
 
       # Pinned to a commit SHA: setup-uv publishes no floating major tag (like `v10`) after v7,
       # and a SHA cannot be re-pointed to different code (supply-chain safety).
@@ -58,24 +53,61 @@ jobs:
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run mypy
+
+  # The eval gate (M10 PR 2, D24 (a)): the $0 checks that need neither services nor the tests, in
+  # parallel with the shards so its full-history checkout and uv setup stay off their critical
+  # path. scripts/eval_gate.py runs the thresholds loosening check (scripts/thresholds_gate.py as
+  # a child process; this job is its only home, moved here from `api (lint, types)`) and the
+  # dataset-state table (stage and freeze.json hash per dataset version), then writes a JSON
+  # verdict for `api` below, which fails without it (missing, malformed or another commit's).
+  # Not a required check of its own (D24 (a), not (c)): `api` requires it.
+  eval-gate:
+    name: api eval gate (thresholds, datasets)
+    runs-on: ubuntu-24.04
+    # Git and two standard-library scripts, no database: about a minute with uv's cache; 10 stops
+    # a hang.
+    timeout-minutes: 10
+    defaults:
+      run:
+        working-directory: apps/api
+    steps:
+      # Full history: the thresholds gate reads the base commit's files with git (a depth-1
+      # checkout has only the merge commit). The repository is small (about 6 MB). The gates read
+      # local objects only, so the token is not kept in .git/config (zara's nit, M10 PR 1).
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          version: "0.12.24" # same as local development
+          working-directory: apps/api
+          enable-cache: true
+
+      - run: uv sync --locked
       # The thresholds file and the gate constants (coverage, parity, red-team, the canary list)
       # never loosen against the base without a dated decision entry added in this change (M10
-      # PR 1, R9; scripts/thresholds_gate.py: 0 holds, 1 refused, 2 cannot run). Here until M10
-      # PR 2's services-free eval-gate job takes it over (D24 (a)). The event's values come in
+      # PR 1, R9), and every dataset version's stage agrees with its freeze.json (M10 PR 2;
+      # scripts/eval_gate.py: 0 holds, 1 refused, 2 cannot run). The event's values come in
       # through env, never `${{ }}` inside `run:`, and the base is found with git:
       # - pull_request: the checkout is GitHub's merge commit; parent 1 is the base branch's tip
       #   it was built on, parent 2 the pull request's head (checked: any other checkout fails).
       # - push to main: `before`, main's previous tip, so a push of several commits is compared
       #   as a whole.
-      # No base (empty, all zeros or another event) fails here, because the gate skips its
-      # loosening check on an empty --base. A base this checkout cannot read (a force push)
-      # fails in the gate with exit 2. Either way nothing is compared, so nothing passes.
+      # No base (empty, all zeros or another event) fails here; the gate also refuses an empty
+      # --base. A base this checkout cannot read (a force push) fails in the gate with exit 2.
+      # Either way nothing is compared, so nothing passes.
       # A pull request into any branch but main fails too: its base is not what main holds, so
       # a stack of pull requests could loosen in steps (zara m1). The gate's stdout goes to a
       # file with a redirect (no pipe: `bash -e` without pipefail), and the step passes only
-      # when its last line is exactly `thresholds gate: holds`, so a gate that ends early with
-      # exit 0 and no verdict still fails (zara B1).
-      - name: Thresholds gate (no loosening against the base)
+      # when its last line is exactly `eval gate: holds`, so a gate that ends early with exit 0
+      # and no verdict still fails (zara B1). The gate itself requires the thresholds gate's
+      # exact `thresholds gate: holds` the same way, and writes the verdict file last; this step
+      # also requires that line in the output, so the child's literal is held here too and not
+      # only inside eval_gate.py. `-I`: no PYTHON* variables, user site or script folder on the
+      # interpreter's path.
+      - name: Eval gate (no loosening against the base, dataset state)
         env:
           EVENT: ${{ github.event_name }}
           BEFORE: ${{ github.event.before }}
@@ -104,9 +136,27 @@ jobs:
               exit 1
               ;;
           esac
-          uv run python scripts/thresholds_gate.py --base "$BASE" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/thresholds-loosening.txt"
-          cat "$RUNNER_TEMP/thresholds-loosening.txt"
-          tail -n 1 "$RUNNER_TEMP/thresholds-loosening.txt" | grep -qx 'thresholds gate: holds'
+          uv run python -I scripts/eval_gate.py run --base "$BASE" --verdict "$RUNNER_TEMP/eval-gate/verdict.json" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/eval-gate.txt"
+          cat "$RUNNER_TEMP/eval-gate.txt"
+          grep -qx 'thresholds gate: holds' "$RUNNER_TEMP/eval-gate.txt"
+          tail -n 1 "$RUNNER_TEMP/eval-gate.txt" | grep -qx 'eval gate: holds'
+      # Only after a holding gate (no `if:` here), so a refused run uploads nothing and `api`
+      # fails on the missing verdict too. The repository is public: anyone signed in to GitHub
+      # can download an artifact while it exists, so one day. It holds the verdict alone: the
+      # commit, the base, dataset names, versions, stages, freeze.json hashes, gate file paths
+      # and problem codes, never a case's text (tests/test_eval_gate.py pins this step). Same-run
+      # data for `api` only: no workflow with a write token or secrets may read it. "Re-run
+      # failed jobs" reuses attempt 1's verdict, which is safe: the same SHA, event and base, and
+      # the gate is deterministic. After its day expires that re-run fails closed (no verdict),
+      # never open; re-run all jobs then, as ADR 0022 says for the shards' artifacts.
+      - name: Upload the eval gate's verdict
+        uses: actions/upload-artifact@v7
+        with:
+          name: eval-gate-verdict
+          path: ${{ runner.temp }}/eval-gate/verdict.json
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # "Re-run all jobs" uploads the same name again
 
   # Every test, integration included, split by file into 4 shards (tests/sharding.py): each job
   # collects the whole suite and keeps its own files. Each shard has its own database and Redis,
@@ -207,7 +257,7 @@ jobs:
   # skipped required check as passing, so this job must never be skipped or pass on its own.
   api:
     name: api (lint, types, tests)
-    needs: [api-lint, api-tests]
+    needs: [api-lint, eval-gate, api-tests]
     if: always()
     runs-on: ubuntu-24.04
     # A collection, four reports and a coverage combine: a few minutes; 10 stops a hang.
@@ -226,15 +276,18 @@ jobs:
       RUN_INTEGRATION: "1"
     steps:
       # A matrix job's result is `success` only when every shard succeeded.
-      - name: Lint, types and every shard succeeded
+      - name: Lint, types, the eval gate and every shard succeeded
         working-directory: .
         env:
           LINT_RESULT: ${{ needs.api-lint.result }}
+          EVAL_RESULT: ${{ needs.eval-gate.result }}
           TESTS_RESULT: ${{ needs.api-tests.result }}
         run: |
           echo "api (lint, types): $LINT_RESULT"
+          echo "api eval gate: $EVAL_RESULT"
           echo "api tests (4 shards): $TESTS_RESULT"
-          if [ "$LINT_RESULT" != success ] || [ "$TESTS_RESULT" != success ]; then
+          if [ "$LINT_RESULT" != success ] || [ "$EVAL_RESULT" != success ] ||
+            [ "$TESTS_RESULT" != success ]; then
             echo "::error::a needed job did not succeed (failed, cancelled or skipped)"
             exit 1
           fi
@@ -252,6 +305,23 @@ jobs:
         with:
           pattern: api-shard-*
           path: ${{ runner.temp }}/shards
+      # The eval gate's verdict by its exact name: a missing artifact fails this step.
+      - name: Download the eval gate's verdict
+        uses: actions/download-artifact@v8
+        with:
+          name: eval-gate-verdict
+          path: ${{ runner.temp }}/eval-gate
+      # The verdict is this checkout's commit's and holds (M10 PR 2, D24 (a)): a missing,
+      # unreadable or malformed file, another schema, another commit, `refused`, a problem or a
+      # thresholds gate that did not end with its exact verdict each fail (exit 1 or 2). The
+      # commit is set on its own line, so a failing `git` stops the step (`bash -e`), and the
+      # step passes only on the exact last line naming this commit.
+      - name: Eval gate verdict (this commit's, and it holds)
+        run: |
+          COMMIT="$(git rev-parse HEAD)"
+          uv run python -I scripts/eval_gate.py verify --verdict "$RUNNER_TEMP/eval-gate/verdict.json" --commit "$COMMIT" > "$RUNNER_TEMP/eval-gate-verify.txt"
+          cat "$RUNNER_TEMP/eval-gate-verify.txt"
+          tail -n 1 "$RUNNER_TEMP/eval-gate-verify.txt" | grep -qx "eval gate: verdict holds for $COMMIT"
       # The full list the shards are checked against: no VECTAPILOT_TEST_SHARD here.
       - name: Collect every test (no shard)
         run: |
@@ -286,8 +356,10 @@ jobs:
       # The $0 suites' counts only move one way (M10 PR 1): both gates' summary lines above
       # against every ratchet in evals/thresholds.json. A ratchet whose gate printed nothing
       # fails (--require-ratchets), and so does a new pending reason (capped at 0). No --base:
-      # `api (lint, types)` compared the file with the base, and this job passes only when that
-      # job succeeded. As there, the last line must be exactly `thresholds gate: holds`.
+      # the eval gate job compared the file with the base, and this job passes only when that
+      # job succeeded and its verdict above holds. The ratchets stay here because these two lines
+      # exist only after the shards' reports are merged (M10 PR 2). The last line must be exactly
+      # `thresholds gate: holds`.
       - name: Thresholds ratchets (canary and red-team counts)
         run: |
           uv run python scripts/thresholds_gate.py --require-ratchets --gate-output "$RUNNER_TEMP/canary-gate.txt" --gate-output "$RUNNER_TEMP/redteam-gate.txt" --summary "$GITHUB_STEP_SUMMARY" > "$RUNNER_TEMP/thresholds-ratchets.txt"

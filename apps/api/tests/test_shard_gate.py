@@ -458,15 +458,18 @@ def test_ci_shard_runs_its_tests_with_nothing_that_hides_a_failure() -> None:
 NEEDS_STEP: Final = """\
     steps:
       # A matrix job's result is `success` only when every shard succeeded.
-      - name: Lint, types and every shard succeeded
+      - name: Lint, types, the eval gate and every shard succeeded
         working-directory: .
         env:
           LINT_RESULT: ${{ needs.api-lint.result }}
+          EVAL_RESULT: ${{ needs.eval-gate.result }}
           TESTS_RESULT: ${{ needs.api-tests.result }}
         run: |
           echo "api (lint, types): $LINT_RESULT"
+          echo "api eval gate: $EVAL_RESULT"
           echo "api tests (4 shards): $TESTS_RESULT"
-          if [ "$LINT_RESULT" != success ] || [ "$TESTS_RESULT" != success ]; then
+          if [ "$LINT_RESULT" != success ] || [ "$EVAL_RESULT" != success ] ||
+            [ "$TESTS_RESULT" != success ]; then
             echo "::error::a needed job did not succeed (failed, cancelled or skipped)"
             exit 1
           fi
@@ -482,7 +485,7 @@ def test_ci_required_check_fails_unless_every_needed_job_succeeded() -> None:
     final = job("api")
 
     assert "    name: api (lint, types, tests)\n" in final  # the required check's name
-    assert "    needs: [api-lint, api-tests]\n" in final
+    assert "    needs: [api-lint, eval-gate, api-tests]\n" in final  # M10 PR 2: the eval gate
     assert "    if: always()\n" in final  # never skipped: a skipped required check passes
     assert NEEDS_STEP in final  # verbatim, and first: before checkout, before any gate
     assert final.count("    steps:\n") == 1
@@ -490,7 +493,7 @@ def test_ci_required_check_fails_unless_every_needed_job_succeeded() -> None:
         assert step in job("api-lint")
 
 
-@pytest.mark.parametrize("name", ["api-lint", "api-tests", "api"])
+@pytest.mark.parametrize("name", ["api-lint", "eval-gate", "api-tests", "api"])
 def test_ci_api_jobs_have_nothing_that_turns_a_failure_into_a_pass(name: str) -> None:
     text = job(name)
 
