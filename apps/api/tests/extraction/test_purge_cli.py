@@ -23,11 +23,13 @@ CANARY: Final = "zq6purge-canary"
 class Recorder:
     def __init__(self, error: BaseException | None = None, purged: int = 2) -> None:
         self.calls: list[tuple[str, str]] = []
+        self.environments: list[str] = []
         self.error = error
         self.purged = purged
 
-    def __call__(self, url: str, business_id: str) -> int:
+    def __call__(self, url: str, business_id: str, environment: str) -> int:
         self.calls.append((url, business_id))
+        self.environments.append(environment)
         if self.error is not None:
             raise self.error
         return self.purged
@@ -76,7 +78,8 @@ def test_production_is_refused_before_anything_else() -> None:
     [
         ("production", "the purge runs only in local, test and ci"),
         (None, "set VECTAPILOT_ENVIRONMENT to local, test or ci"),  # no default: fail closed
-        ("staging", "set VECTAPILOT_ENVIRONMENT to local, test or ci"),
+        ("staging", "the purge runs only in local, test and ci"),  # M10 PR 5: real, refused
+        ("demo", "set VECTAPILOT_ENVIRONMENT to local, test or ci"),
     ],
 )
 def test_the_environment_guard_reads_the_real_environment(

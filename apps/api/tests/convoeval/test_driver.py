@@ -442,7 +442,9 @@ def test_the_environment_is_required(tmp_path: Path, monkeypatch: pytest.MonkeyP
     assert runs.read_environment() is None
     monkeypatch.setenv("VECTAPILOT_ENVIRONMENT", "production")
     assert runs.read_environment() == "production"
-    monkeypatch.setenv("VECTAPILOT_ENVIRONMENT", "staging")
+    monkeypatch.setenv("VECTAPILOT_ENVIRONMENT", "staging")  # M10 PR 5: real, still refused
+    assert runs.read_environment() == "staging"
+    monkeypatch.setenv("VECTAPILOT_ENVIRONMENT", "demo")
     assert runs.read_environment() is None
 
 

@@ -1747,7 +1747,7 @@ async def test_the_purge_deletes_only_the_businesss_own_expired_rows_where_rls_c
         b_expired = await connection.scalar(EXPIRED_OF, {"b": b.business_id})
     a_visible = await sql_on_every_business_table(fresh_engine, a)
 
-    purged = await purge_with_owner(owner_url(), a.business_id)  # the command's own path
+    purged = await purge_with_owner(owner_url(), a.business_id, "test")  # the command's own path
 
     async with owner_engine.connect() as connection:
         b_after = await rows_as_the_owner(connection, b)
@@ -1878,10 +1878,14 @@ async def test_the_trace_purge_deletes_only_the_businesss_own_expired_rows_where
         assert await expired_counts(connection, b) == dict.fromkeys(TRACE_PURGED, 1)
     a_visible = await sql_on_every_business_table(fresh_engine, a)
 
-    dry = await trace_cli.purge_with_owner(owner_url(), a.business_id, dry_run=True)
+    dry = await trace_cli.purge_with_owner(
+        owner_url(), a.business_id, dry_run=True, environment="test"
+    )
     async with owner_engine.connect() as connection:
         assert await rows_as_the_owner(connection, a) == a_before  # the dry run rolled back
-    purged = await trace_cli.purge_with_owner(owner_url(), a.business_id, dry_run=False)
+    purged = await trace_cli.purge_with_owner(
+        owner_url(), a.business_id, dry_run=False, environment="test"
+    )
 
     async with owner_engine.connect() as connection:
         b_after = await rows_as_the_owner(connection, b)

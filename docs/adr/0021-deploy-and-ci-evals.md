@@ -127,9 +127,14 @@
 3. **`staging` beside `production`** (D3 (a), R6). Both are refused by every local-only path,
    with one named exception (the sandbox reset on staging); production's refusals extend to
    both. Staging requires fake providers and refuses the paid opt-in, so it is $0 by
-   construction. A deployed database carries its environment's name as a database setting, and
-   every CLI and the API refuse a database whose marker differs from their own environment, so a
-   `local` command pointed at staging stops before any write. Deployed environments ignore
+   construction. A deployed database carries its environment's name as its database comment
+   (`vectapilot.deployment=<environment>`, written by provisioning as the owner), and every CLI,
+   the API and `alembic` refuse a database whose marker differs from their own environment (a
+   comment that is not exactly a marker is refused in every environment, never overwritten), so
+   a `local` command pointed at staging stops before any write. 2026-12-11 (shesha): the marker
+   is the database comment, since a non-superuser owner cannot set a custom parameter (SQLSTATE
+   42501, proved by PR 5's S1 test); a session setting can no longer mask it, which closes
+   zara's Q7 and N6. Deployed environments ignore
    `.env`, refuse an owner URL in the API's
    environment, refuse DEBUG logs, a log-masking stub and placeholder limits, turn off the API
    docs, and (production) refuse to start on the H1 stub matcher or with any enabled tool.

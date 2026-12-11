@@ -22,10 +22,10 @@ from collections.abc import Callable, Sequence
 from typing import TYPE_CHECKING, Final, TextIO
 
 from pydantic import Field, RedisDsn, Secret, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from vectapilot_api.cache.config import connect_cache, redis_server
 from vectapilot_api.cache.store import AllowSet, RedisResponseCache
+from vectapilot_api.config import VectaPilotSettings
 from vectapilot_api.db import InvalidBusinessId, parse_business_id
 
 if TYPE_CHECKING:
@@ -41,12 +41,8 @@ LIMITER_CHECK_SKIPPED: Final = (
 )
 
 
-class CacheCliSettings(BaseSettings):
+class CacheCliSettings(VectaPilotSettings):
     """What the purge reads: the cache's URL and, to refuse it, the limiter's."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
 
     cache_redis_url: Secret[RedisDsn] | None = None
     redis_url: Secret[RedisDsn] | None = None

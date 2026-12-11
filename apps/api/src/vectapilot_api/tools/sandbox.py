@@ -19,7 +19,7 @@ refuses a connection set to any other business, or none.
 
 It never deletes `tool_audit` (append-only, W12): an audit row outlives the action it names, which
 is why `tool_audit.action_id` has no foreign key. Only the command line (`cli.py`) calls it, and
-only in `SANDBOX_ENVIRONMENTS`.
+only in `SANDBOX_RESET_ENVIRONMENTS`.
 """
 
 from collections.abc import Mapping, Sequence
@@ -43,8 +43,12 @@ from vectapilot_api.tools.config import (
     describe_validation_error,
 )
 
-SANDBOX_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
-"""Where the reset may run: never `production`, nor any environment added later."""
+SANDBOX_RESET_ENVIRONMENTS: Final = frozenset({"local", "test", "ci", "staging"})
+"""Where the reset may run (D11 (a), D34 (a), M10 PR 5): the one named exception to "every deployed
+environment is refused by every local-only path": staging runs the sandbox, labelled synthetic.
+Never production (no production seed, D34), nor any environment added later. On staging the
+owner command runs from shesha's machine with `VECTAPILOT_ENVIRONMENT=staging`, and the
+database's marker must say staging (`db.create_command_engine`)."""
 
 OrderStatus = Literal["placed", "packed", "shipped", "delivered", "cancelled"]
 """Migration 0006's `sandbox_orders.status` values (a test compares)."""

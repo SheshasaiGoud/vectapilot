@@ -21,10 +21,12 @@ OWNER: Final = "postgresql+asyncpg://owner:not-a-real-secret@127.0.0.1:1/db"
 class Recorder:
     def __init__(self, error: BaseException | None = None) -> None:
         self.calls: list[tuple[str, SandboxSeed]] = []
+        self.environments: list[str] = []
         self.error = error
 
-    def __call__(self, url: str, seed: SandboxSeed) -> ResetCounts:
+    def __call__(self, url: str, seed: SandboxSeed, environment: str) -> ResetCounts:
         self.calls.append((url, seed))
+        self.environments.append(environment)
         if self.error is not None:
             raise self.error
         return ResetCounts(len(seed.slots), len(seed.bookings), len(seed.orders))
@@ -54,7 +56,7 @@ def run(
     return code, out.getvalue(), err.getvalue(), recorder
 
 
-@pytest.mark.parametrize("environment", ["local", "test", "ci"])
+@pytest.mark.parametrize("environment", ["local", "test", "ci", "staging"])
 def test_a_reset_seeds_the_named_business(environment: str) -> None:
     code, out, err, recorder = run("--business", "paws-and-co", environment=environment)
 
@@ -65,13 +67,30 @@ def test_a_reset_seeds_the_named_business(environment: str) -> None:
     )
     [(url, seed)] = recorder.calls
     assert url == OWNER and seed.business_id == "paws-and-co"
+    # M10 PR 5: the engine reads the database's marker for the command's own environment.
+    assert recorder.environments == [environment]
 
 
 def test_production_is_refused_before_anything_else() -> None:
     code, out, err, recorder = run("--business", "paws-and-co", environment="production")
 
     assert (code, out, recorder.calls) == (1, "", [])
-    assert err == "sandbox reset refused: the sandbox reset runs only in local, test and ci\n"
+    assert err == (
+        "sandbox reset refused: the sandbox reset runs only in local, test, ci and staging\n"
+    )
+
+
+def test_a_database_marked_for_another_environment_is_refused() -> None:
+    # M10 PR 5: `DeploymentMismatch` from the owner engine's connect check (the real one runs
+    # against Postgres in tests/test_deployment_marker_db.py), printed as a refusal.
+    from vectapilot_api.db import DEPLOYMENT_MISMATCH, DeploymentMismatch
+
+    code, out, err, _ = run(
+        "--business", "paws-and-co", reset=Recorder(DeploymentMismatch(DEPLOYMENT_MISMATCH))
+    )
+
+    assert (code, out) == (1, "")
+    assert err == f"sandbox reset refused: {DEPLOYMENT_MISMATCH}\n"
 
 
 def run_from_the_environment(
@@ -106,9 +125,9 @@ def run_from_the_environment(
 @pytest.mark.parametrize(
     ("environment", "message"),
     [
-        ("production", "the sandbox reset runs only in local, test and ci"),
-        (None, "set VECTAPILOT_ENVIRONMENT to local, test or ci"),  # no default: fail closed
-        ("staging", "set VECTAPILOT_ENVIRONMENT to local, test or ci"),
+        ("production", "the sandbox reset runs only in local, test, ci and staging"),
+        (None, "set VECTAPILOT_ENVIRONMENT to local, test, ci or staging"),  # fail closed
+        ("demo", "set VECTAPILOT_ENVIRONMENT to local, test, ci or staging"),
     ],
 )
 def test_the_environment_guard_reads_the_real_environment(

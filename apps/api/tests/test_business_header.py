@@ -108,7 +108,9 @@ REFUSED = {"detail": REFUSED_ENVIRONMENT}
 
 
 @pytest.mark.parametrize("header", ["sunrise-clinic", "Not Valid"])
-def test_production_refuses_the_header(header: str, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_production_refuses_the_header(
+    header: str, monkeypatch: pytest.MonkeyPatch, deployed_process: pytest.MonkeyPatch
+) -> None:
     registry_says(monkeypatch, exists=True)  # even a registered business is refused
     settings = make_settings(
         environment="production",
@@ -118,6 +120,7 @@ def test_production_refuses_the_header(header: str, monkeypatch: pytest.MonkeyPa
         embeddings_provider="voyage",
         voyage_api_key="not-a-real-key",
         public_origin="https://api.vectapilot.example",  # production needs one (M8 PR 1)
+        trace_store="on",  # a deployed environment needs it (M10 PR 5, P1)
     )
 
     with TestClient(probe_app(settings)) as client:
@@ -134,8 +137,9 @@ def test_an_unlisted_environment_refuses_the_header(
     app = probe_app(settings)
 
     with TestClient(app) as client:
-        # Settings admits only its four environments today; `model_copy` skips validation, so this
-        # stands in for one added later. The allowlist must refuse it until it is listed.
+        # `model_copy` skips validation, so "demo" and the rest stand in for an environment added
+        # later: the allowlist refuses it until it is listed. Staging is real (M10 PR 5) and
+        # refused all the same: the header seam is local, test and ci only.
         app.state.settings = settings.model_copy(update={"environment": environment})
         response = client.get("/probe", headers={"X-Business-Id": "sunrise-clinic"})
 

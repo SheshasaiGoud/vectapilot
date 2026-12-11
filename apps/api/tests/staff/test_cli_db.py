@@ -94,9 +94,9 @@ async def test_add_issue_and_disable_as_the_owner(
     a, _ = businesses
     url = owner_url()
 
-    staff_id = await run_with_owner(url, Add(a, "Synthetic Reviewer", StaffRole.REVIEWER))
+    staff_id = await run_with_owner(url, Add(a, "Synthetic Reviewer", StaffRole.REVIEWER), "test")
     assert isinstance(staff_id, UUID)
-    issued = await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN))
+    issued = await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN), "test")
 
     assert isinstance(issued, IssuedLink)
     assert parse_token(issued.token).business_id == a
@@ -125,13 +125,13 @@ async def test_add_issue_and_disable_as_the_owner(
     )
 
     # Zara's review: disabling revokes the member's live sessions, and only theirs.
-    other = await run_with_owner(url, Add(a, "Synthetic Admin", StaffRole.ADMIN))
+    other = await run_with_owner(url, Add(a, "Synthetic Admin", StaffRole.ADMIN), "test")
     assert isinstance(other, UUID)
     sessions = {member: await staff_session(owner, a, member) for member in (staff_id, other)}
 
-    assert await run_with_owner(url, Disable(a, staff_id)) is True
-    assert await run_with_owner(url, Disable(a, staff_id)) is False
-    assert await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN)) is None
+    assert await run_with_owner(url, Disable(a, staff_id), "test") is True
+    assert await run_with_owner(url, Disable(a, staff_id), "test") is False
+    assert await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN), "test") is None
     assert {member: await revoked(owner, a, sessions[member]) for member in sessions} == {
         staff_id: True,
         other: False,
@@ -141,18 +141,20 @@ async def test_add_issue_and_disable_as_the_owner(
 async def test_a_member_of_another_business_gets_no_link(businesses: tuple[str, str]) -> None:
     a, b = businesses
     url = owner_url()
-    staff_id = await run_with_owner(url, Add(a, "Synthetic Admin", StaffRole.ADMIN))
+    staff_id = await run_with_owner(url, Add(a, "Synthetic Admin", StaffRole.ADMIN), "test")
     assert isinstance(staff_id, UUID)
 
-    assert await run_with_owner(url, IssueLink(b, staff_id, 900, ORIGIN)) is None
-    assert await run_with_owner(url, Disable(b, staff_id)) is False
-    assert await run_with_owner(url, IssueLink(a, uuid4(), 900, ORIGIN)) is None
+    assert await run_with_owner(url, IssueLink(b, staff_id, 900, ORIGIN), "test") is None
+    assert await run_with_owner(url, Disable(b, staff_id), "test") is False
+    assert await run_with_owner(url, IssueLink(a, uuid4(), 900, ORIGIN), "test") is None
 
 
 async def test_an_unregistered_business_is_refused_by_the_database() -> None:
     with pytest.raises(IntegrityError) as refused:
         await run_with_owner(
-            owner_url(), Add(f"staffcli-none-{secrets.token_hex(4)}", "X", StaffRole.REVIEWER)
+            owner_url(),
+            Add(f"staffcli-none-{secrets.token_hex(4)}", "X", StaffRole.REVIEWER),
+            "test",
         )
 
     assert getattr(refused.value.orig, "sqlstate", None) == "23503"  # the registry's foreign key

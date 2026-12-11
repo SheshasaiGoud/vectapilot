@@ -122,7 +122,9 @@ def test_the_origin_settings_are_read_strictly_and_never_echoed(
 def test_production_needs_an_https_origin() -> None:
     message = problems(**{**PRODUCTION, "public_origin": "http://localhost:8000"})
 
-    assert "public_origin must be https when environment is 'production'" in message
+    assert "public_origin must be https on a deployed environment (staging or production)" in (
+        message
+    )
     assert "localhost" not in message
     assert make_settings(**PRODUCTION).public_origin == PRODUCTION["public_origin"]
 

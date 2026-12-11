@@ -635,7 +635,7 @@ async def test_execute_never_pays_without_live_and_its_cap(
                 "embeddings_provider": "voyage",
                 "voyage_api_key": PAID_KEY,
             },
-            "--fresh never runs with environment production",
+            "--fresh runs only in local, test and ci",
         ),
     ],
     ids=["dataset-id", "other-business", "production"],

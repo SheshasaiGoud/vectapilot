@@ -1,0 +1,62 @@
+"""Settings for tests that start a deployed app (M10 PR 5): `staging` and `production` with
+everything `create_app` requires there, so a test changes only the rule it checks. Every expected
+value is written out, never read from the constants under test."""
+
+import json
+import shutil
+from pathlib import Path
+from typing import Any, Final
+
+import pytest
+from fastapi import FastAPI
+
+from tests.conftest import make_settings, no_trace_writer, without_owner_url
+from tests.tools.helpers import SANDBOX_DIR
+from vectapilot_api import main
+from vectapilot_api.config import Settings
+
+ORIGIN: Final = "https://api.vectapilot.example"
+STAGING: Final[dict[str, Any]] = {
+    "environment": "staging",
+    "public_origin": ORIGIN,  # a deployed environment needs one, https (M8 PR 1, M10 PR 5)
+    "trace_store": "on",  # P1
+}
+"""Staging as D3 (a) requires it: the fakes (the test default) and no paid opt-in."""
+PRODUCTION: Final[dict[str, Any]] = {
+    "environment": "production",
+    "llm_provider": "anthropic",
+    "anthropic_api_key": "not-a-real-key",
+    "api_allow_paid_llm": True,  # production is never fake, so the API needs the opt-in
+    "embeddings_provider": "voyage",
+    "voyage_api_key": "not-a-real-key",
+    "public_origin": ORIGIN,
+    "trace_store": "on",
+}
+DEPLOYED: Final[dict[str, dict[str, Any]]] = {"staging": STAGING, "production": PRODUCTION}
+
+
+def deployed_settings(environment: str, **overrides: Any) -> Settings:
+    return make_settings(**(DEPLOYED[environment] | overrides))
+
+
+def create_deployed_app(settings: Settings, **seams: Any) -> FastAPI:
+    """`create_app` for a deployed environment, with the owner URL out of the process and no trace
+    writer only while it runs (the R5 check reads the environment there and nowhere else; the
+    sink is built there): for module-scoped apps, where no function-scoped `monkeypatch` exists."""
+    with pytest.MonkeyPatch.context() as patch:
+        without_owner_url(patch)
+        no_trace_writer(patch)
+        return main.create_app(settings, **seams)
+
+
+def tools_off(destination: Path, *, drop: str | None = None) -> Path:
+    """The sample sandbox with `enabled_tools: []` for every business (D34: what production
+    requires), or with one business's folder dropped."""
+    folder = Path(shutil.copytree(SANDBOX_DIR, destination))
+    for tools in folder.glob("*/tools.json"):
+        data = json.loads(tools.read_text("utf-8"))
+        data["enabled_tools"] = []
+        tools.write_text(json.dumps(data), "utf-8")
+    if drop is not None:
+        shutil.rmtree(folder / drop)
+    return folder

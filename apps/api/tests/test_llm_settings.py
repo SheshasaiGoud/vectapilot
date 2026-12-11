@@ -244,9 +244,11 @@ def test_the_upper_limits_themselves_are_allowed() -> None:
 )
 def test_an_api_key_in_a_env_file_stops_startup(line: str, tmp_path: Path) -> None:
     # The plan's "tmp .env" test: the same file without the key resolves to test + fake (the
-    # process environment that conftest pinned beats `.env`); with the key, startup stops.
+    # process environment that conftest pinned beats `.env`); with the key, startup stops. The
+    # file names `local`: one naming a deployed environment is refused first (M10 PR 5,
+    # tests/test_environments.py).
     env_file = tmp_path / ".env"
-    others = "VECTAPILOT_ENVIRONMENT=production\nVECTAPILOT_LLM_PROVIDER=anthropic\n"
+    others = "VECTAPILOT_ENVIRONMENT=local\nVECTAPILOT_LLM_PROVIDER=anthropic\n"
     from_shell = {"environment", "llm_provider"}  # left to the environment conftest pinned
     fields = {k: v for k, v in TEST_SETTINGS_FIELDS.items() if k not in from_shell}
 

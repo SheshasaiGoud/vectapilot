@@ -140,6 +140,9 @@ from vectapilot_api.measure.summary import (
     summarise_run,
 )
 
+LLM_CLI_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""Where the measurement CLI runs (M10 PR 5): an allowlist, so `staging`, `production` and any
+environment added later are refused before any call, dry or live."""
 DATASET_DIR: Final = Path("evals", "datasets", "gateway_smoke", "v0.1")
 """The default dataset, relative to the repository root."""
 
@@ -849,6 +852,8 @@ def run(argv: Sequence[str] | None, io: Io) -> int:
         settings = io.load_settings(args.live)
     except ValidationError as error:  # its text names fields and rules, never a value
         return _fail(f"invalid settings; nothing was called: {error}")
+    if settings.environment not in LLM_CLI_ENVIRONMENTS:  # an allowlist (M10 PR 5, R6)
+        return _fail("vectapilot-llm runs only in local, test and ci; nothing was called")
     if args.live and settings.llm_provider != "anthropic":
         return _fail(
             "--live needs Settings to say llm_provider 'anthropic' (VECTAPILOT_LLM_PROVIDER), with"

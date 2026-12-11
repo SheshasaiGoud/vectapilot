@@ -42,11 +42,13 @@ PURGE: Final = ("purge-handoffs", "--business", BUSINESS)
 class Recorder:
     def __init__(self, outcome: Outcome = None, error: BaseException | None = None) -> None:
         self.calls: list[tuple[str, Command]] = []
+        self.environments: list[str] = []
         self.outcome = outcome
         self.error = error
 
-    def __call__(self, url: str, command: Command) -> Outcome:
+    def __call__(self, url: str, command: Command, environment: str) -> Outcome:
         self.calls.append((url, command))
+        self.environments.append(environment)
         if self.error is not None:
             raise self.error
         return self.outcome

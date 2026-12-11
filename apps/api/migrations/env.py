@@ -4,6 +4,11 @@ The database URL is the owner's, from `MigrationSettings` (`VECTAPILOT_MIGRATION
 never from alembic.ini, so no credentials are ever written to a committed file. It is not the API's
 URL: the API logs in as `vectapilot_app`, which owns nothing and cannot change the schema
 (ADR 0009).
+
+The database's deployment marker (M10 PR 5, zara's review S5) is checked online before any
+step: a database marked for another environment than `VECTAPILOT_ENVIRONMENT` is refused, an
+unmarked one is accepted (a first deploy upgrades before provisioning marks it), and a marked
+one is never downgraded (`db_provision.migration_guard`). Offline (`--sql`) touches no database.
 """
 
 import asyncio
@@ -15,6 +20,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from vectapilot_api.config import MigrationSettings
+from vectapilot_api.db_provision import migration_guard
 
 config = context.config
 if config.config_file_name is not None:
@@ -30,6 +36,10 @@ def database_url() -> str:
     return str(MigrationSettings().migration_database_url.get_secret_value())
 
 
+def environment() -> str:
+    return MigrationSettings().environment
+
+
 def run_migrations_offline() -> None:
     """Print the SQL instead of running it (`alembic upgrade head --sql`), e.g. for review."""
     context.configure(
@@ -43,7 +53,10 @@ def run_migrations_offline() -> None:
 
 
 def do_run_migrations(connection: Connection) -> None:
-    context.configure(connection=connection, target_metadata=target_metadata)
+    guard = migration_guard(connection, environment())
+    context.configure(
+        connection=connection, target_metadata=target_metadata, on_version_apply=guard
+    )
     with context.begin_transaction():
         context.run_migrations()
 

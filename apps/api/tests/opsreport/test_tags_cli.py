@@ -128,7 +128,9 @@ class Repo:
         self.out = io.StringIO()
         self.err = io.StringIO()
 
-    def read(self, url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def read(
+        self, url: str, business_id: str, window: ReportWindow, environment: str
+    ) -> ReportRows:
         self.reads += 1
         return self.rows
 
@@ -399,9 +401,11 @@ def test_an_aggregate_written_after_the_check_is_still_never_overwritten(tmp_pat
     the exclusive create refuses and keeps the other file (mutation M28)."""
     repo = Repo(tmp_path)
 
-    def read_then_race(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def read_then_race(
+        url: str, business_id: str, window: ReportWindow, environment: str
+    ) -> ReportRows:
         (repo.run_dir / TAG_FILE_MD).write_text("kept", "utf-8")
-        return repo.read(url, business_id, window)
+        return repo.read(url, business_id, window, environment)
 
     assert repo(repo.args(), read=read_then_race) == 1
 
@@ -418,9 +422,11 @@ def test_a_second_file_written_after_the_check_leaves_neither_of_this_runs(
     the `.md` is removed again, so a later run is not stuck on a half-written pair (diego 4)."""
     repo = Repo(tmp_path)
 
-    def read_then_race(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def read_then_race(
+        url: str, business_id: str, window: ReportWindow, environment: str
+    ) -> ReportRows:
         (repo.run_dir / TAG_FILE_JSON).write_text("kept", "utf-8")
-        return repo.read(url, business_id, window)
+        return repo.read(url, business_id, window, environment)
 
     assert repo(repo.args(), read=read_then_race) == 1
 
@@ -445,10 +451,12 @@ def test_a_relative_run_folder_is_written_where_it_was_checked(
     argv[argv.index("--tags-out") + 1] = str(Path("link") / RUN_NAME)
     argv[argv.index("--join") + 1] = str(repo.join.relative_to(tmp_path))
 
-    def read_then_repoint(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def read_then_repoint(
+        url: str, business_id: str, window: ReportWindow, environment: str
+    ) -> ReportRows:
         link.unlink()
         link.symlink_to(decoy.parent, target_is_directory=True)
-        return repo.read(url, business_id, window)
+        return repo.read(url, business_id, window, environment)
 
     assert repo(argv, read=read_then_repoint) == 0, repo.err.getvalue()
 
@@ -555,7 +563,7 @@ def test_a_dry_runs_printed_command_writes_its_aggregate(tmp_path: Path) -> None
     code = main(
         argv,
         settings=settings,
-        read=lambda url, business, window: rows,
+        read=lambda url, business, window, environment: rows,
         git=lambda: GitInfo(root=root, commit="abc1234", uncommitted_changes=False),
         clock=lambda: NOW,
         costs=pending_costs,

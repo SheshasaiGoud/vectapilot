@@ -7,7 +7,7 @@ import dataclasses
 import io
 import json
 import tomllib
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
 from datetime import UTC, date, datetime, timedelta
 from fractions import Fraction
@@ -30,6 +30,7 @@ from tests.evalrun.helpers import (
 )
 from vectapilot_api.answer.prompt import PROMPT_VERSION
 from vectapilot_api.config import Settings
+from vectapilot_api.db import DeploymentMismatch
 from vectapilot_api.evalrun import cli
 from vectapilot_api.evalrun.cli import Io, Refused, committed_dev_run
 from vectapilot_api.evalrun.dryrun import DRY_RUN_ANSWER
@@ -201,6 +202,19 @@ class World:
     clock: list[datetime] = field(default_factory=lambda: [datetime(2026, 10, 22, 9, tzinfo=UTC)])
     metrics: PreparedMetrics = field(default_factory=prepared)
     stdout_terminal: bool = True
+    markers: list[tuple[str, str | None]] = field(default_factory=list)
+    """M10 PR 5: each entry check of the databases' deployment markers (environment, owner URL)."""
+    marker_refusal: str | None = None
+
+    def database_marker(
+        self, urls: Sequence[str | None], environment: str, timeout_s: float
+    ) -> None:
+        app_url, owner_url = urls
+        assert app_url == str(self.settings.database_url.get_secret_value())
+        assert timeout_s == self.settings.readiness_timeout_seconds
+        self.markers.append((environment, owner_url))
+        if self.marker_refusal is not None:
+            raise DeploymentMismatch(self.marker_refusal)
 
     def now(self) -> datetime:
         self.clock[0] += timedelta(seconds=1)
@@ -219,6 +233,7 @@ class World:
             metrics=self.metrics.functions(),
             head_paths=lambda root, under: [p for p in self.head if p.is_relative_to(under)],
             head_ref=lambda root: HEAD_REF,
+            database_marker=self.database_marker,
         )
 
     def run(self, *args: str) -> int:
@@ -1389,3 +1404,28 @@ def test_latency_refuses_a_paid_embedder_and_writes_nothing(
 
     assert not list(world.root.glob("evals/reports/latency/*"))
     assert "nothing was sent" in capsys.readouterr().err
+
+
+# ── M10 PR 5: the databases' deployment markers, checked at the entry ────────────────────────
+
+OWNER_STAND_IN: Final = "postgresql+asyncpg://owner:test-only@127.0.0.1:1/x"
+
+
+@pytest.mark.parametrize("command", [("run", "--split", "dev"), ("ingest",)])
+def test_the_marker_check_runs_before_anything_is_executed(
+    world: World, command: tuple[str, ...], capsys: pytest.CaptureFixture[str]
+) -> None:
+    world.marker_refusal = "zq7marker-refusal"
+
+    assert world.run(*command) == 1
+
+    assert world.markers == [("test", OWNER_STAND_IN)]
+    assert world.execute.calls == []
+    assert run_dirs(world) == []
+    assert "zq7marker-refusal" in capsys.readouterr().err
+
+
+def test_an_unmarked_database_lets_the_run_through(world: World) -> None:
+    assert world.run("ingest") == 0
+    assert world.markers == [("test", OWNER_STAND_IN)]
+    assert len(world.execute.calls) == 1

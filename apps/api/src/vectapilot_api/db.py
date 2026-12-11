@@ -23,17 +23,18 @@ reach the next checkout either.
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator
+from collections.abc import AsyncIterator, Sequence
 from contextlib import asynccontextmanager
-from typing import Final
+from typing import Final, get_args
 
 from pydantic import TypeAdapter, ValidationError
 from sqlalchemy import event, text
 from sqlalchemy.engine.interfaces import AdaptedConnection, DBAPIConnection
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
-from sqlalchemy.pool import ConnectionPoolEntry, PoolResetState
+from sqlalchemy.pool import ConnectionPoolEntry, NullPool, PoolResetState
 
+from vectapilot_api.config import DEPLOYED_ENVIRONMENTS, LOCAL_ENVIRONMENTS, Environment
 from vectapilot_api.gateway.types import BusinessId
 
 logger = logging.getLogger("vectapilot_api.db")
@@ -187,15 +188,171 @@ def reset_business_on_return(
     dbapi_connection.run_async(lambda connection: connection.execute(RESET_BUSINESS))
 
 
-def create_api_engine(url: str, **pool_options: int) -> AsyncEngine:
+def create_api_engine(
+    url: str, *, environment: Environment | None = None, **pool_options: int
+) -> AsyncEngine:
     """The API's engine (ADR 0009): a pool of `vectapilot_app` connections that each reset the
     business when they return (`reset_business_on_return`). `hide_parameters`: a database error's
     text never carries the bound values (document text, vectors) into a log or a traceback.
-    `pool_options` (`pool_size`, `max_overflow`) are for tests that need a pool of one."""
+    `pool_options` (`pool_size`, `max_overflow`) are for tests that need a pool of one.
+
+    `environment` (M10 PR 5): the process's own `Settings.environment`; every new connection then
+    checks the database's marker first (`check_deployment_on_connect`). Every caller in `src`
+    passes it (a static test), except `evalrun/` (M3's fenced window), whose entry check reads the
+    marker instead (`require_marked_for`). None is for tests and that one path only."""
     engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True, **pool_options)
     # Pool events attach to the sync engine; an AsyncEngine refuses them.
     event.listen(engine.sync_engine, "reset", reset_business_on_return)
+    if environment is not None:
+        check_deployment_on_connect(engine, environment)
     return engine
+
+
+# ── The database's deployment marker (M10 PR 5, ADR 0021 decision 3; ananya B1) ──────────────
+
+DEPLOYMENT_MARKER: Final = "vectapilot.deployment"
+"""The marker's name. Since 2026-12-11 (shesha) the marker is the database's comment, written by
+provisioning as `COMMENT ON DATABASE <db> IS 'vectapilot.deployment=<environment>'`
+(`db_provision`): a database-level custom parameter needs a superuser or `GRANT SET ON PARAMETER`
+(SQLSTATE 42501 for a NOSUPERUSER owner, proved by PR 5's S1 test), and a comment needs only
+ownership. Any role reads it, and no session setting can mask it (zara's Q7, N6)."""
+MARKER_PREFIX: Final = f"{DEPLOYMENT_MARKER}="
+READ_DEPLOYMENT: Final = (
+    "SELECT shobj_description(d.oid, 'pg_database') FROM pg_database d"
+    " WHERE d.datname = current_database()"
+)
+"""The database's comment: NULL when it has none."""
+ENVIRONMENTS: Final = frozenset(get_args(Environment))
+
+
+def marker_comment(environment: str) -> str:
+    """The exact comment provisioning writes for `environment` (`parse_marker` reads it back)."""
+    return f"{MARKER_PREFIX}{environment}"
+
+
+DEPLOYMENT_MISMATCH: Final = (
+    "the database's deployment marker (vectapilot.deployment) does not match"
+    " VECTAPILOT_ENVIRONMENT: refused before any statement (ADR 0021; an unmarked database is"
+    " local, test or ci, and a marked one only its own environment's)"
+)
+"""Fixed text (R7): it names the marker and the variable, never the marker's value."""
+FOREIGN_COMMENT: Final = (
+    "the database has a comment that is not a deployment marker"
+    " (vectapilot.deployment=<environment>): refused, never read as unmarked (ADR 0021);"
+    " nothing was changed"
+)
+"""Fixed text (R7): never the comment itself."""
+MARKER_UNREAD: Final = (
+    "the database's deployment marker (vectapilot.deployment) could not be read: a marker that"
+    " cannot be read is not a match"
+)
+"""Fixed text (R7): the error's class name follows in parentheses, never its message or a URL."""
+
+
+class DeploymentMismatch(UnsafeDatabaseRole):
+    """The database belongs to another environment than this process's. A subclass of
+    `UnsafeDatabaseRole`, so every caller that already stops on an unsafe database stops here."""
+
+
+class MarkerUnread(DeploymentMismatch):
+    """The marker could not be read (a connection error or a timeout): refused as a mismatch."""
+
+
+class ForeignComment(MarkerUnread):
+    """The database's comment is neither empty nor exactly one of our markers: refused in every
+    environment (fail closed: a foreign comment is never "unmarked"), and never overwritten."""
+
+
+def parse_marker(comment: str | None) -> str | None:
+    """The one parser of the database comment (every reader goes through it): None for an
+    unmarked database (no comment, or ''), the environment for exactly
+    `vectapilot.deployment=<environment>` with an environment of `Environment`, and
+    `ForeignComment` for anything else: no trimming, no case folding."""
+    if comment is None or comment == "":
+        return None
+    if comment.startswith(MARKER_PREFIX):
+        environment = comment.removeprefix(MARKER_PREFIX)
+        if environment in ENVIRONMENTS:
+            return environment
+    raise ForeignComment(FOREIGN_COMMENT)
+
+
+def require_deployment(comment: str | None, environment: str) -> None:
+    """Raise `DeploymentMismatch` unless the database's comment fits `environment` (this
+    process's): an unmarked database only for local, test and ci; a marked one only for a
+    deployed environment of the same name. Anything else, a `local` marker or a foreign comment
+    included, is refused (fail closed)."""
+    marker = parse_marker(comment)
+    if marker is None:
+        if environment in LOCAL_ENVIRONMENTS:
+            return
+    elif marker == environment and environment in DEPLOYED_ENVIRONMENTS:
+        return
+    raise DeploymentMismatch(DEPLOYMENT_MISMATCH)
+
+
+def check_deployment_on_connect(engine: AsyncEngine, environment: Environment) -> None:
+    """Read the marker on every new connection of `engine`, the first included, before the pool
+    hands it to anyone, and refuse a mismatch (`require_deployment`).
+
+    SQLAlchemy's pool `connect` event (2.1.4 `pool/base.py`, `_ConnectionRecord.__connect`):
+    it runs after the dialect's own setup, an exception it raises reaches the caller of
+    `engine.connect()` unchanged, and the connection it was given is closed then ("stranded by a
+    failed connect event"), never pooled. So no statement of the caller's ever runs on a
+    database marked for another environment. One round trip per new connection, not per query.
+    """
+
+    def check(dbapi_connection: DBAPIConnection, connection_record: ConnectionPoolEntry) -> None:
+        if not isinstance(dbapi_connection, AdaptedConnection):
+            raise TypeError("the deployment marker check needs an asyncio driver (asyncpg)")
+        comment = dbapi_connection.run_async(
+            lambda connection: connection.fetchval(READ_DEPLOYMENT)
+        )
+        require_deployment(comment, environment)
+
+    event.listen(engine.sync_engine, "connect", check)
+
+
+def create_command_engine(url: str, *, environment: Environment) -> AsyncEngine:
+    """A command's engine (M10 PR 5): the owner CLIs' and the guards scan's (which connects as the
+    app role), hence not "owner" in the name. No pool (`NullPool`: one connection per use, closed
+    after, so nothing carries over), `hide_parameters` as the API's, and the marker checked on
+    connect for `environment`, the command's own `VECTAPILOT_ENVIRONMENT`."""
+    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+    check_deployment_on_connect(engine, environment)
+    return engine
+
+
+async def require_marked_for(
+    urls: tuple[str, ...], environment: Environment, *, timeout_s: float
+) -> None:
+    """Connect once to each of `urls` with the marker check (`create_command_engine`) and close
+    again, each within `timeout_s`: `DeploymentMismatch` for a database of another environment.
+    For an entry check whose own engines carry no check (`evalrun`, M3's window). A connection
+    error or a timeout propagates: the caller refuses, since a marker that cannot be read is not
+    a match."""
+    for url in urls:
+        engine = create_command_engine(url, environment=environment)
+        try:
+            async with asyncio.timeout(timeout_s), engine.connect():
+                pass
+        finally:
+            await engine.dispose()
+
+
+def require_markers(urls: Sequence[str | None], environment: Environment, timeout_s: float) -> None:
+    """The synchronous entry check for a command whose own engines carry no marker check
+    (`evalrun`, fenced in M3's window: zara's PR 5 review, N4, moved it here): every URL given
+    (None skipped) must be a database of `environment` (`require_marked_for`).
+    `DeploymentMismatch` for another environment's database, `MarkerUnread` when it cannot
+    tell."""
+    given = tuple(url for url in urls if url is not None)
+    try:
+        asyncio.run(require_marked_for(given, environment, timeout_s=timeout_s))
+    except DeploymentMismatch:
+        raise
+    except (OSError, SQLAlchemyError, TimeoutError) as error:
+        raise MarkerUnread(f"{MARKER_UNREAD} ({type(error).__name__})") from None
 
 
 @asynccontextmanager

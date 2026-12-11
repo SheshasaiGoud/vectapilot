@@ -827,11 +827,25 @@ async def test_the_store_bounds_its_transaction_then_inserts_each_kind_of_row() 
     assert STATEMENT_TIMEOUT.text.endswith(", true)")
 
 
-async def test_the_writers_engine_is_its_own_one_connection_app_role_engine() -> None:
+async def test_the_writers_engine_is_its_own_one_connection_app_role_engine(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from vectapilot_api import db as db_module
+
+    checked: list[str] = []
+    real_check = db_module.check_deployment_on_connect
+
+    def recording(engine: Any, environment: str) -> None:
+        checked.append(environment)
+        real_check(engine, environment)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(db_module, "check_deployment_on_connect", recording)
     store = open_trace_store(
         "postgresql+asyncpg://vectapilot_app:not-a-real-secret@127.0.0.1:1/vectapilot",
         statement_timeout_s=2.0,
+        environment="staging",
     )
+    assert checked == ["staging"]  # M10 PR 5: the marker is read on the writer's connection too
     engine = store._engine
     assert engine is not None
     pool = engine.pool

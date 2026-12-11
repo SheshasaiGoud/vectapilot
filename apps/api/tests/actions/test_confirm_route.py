@@ -116,7 +116,7 @@ def post(
         return client.post(path, json=body, headers=HEADERS), stand_in
 
 
-@pytest.mark.usefixtures("registered")
+@pytest.mark.usefixtures("registered", "deployed_process")
 def test_production_refuses_the_route_before_the_service() -> None:
     settings = make_settings(
         environment="production",
@@ -126,6 +126,7 @@ def test_production_refuses_the_route_before_the_service() -> None:
         embeddings_provider="voyage",
         voyage_api_key="not-a-real-key",
         public_origin="https://api.vectapilot.example",  # production needs one (M8 PR 1)
+        trace_store="on",  # a deployed environment needs it (M10 PR 5, P1)
     )
 
     response, stand_in = post(EXECUTED, settings)

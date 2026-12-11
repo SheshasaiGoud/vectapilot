@@ -126,7 +126,7 @@ def log_text(caplog: pytest.LogCaptureFixture) -> str:
 # ── The order of checks ──────────────────────────────────────────────────────────────────────
 
 
-@pytest.mark.usefixtures("registered")
+@pytest.mark.usefixtures("registered", "deployed_process")
 def test_production_refuses_the_route_before_anything_is_read(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -144,6 +144,8 @@ def test_production_refuses_the_route_before_anything_is_read(
         extraction_config_dir=EXTRACTION_DIR,
         corpus_dir=CORPUS_DIR,
         public_origin="https://api.vectapilot.example",  # production needs one (M8 PR 1)
+        trace_store="on",  # a deployed environment needs it (M10 PR 5, P1)
+        health_handoff_only_acknowledged=True,  # D18: agent_router is off
     )
     response, store, provider = post(settings=settings)
 

@@ -37,6 +37,10 @@ sandbox reset); no owner URL; a business id, staff id or name that is not valid;
 without `VECTAPILOT_PUBLIC_ORIGIN`; and, after the database answered, a member that is missing,
 disabled (for `issue-link`) or already disabled. A database error prints its type and SQLSTATE
 only, never its text. Exit codes: 0 done · 1 refused or failed · 2 invalid arguments.
+
+**The database names its environment** (M10 PR 5): the owner engine reads the database's marker
+on connect and refuses, before any statement, a database marked for another environment than
+`VECTAPILOT_ENVIRONMENT` (`db.create_command_engine`).
 """
 
 import argparse
@@ -50,15 +54,18 @@ from typing import Annotated, Final, TextIO
 from uuid import UUID
 
 from pydantic import Field, TypeAdapter, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
 from vectapilot_api.auth.origins import Origin
 from vectapilot_api.auth.store import DISPLAY_NAME_MAX, MAX_LINK_LIFETIME_S, StaffRole
-from vectapilot_api.config import Environment, MigrationSettings
-from vectapilot_api.db import InvalidBusinessId, business_transaction, parse_business_id
+from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
+from vectapilot_api.db import (
+    DeploymentMismatch,
+    InvalidBusinessId,
+    business_transaction,
+    create_command_engine,
+    parse_business_id,
+)
 from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.llm_cli import GitError, GitInfo, read_git
 from vectapilot_api.staff.export import (
@@ -87,13 +94,9 @@ SAMPLE_CORPUS: Final = Path("data", "sample")
 _DISPLAY_NAME: Final = TypeAdapter(Annotated[SingleLine, Field(max_length=DISPLAY_NAME_MAX)])
 
 
-class StaffCliSettings(BaseSettings):
+class StaffCliSettings(VectaPilotSettings):
     """What the command reads besides the owner URL: the environment (required), the API's public
     origin (for the link) and the link's lifetime."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
 
     environment: Environment
     public_origin: Origin | None = None
@@ -140,9 +143,10 @@ Outcome = UUID | IssuedLink | bool | Candidates | int | None
 one was disabled now · `export-candidates`: the rows read · `purge-handoffs`: how many changed."""
 
 
-async def run_with_owner(url: str, command: Command) -> Outcome:
-    """`command` in one owner transaction of its business (committed on success)."""
-    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+async def run_with_owner(url: str, command: Command, environment: Environment) -> Outcome:
+    """`command` in one owner transaction of its business (committed on success), on an engine
+    that refuses a database marked for another environment (M10 PR 5)."""
+    engine = create_command_engine(url, environment=environment)
     try:
         async with business_transaction(engine, command.business_id) as connection:
             if isinstance(command, Add):
@@ -162,11 +166,12 @@ async def run_with_owner(url: str, command: Command) -> Outcome:
         await engine.dispose()
 
 
-Run = Callable[[str, Command], Outcome]
+Run = Callable[[str, Command, Environment], Outcome]
+"""(the owner's URL, the command, the command's own environment) -> its outcome."""
 
 
-def run_owner(url: str, command: Command) -> Outcome:
-    return asyncio.run(run_with_owner(url, command))
+def run_owner(url: str, command: Command, environment: Environment) -> Outcome:
+    return asyncio.run(run_with_owner(url, command, environment))
 
 
 def owner_url() -> str | None:
@@ -282,9 +287,11 @@ def main(
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     try:
-        outcome = run(owner, command)
+        outcome = run(owner, command, cli_settings.environment)
     except PurgeRefused:
         return refuse("the purge ran outside its business's transaction")
+    except DeploymentMismatch as mismatch:
+        return refuse(str(mismatch))
     except (SQLAlchemyError, OSError) as error:
         print(f"staff {action} failed, nothing changed: {failed(error)}", file=stderr)
         return 1
@@ -327,7 +334,9 @@ def _export(
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     try:
-        candidates = run(owner, ExportCandidates(business_id))
+        candidates = run(owner, ExportCandidates(business_id), cli_settings.environment)
+    except DeploymentMismatch as mismatch:
+        return refuse(str(mismatch))
     except (SQLAlchemyError, OSError) as error:
         return refuse(f"the database could not be read, nothing written: {failed(error)}")
     if not isinstance(candidates, Candidates):  # pragma: no cover (run's contract)

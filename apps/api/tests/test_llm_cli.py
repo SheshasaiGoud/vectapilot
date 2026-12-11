@@ -1536,3 +1536,24 @@ def test_a_call_owns_exactly_one_record_with_its_trace_id() -> None:
     assert llm_cli.own_record([line, line], first.trace_id) is None  # two records
     assert llm_cli.own_record([], first.trace_id) is None  # none
     assert llm_cli.own_record(["not json"], first.trace_id) is None  # unreadable
+
+
+@pytest.mark.parametrize("environment", ["staging"])
+def test_a_deployed_environment_is_refused_before_any_call(
+    world: World,
+    tiny: Path,
+    environment: str,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    # M10 PR 5: an allowlist (`LLM_CLI_ENVIRONMENTS`). Production is refused by Settings already
+    # (a dry run's fake provider is invalid there); staging's Settings are valid, so the CLI's own
+    # check is what stops it, dry run included.
+    world.settings = make_settings(environment=environment)
+    monkeypatch.setattr(llm_cli, "plan_calls", lambda *a, **k: pytest.fail("planned a call"))
+
+    assert run(["--dataset", str(tiny)], world.io()) == EXIT_FAILED
+    assert capsys.readouterr().err == (
+        "vectapilot-llm: vectapilot-llm runs only in local, test and ci; nothing was called\n"
+    )
+    assert not (world.root / "evals" / "reports").exists()  # nothing written

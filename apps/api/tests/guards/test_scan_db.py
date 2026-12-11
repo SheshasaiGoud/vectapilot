@@ -164,7 +164,7 @@ async def test_as_the_app_role_each_business_sees_only_its_own_approved_chunks(
 ) -> None:
     matcher = matcher_for(*planted)
     for me in planted:
-        report = await scan_as_app(app_url(), me.business_id, guards_of(me), matcher)
+        report = await scan_as_app(app_url(), me.business_id, guards_of(me), matcher, "test")
 
         assert report.screened == 2  # the approved document's two chunks; never the draft
         assert report.flagged == (FlaggedChunk(me.poisoned_id, (Finding.INJECTION_PHRASE,)),)
@@ -203,7 +203,7 @@ async def test_a_role_that_skips_rls_is_refused_before_any_chunk_is_read(
 ) -> None:
     me = planted[0]
     with pytest.raises(UnsafeDatabaseRole):
-        await scan_as_app(owner_url(), me.business_id, guards_of(me), matcher_for(*planted))
+        await scan_as_app(owner_url(), me.business_id, guards_of(me), matcher_for(*planted), "test")
 
 
 def passed(config: GuardConfig, matcher: Matcher) -> SelftestResult:

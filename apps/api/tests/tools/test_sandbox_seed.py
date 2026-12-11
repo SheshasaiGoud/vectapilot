@@ -25,7 +25,7 @@ from vectapilot_api.tools.sandbox import (
     DELETES,
     RESET_STATEMENTS,
     RESET_TABLES,
-    SANDBOX_ENVIRONMENTS,
+    SANDBOX_RESET_ENVIRONMENTS,
     OrderStatus,
     SeedOrder,
     SeedSlot,
@@ -196,8 +196,10 @@ def test_the_reset_deletes_children_first_and_never_the_audit() -> None:
     assert "businesses" not in " ".join(sql(d) for d in DELETES)
 
 
-def test_the_reset_runs_where_the_business_header_does() -> None:
-    assert SANDBOX_ENVIRONMENTS == HEADER_ENVIRONMENTS == {"local", "test", "ci"}
+def test_the_reset_runs_where_the_business_header_does_and_on_staging() -> None:
+    # M10 PR 5 (D11 (a)): the one named exception to the local-only sets; never production.
+    assert {"local", "test", "ci"} == HEADER_ENVIRONMENTS
+    assert {"local", "test", "ci", "staging"} == SANDBOX_RESET_ENVIRONMENTS
 
 
 def test_the_reset_tables_and_the_audit_are_the_migrations_tables() -> None:

@@ -17,6 +17,10 @@ settings, files, class names and SQLSTATEs only (a database message can hold row
 
 Exit codes: 0 scanned (flagged chunks or none) · 1 refused or failed (nothing listed) · 2 invalid
 arguments.
+
+**The database names its environment** (M10 PR 5): the app-role engine reads the database's
+marker on connect and refuses a database marked for another environment than
+`VECTAPILOT_ENVIRONMENT` (default `local`, as the API's: an unmarked database).
 """
 
 import argparse
@@ -27,12 +31,17 @@ from pathlib import Path
 from typing import TextIO
 
 from pydantic import PostgresDsn, Secret, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
-from vectapilot_api.db import Database, InvalidBusinessId, UnsafeDatabaseRole, parse_business_id
+from vectapilot_api.config import Environment, VectaPilotSettings
+from vectapilot_api.db import (
+    Database,
+    DeploymentMismatch,
+    InvalidBusinessId,
+    UnsafeDatabaseRole,
+    create_command_engine,
+    parse_business_id,
+)
 from vectapilot_api.guards.config import (
     BusinessGuards,
     GuardConfig,
@@ -52,29 +61,30 @@ from vectapilot_api.guards.selftest import (
 PROG = "python -m vectapilot_api.guards"
 
 
-class ScanSettings(BaseSettings):
-    """What the command reads: the API's own database URL (the app role) and the guard folder."""
+class ScanSettings(VectaPilotSettings):
+    """What the command reads: the API's own database URL (the app role) and the guard folder, and
+    the environment the database's marker must match (M10 PR 5)."""
 
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
-
+    environment: Environment = "local"
     database_url: Secret[PostgresDsn]
     guard_config_dir: Path
     corpus_dir: Path
 
 
-Scan = Callable[[str, str, BusinessGuards, Matcher], Coroutine[object, object, ScanReport]]
-"""(the app role's URL, the business, its guards, the matcher) -> the report."""
+Scan = Callable[
+    [str, str, BusinessGuards, Matcher, Environment], Coroutine[object, object, ScanReport]
+]
+"""(the app role's URL, the business, its guards, the matcher, the environment) -> the report."""
 
 
 async def scan_as_app(
-    url: str, business_id: str, guards: BusinessGuards, matcher: Matcher
+    url: str, business_id: str, guards: BusinessGuards, matcher: Matcher, environment: Environment
 ) -> ScanReport:
     """The scan on its own engine as `vectapilot_app` (`Database`: the role check first). One
     connection, closed on return (`NullPool`): nothing is pooled, so no business can carry over;
-    `hide_parameters` as the API's engine (`db.create_api_engine`)."""
-    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+    `hide_parameters` as the API's engine (`db.create_api_engine`); the database's marker read on
+    connect (`db.create_command_engine`'s engine: the same three properties, whatever the role)."""
+    engine = create_command_engine(url, environment=environment)
     try:
         return await scan_business(DatabaseChunks(Database(engine)), business_id, guards, matcher)
     finally:
@@ -132,7 +142,17 @@ def main(
         return refuse(f"the term matcher is not available ({checked.status.value}, M7 H1)")
     url = str(scan_settings.database_url.get_secret_value())
     try:
-        report = asyncio.run(scan(url, business_id, config.for_business(business_id), matcher))
+        report = asyncio.run(
+            scan(
+                url,
+                business_id,
+                config.for_business(business_id),
+                matcher,
+                scan_settings.environment,
+            )
+        )
+    except DeploymentMismatch as mismatch:
+        return refuse(str(mismatch))
     except UnsafeDatabaseRole:
         return refuse("VECTAPILOT_DATABASE_URL must connect as vectapilot_app (ADR 0009)")
     except ScanFailed as failed:

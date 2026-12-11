@@ -35,11 +35,18 @@ from vectapilot_api.cache.config import (
     require_uncached,
 )
 from vectapilot_api.config import (
+    DEPLOYED_ENVIRONMENTS,
     GUARD_OFF_ENVIRONMENTS,
     WIDGET_HTTP_ORIGIN_ENVIRONMENTS,
     Settings,
 )
 from vectapilot_api.db import Database, create_api_engine
+from vectapilot_api.deployed import (
+    require_health_acknowledged,
+    require_log_masking,
+    require_matcher,
+    require_tools_off,
+)
 from vectapilot_api.embeddings.catalog import load_embedding_catalog
 from vectapilot_api.embeddings.factory import build_embedder
 from vectapilot_api.embeddings.runner import EmbeddingRunner, batch_deadline_s
@@ -185,6 +192,7 @@ def trace_store_for(settings: Settings) -> TraceStore:
     return open_trace_store(
         str(settings.database_url.get_secret_value()),
         statement_timeout_s=settings.trace_write_timeout_seconds,
+        environment=settings.environment,
     )
 
 
@@ -284,6 +292,14 @@ def create_app(
     Every paid provider in Settings (`llm_provider`, `embeddings_provider`) needs
     `api_allow_paid_llm` (ADR 0006 Exposure, 2026-10-22 and D9 2026-10-23), injected provider or
     not: the rule reads Settings only.
+
+    **A deployed environment** (`staging`, `production`; M10 PR 5, ADR 0021 decision 3) also
+    refuses to start without masked log lines, with a placeholder limit or budget, with
+    `trace_store` off or the owner URL in its environment (`require_deployed_settings`), with a
+    health business and `agent_router = off` but no hand-off-only acknowledgement, and
+    (production) on the self-test's `matcher_unavailable` or with a tool enabled
+    (`vectapilot_api.deployed`); it serves no `/docs`, `/redoc` or `/openapi.json` (P2), and its
+    engines refuse a database marked for another environment (`db.check_deployment_on_connect`).
     """
     settings = settings or Settings()  # values come from the environment
     if matcher is not None and settings.environment not in GUARD_OFF_ENVIRONMENTS:
@@ -297,7 +313,9 @@ def create_app(
         raise TypeError("the extraction route's provider is a FakeProvider in M6 (E11)")
     extraction_fake = FakeProvider() if extraction_provider is None else extraction_provider
     # M7 PR 3 (G10): the app's lines are redacted; the M1 CLI and the MCP server keep plain JSON.
-    configure_logging(settings.log_level, redact=True)
+    masked = configure_logging(settings.log_level, redact=True)
+    # Fail fast (D18 (a), M10 PR 5): a deployed stack never logs unmasked free text.
+    require_log_masking(settings, masked=masked)
     # Fail fast (ADR 0006, amended 2026-10-22 and 2026-10-23): M7's budgets cover only the guarded
     # routes' model calls (G9), so embeddings, and every answer and search while `guard_answer` is
     # off, stay uncapped paid calls: a paid provider without the opt-in stops the server here.
@@ -308,6 +326,9 @@ def create_app(
     settings.require_guard_config()
     # Fail fast (M8 PR 1, S5): in production the session routes need the API's own origin.
     settings.require_public_origin()
+    # Fail fast (M10 PR 5; D18 (a), P1, R5): explicit limits and budget, the trace store on, and
+    # no owner URL in a deployed API's environment.
+    settings.require_deployed_settings()
     # Fail fast (ADR 0006): an invalid catalog, or an alias whose model has no price, stops the
     # app here, before it serves anything. The answer's alias must exist too (M2 PR 6).
     catalog = load_catalog()
@@ -375,6 +396,8 @@ def create_app(
         guard_selftest = run_selftest(guards)
         if guard_selftest.status is SelftestStatus.MATCHER_UNAVAILABLE:
             logger.warning(GUARD_SELFTEST, extra={"status": guard_selftest.status.value})
+    # Fail fast (D18 (a), M10 PR 5): production refuses the stub matcher; staging only warns.
+    require_matcher(settings, guard_selftest)
     # Production refused this above; local, test and ci say why every guarded message will be
     # handed off [proposal]. Fixed codes only, never a term.
     if settings.guards_not_configured():
@@ -397,6 +420,10 @@ def create_app(
     # hand-off, so it may not be the outcome while a customer can see it through a widget.
     if settings.rag_weak_evidence_outcome == "handoff" and widgets.any_enabled():
         raise WidgetConfigError(WEAK_EVIDENCE_HANDOFF_REFUSED)
+    # Fail fast (D34 (a), D18 (a), M10 PR 5): production's tools are `enabled_tools: []` for every
+    # business, and a deployed health business with the router off needs the acknowledgement.
+    require_tools_off(settings, tools, widgets)
+    require_health_acknowledged(settings, served, widgets)
     # Fail fast (M8 PR 2b, D2 (a)): `ui_dir`, when set, must be a folder (UiDirError); Settings
     # requires `public_origin` with it. Its pages need not exist yet: a missing one is a 404.
     ui = None
@@ -419,7 +446,11 @@ def create_app(
         # The secret DSNs are unwrapped only here, straight into the clients — never into a log.
         # `create_api_engine`: bound values never in an error's text, and the pool-return reset
         # of `app.business_id` (M3 PR 1, ADR 0009 amendment).
-        engine = create_api_engine(str(settings.database_url.get_secret_value()))
+        # M10 PR 5: every new connection reads the database's marker first and refuses one of
+        # another environment (DeploymentMismatch, an UnsafeDatabaseRole: startup stops below).
+        engine = create_api_engine(
+            str(settings.database_url.get_secret_value()), environment=settings.environment
+        )
         database = Database(engine)
         # ADR 0009: a role that could skip or switch off RLS (superuser, BYPASSRLS, owner of a
         # relation, or a member of such a role) stops startup here (UnsafeDatabaseRole).
@@ -683,8 +714,16 @@ def create_app(
         await app.state.db_engine.dispose()
         logger.info("shutdown")
 
+    # P2 (M10 PR 5): a deployed stack serves no API docs or schema; local, test and ci keep them.
+    docs = settings.environment not in DEPLOYED_ENVIRONMENTS
     app = FastAPI(
-        title="VectaPilot API", version=__version__, lifespan=lifespan, telemetry=TELEMETRY_OFF
+        title="VectaPilot API",
+        version=__version__,
+        lifespan=lifespan,
+        telemetry=TELEMETRY_OFF,
+        docs_url="/docs" if docs else None,
+        redoc_url="/redoc" if docs else None,
+        openapi_url="/openapi.json" if docs else None,
     )
     app.state.settings = settings
     app.state.catalog = catalog
