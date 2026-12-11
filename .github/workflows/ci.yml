@@ -476,6 +476,210 @@ jobs:
           docker logs api
           exit 1
 
+  # M10 PR 13 (ADR 0021 decision 2, D5; R3): the deploy image, built here and only here (never on
+  # a laptop), from the repository root with apps/api/Dockerfile.deploy, on every pull request
+  # and every push to main. The root .dockerignore decides the build context
+  # (tests/deploy/test_build_context.py, in the `api` shards); this job checks the image itself.
+  # Not a required check until shesha changes the setting (rule 1). No registry credential here:
+  # on main, the tested image goes as a one-day artifact to `deploy-image-push` below, the only
+  # job that can write a package.
+  deploy-image:
+    name: deploy image (build, contents)
+    runs-on: ubuntu-24.04
+    # Three base images, `npm ci` and the product build, `uv sync`: an estimate of 5-8 minutes
+    # until the first runs measure it; 25 stops a hang.
+    timeout-minutes: 25
+    outputs:
+      image-id: ${{ steps.build.outputs.image-id }}
+    steps:
+      # The build reads no git history and needs no token (.git never enters the context).
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      # BuildKit (Docker's default builder on the runner) reads the root .dockerignore. The labels
+      # link a pushed package to this repository and name the commit; the event's values come in
+      # through env, never `${{ }}` inside `run:`. The image ID is set on its own line, so a
+      # failing inspect stops the step (`bash -e`).
+      - name: Build the deploy image (repository root as the context)
+        id: build
+        env:
+          SOURCE: ${{ github.server_url }}/${{ github.repository }}
+          REVISION: ${{ github.sha }}
+        run: |
+          docker build --file apps/api/Dockerfile.deploy --platform linux/amd64 \
+            --label "org.opencontainers.image.source=$SOURCE" \
+            --label "org.opencontainers.image.revision=$REVISION" \
+            --tag vectapilot-deploy:ci .
+          IMAGE_ID="$(docker image inspect --format '{{.Id}}' vectapilot-deploy:ci)"
+          echo "image-id=$IMAGE_ID" >> "$GITHUB_OUTPUT"
+
+      # The image's own configuration, not only the process below: a platform that starts the
+      # image without a `--user` gets this user.
+      - name: The image runs as app
+        run: |
+          IMAGE_USER="$(docker image inspect --format '{{.Config.User}}' vectapilot-deploy:ci)"
+          echo "configured user: $IMAGE_USER"
+          test "$IMAGE_USER" = app
+
+      # scripts/deploy_image_check.py, piped into the image's own Python as its default user, with
+      # no network: non-root, the product pages, the configuration folders, only manifests from
+      # the corpus, no .env, node_modules, .git or key file, everything root-owned and not
+      # writable, and `mcp`, `vectapilot_mcp` and classic `httpx` not importable (ADR 0016
+      # decision 8). Its output is printed before the verdict, so a refusal names its problems;
+      # the step passes only on the exact last line.
+      - name: Image contents (inside the image, as its user)
+        run: |
+          STATUS=0
+          docker run --rm -i --network none vectapilot-deploy:ci python -I - < apps/api/scripts/deploy_image_check.py > "$RUNNER_TEMP/deploy-image-check.txt" || STATUS=$?
+          cat "$RUNNER_TEMP/deploy-image-check.txt"
+          test "$STATUS" -eq 0
+          tail -n 1 "$RUNNER_TEMP/deploy-image-check.txt" | grep -qx 'deploy image check: holds'
+
+      # The folders load at startup (create_app validates each and refuses a bad one) and the API
+      # serves the product pages from /app/ui: /healthz, the dashboard, and the widget page of
+      # every business whose widget file is enabled (read from data/widget, never hard-coded).
+      # The settings are compose's; nothing listens at the database and Redis URLs, and startup
+      # connects to neither.
+      - name: The image starts with its folders and serves the product pages
+        run: |
+          docker run --detach --name deploy --publish 127.0.0.1:8000:8000 \
+            --env VECTAPILOT_ENVIRONMENT=ci \
+            --env VECTAPILOT_DATABASE_URL=postgresql+asyncpg://u:p@127.0.0.1:1/db \
+            --env VECTAPILOT_REDIS_URL=redis://127.0.0.1:1/0 \
+            --env VECTAPILOT_PUBLIC_ORIGIN=http://localhost:8000 \
+            --env VECTAPILOT_TOOLS_CONFIG_DIR=/app/data/sandbox \
+            --env VECTAPILOT_CORPUS_DIR=/app/data/sample \
+            --env VECTAPILOT_EXTRACTION_CONFIG_DIR=/app/data/extraction \
+            --env VECTAPILOT_GUARD_CONFIG_DIR=/app/data/safety \
+            --env VECTAPILOT_WIDGET_CONFIG_DIR=/app/data/widget \
+            --env VECTAPILOT_UI_DIR=/app/ui \
+            vectapilot-deploy:ci
+          UP=no
+          for attempt in $(seq 1 30); do
+            if curl --silent --fail --output /dev/null http://127.0.0.1:8000/healthz; then
+              UP=yes
+              break
+            fi
+            sleep 1
+          done
+          if [ "$UP" != yes ]; then
+            docker logs deploy
+            exit 1
+          fi
+          curl --silent --show-error --fail --output /dev/null http://127.0.0.1:8000/staff/
+          IDS="$(jq -r 'select(.enabled == true) | .business_id' data/widget/businesses/*.json)"
+          test -n "$IDS"
+          for id in $IDS; do
+            curl --silent --show-error --fail --output "$RUNNER_TEMP/widget.html" "http://127.0.0.1:8000/widget/$id"
+            grep -q '<html' "$RUNNER_TEMP/widget.html"
+            echo "widget page served: $id"
+          done
+          docker rm --force deploy
+
+      # A CI measurement (M10 plan, PR 13; rule 3): the uncompressed size on the runner, and each
+      # layer's share. The pushed (compressed) size is the push job's.
+      - name: Image size (uncompressed, measured here)
+        run: |
+          SIZE="$(docker image inspect --format '{{.Size}}' vectapilot-deploy:ci)"
+          echo "deploy image: $SIZE bytes uncompressed"
+          echo "deploy image: $SIZE bytes uncompressed (linux/amd64, commit $GITHUB_SHA)" >> "$GITHUB_STEP_SUMMARY"
+          docker history --format '{{.Size}}\t{{.CreatedBy}}' vectapilot-deploy:ci
+
+      # Main only: the tested image itself, for the push job (no rebuild, so the pushed image is
+      # the one checked above). The repository and the package are public, so the artifact holds
+      # nothing that is not already public; one day.
+      - name: Save the tested image (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        run: |
+          mkdir -p "$RUNNER_TEMP/deploy-image"
+          docker save --output "$RUNNER_TEMP/deploy-image/image.tar" vectapilot-deploy:ci
+      - name: Upload the tested image (main only)
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v7
+        with:
+          name: deploy-image
+          path: ${{ runner.temp }}/deploy-image/image.tar
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true # "Re-run all jobs" uploads the same name again
+
+  # M10 PR 13 (D5 (i); R3): on a push to main only, the image `deploy-image` tested goes to GHCR,
+  # tagged by the full commit SHA (never `latest`), only after the required checks passed. The
+  # only job whose token may write packages, GITHUB_TOKEN (no long-lived secret); it builds
+  # nothing and checks the loaded image's ID against the tested one before it pushes. Making the
+  # package public is shesha's setting.
+  # The SHA tag is a label, not a record: any same-repo branch with its own workflow can push
+  # over it (zara's PR 13 review, S1). The record is this job's `digest` output and its
+  # `deploy-image-digest` artifact (SHA, digest, image ID; 90 days): the deploy workflow reads
+  # the digest only from this workflow's verified push run on main, pulls `@sha256:` only, and
+  # rolls back from its Deployments record, never from the tag (M10 plan, PR 14). Actions here
+  # are pinned by commit SHA, checked with `gh api` on 2026-12-11: this job holds a write token.
+  deploy-image-push:
+    name: deploy image (push to GHCR, main only)
+    needs: [deploy-image, api, web, mcp]
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-24.04
+    # A load and a push of one image: a few minutes; 15 stops a hang.
+    timeout-minutes: 15
+    permissions:
+      packages: write
+    outputs:
+      digest: ${{ steps.push.outputs.digest }}
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: deploy-image
+          path: ${{ runner.temp }}/deploy-image
+      - name: Load the image and check it is the tested one
+        env:
+          TESTED_ID: ${{ needs.deploy-image.outputs.image-id }}
+        run: |
+          docker load --input "$RUNNER_TEMP/deploy-image/image.tar"
+          LOADED_ID="$(docker image inspect --format '{{.Id}}' vectapilot-deploy:ci)"
+          echo "tested: $TESTED_ID"
+          echo "loaded: $LOADED_ID"
+          test -n "$TESTED_ID"
+          test "$LOADED_ID" = "$TESTED_ID"
+      # GHCR names are lowercase. The token goes in on stdin, never as an argument. The digest is
+      # the registry's own answer for the tag just pushed (not a local list of digests), read before
+      # the logout because a new package starts private.
+      - name: Push to GHCR, tagged by commit SHA
+        id: push
+        env:
+          REGISTRY_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          ACTOR: ${{ github.actor }}
+          OWNER: ${{ github.repository_owner }}
+          SHA: ${{ github.sha }}
+          TESTED_ID: ${{ needs.deploy-image.outputs.image-id }}
+        run: |
+          IMAGE="ghcr.io/${OWNER,,}/vectapilot-api"
+          printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io --username "$ACTOR" --password-stdin
+          docker tag vectapilot-deploy:ci "$IMAGE:$SHA"
+          docker push "$IMAGE:$SHA"
+          DIGEST="$(docker buildx imagetools inspect "$IMAGE:$SHA" --format '{{.Manifest.Digest}}')"
+          docker logout ghcr.io
+          if ! [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]]; then
+            echo "::error::the registry returned no digest for $IMAGE:$SHA"
+            exit 1
+          fi
+          echo "digest=$DIGEST" >> "$GITHUB_OUTPUT"
+          mkdir -p "$RUNNER_TEMP/deploy-image-digest"
+          printf '{"sha": "%s", "image": "%s", "digest": "%s", "image_id": "%s"}\n' \
+            "$SHA" "$IMAGE" "$DIGEST" "$TESTED_ID" > "$RUNNER_TEMP/deploy-image-digest/deploy-image-digest.json"
+          cat "$RUNNER_TEMP/deploy-image-digest/deploy-image-digest.json"
+          echo "deploy image pushed: $IMAGE@$DIGEST (tag $SHA)" >> "$GITHUB_STEP_SUMMARY"
+      # The record PR 14's check job reads, by this run's id (90 days, zara's S1; what was
+      # deployed is kept beyond that in the Deployments record).
+      - name: Upload the pushed digest (SHA, digest, image ID)
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: deploy-image-digest
+          path: ${{ runner.temp }}/deploy-image-digest/deploy-image-digest.json
+          if-no-files-found: error
+          retention-days: 90
+          overwrite: true # "Re-run all jobs" uploads the same name again
+
   web:
     name: web (lint, build)
     runs-on: ubuntu-24.04

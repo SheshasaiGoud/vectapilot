@@ -1252,6 +1252,12 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   (a CI measurement).
 - Container memory limit set from the platform's plan (ledger A14), measured on staging in
   PR 17.
+- **Required check** (zara's PR 13 review; shesha's setting, rule 1): `deploy image (build,
+  contents)` after two green runs, never `deploy image (push to GHCR, main only)`: the push job
+  is skipped on every pull request, and GitHub counts a skipped required check as passing.
+- **Before making the package public** (D5 (i); shesha's setting): read the first `main` run's
+  `deploy image (build, contents)` output (the content check, the boot smoke, the size) and the
+  pushed image's provenance (the `deploy-image-digest` artifact: SHA, digest, image ID).
 - **Window:** may merge.
 
 ## PR 14 — `m10/deploy-workflow` (sofia; noah the gate wiring, diego the release task, zara reviews) · L · after PR 4, PR 7, PR 13 and D35's deny rules (shesha's settings) · [D1, D6, D8, D19, D35]
@@ -1268,8 +1274,12 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   1. **check** (no environment, read-only): the SHA is on `main`; every required check on it is
      green **and comes from `ci.yml`'s `push` run on `main` by `github-actions`** (not just any
      check run with the right name); PR 4's `release --level demo` passes here as a step; the
-     digest CI pushed for that SHA is resolved from the registry (never built here); for
-     production, that digest has a passed staging smoke run in the deploy history.
+     digest CI pushed for that SHA is read only from that verified `ci.yml` push run on `main`,
+     from its `deploy-image-digest` artifact (`actions/download-artifact` with that run's
+     `run-id`; zara's PR 13 review, S1), never from the SHA tag: the tag is a label, not a
+     record (any same-repo branch with its own workflow can overwrite it), and the image is
+     never built here; for production, that digest has a passed staging smoke run in the
+     deploy history.
   2. **release** (the environment; the release task from that digest, both database URLs as
      job-scoped variables, R5): preflight (PR 7), then, in `deploy` mode, `alembic upgrade head
      && vectapilot-db-provision`; in `rollback` mode (sofia B1), when the database's revision is
@@ -1280,14 +1290,15 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
      (a failed pre-deploy job "blocks deployment": quote, facts (C)).
   3. **deploy** (the environment): under D7 (a) and D1 (a), the app holding the release job
      first, then the other surface's app (one release job only: two pre-deploy jobs would race);
-     both rolled back together. Services get the app URL only.
+     both rolled back together. Services get the app URL only. The spec names the image by
+     `@sha256:` digest only, never by tag (S1).
   4. **verify**: `/readyz` and PR 15's smoke run **after** cutover: the platform moves traffic
      when its own `health_check` passes, so a failure here triggers a rollback, it does not gate
      traffic (sofia m2). Only the release job stops a deploy before traffic moves.
   5. **record**: a GitHub Deployments record per environment (environment, SHA, digest, alembic
      head, time, actor) and the run summary, never a bot commit; `make rollback` resolves digests
-     from it or from the registry by SHA tag, never from an expiring artifact (sofia m5);
-     deployed digests are exempt from registry garbage collection.
+     from the Deployments record only, never from the SHA tag (S1) and never from an expiring
+     artifact (sofia m5); deployed digests are exempt from registry garbage collection.
 - **Make targets:** `make deploy ENV=staging|production [SHA=…]` (wraps `gh workflow run` and
   `gh run watch` on `main`; shesha's, D8 and D35); `make rollback ENV=… TO=<sha>` (`mode=rollback`).
   **`make deploy-plan ENV=…`** checks the repository only, so agents may run it (no network, no
@@ -1319,6 +1330,9 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   for VectaPilot, the smallest scope set that can deploy (`app:read`, `app:update`, registry
   scopes if DOCR; no `app:access_console`, no `database:*`) [to verify on the day], held as an
   Environment secret, never a repository secret, and rotated first after any doubt (PR 16).
+- D35 (b)'s separate agent token, when shesha creates it, lacks **Workflows: write** as well as
+  Actions write and environment access (zara's PR 13 review, S1): with it, an agent's branch
+  could carry a workflow that pushes over a SHA tag.
 - **Window:** may merge. Creating GitHub Environments, their branch rules and reviewers is
   shesha's (R14).
 
@@ -1902,8 +1916,13 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     `gh api *pending_deployments*`, `gh api *environments*`, `make deploy*` and
     `make rollback*`; both Environments limited to `main`; every `deploy.yml` job conditioned on
     `main` (PR 14). Later: (b).**
-  - (b) A separate fine-grained token for agents, without Actions write or environment access.
+  - (b) A separate fine-grained token for agents, without Actions write or environment access,
+    and without Workflows write (zara's PR 13 review, S1: a token that can push a workflow file
+    could add one that pushes over a SHA tag).
   - (c) A written rule only.
+  - **Proposal for shesha (zara's PR 13 review, S3; not decided):** add to (a)'s deny rules
+    `gh pr merge*`, `gh api *pulls/*/merge*`, `gh api *actions/runs/*/rerun*` and
+    `gh api *packages*`. They are shesha's settings; no agent edits them.
 
   **Recommendation: (a), then (b).** Both are shesha's settings (rule 1); agents never edit
   their own permissions.

@@ -1,0 +1,94 @@
+# syntax=docker/dockerfile:1
+
+# The deploy image (M10 PR 13; ADR 0021 decision 2, D5; ADR 0019 decision 4): the API, its
+# migrations, the configuration folders and the product UI build in one image, built by CI only
+# (R3: never on the laptop) from the REPOSITORY ROOT as the build context:
+#
+#     docker build --file apps/api/Dockerfile.deploy .
+#
+# So the root .dockerignore decides what enters the context, not apps/api/.dockerignore (which
+# keeps serving compose's dev image, apps/api/Dockerfile, unchanged).
+#
+# Base images go by digest: a tag can be re-pointed, a digest cannot. Each is the multi-arch index
+# digest of the version tag beside it, read 2026-12-11 by sofia-frontend from two sources that
+# agree: `docker buildx imagetools inspect <tag>` and Docker Hub's tag API (python, node) or
+# GHCR's manifest endpoint (uv). Bump by hand, all stages of one image together;
+# apps/api/tests/deploy/test_dockerfile_deploy.py pins the rules (both Python stages identical,
+# Node's major equal to .nvmrc, uv equal to CI's setup-uv).
+#
+# Runtime layout (the platform spec sets the matching settings, PR 14; the same paths as
+# infra/compose.yaml's mounts):
+#   /app/data/sandbox    VECTAPILOT_TOOLS_CONFIG_DIR       /app/data/safety  VECTAPILOT_GUARD_CONFIG_DIR
+#   /app/data/sample     VECTAPILOT_CORPUS_DIR (manifests) /app/data/widget  VECTAPILOT_WIDGET_CONFIG_DIR
+#   /app/data/extraction VECTAPILOT_EXTRACTION_CONFIG_DIR  /app/ui           VECTAPILOT_UI_DIR
+# Health checks live in the platform spec, not here: Docker's HEALTHCHECK matters only for compose.
+
+# ── Build stage 1: the API and its dependencies in a virtualenv, with uv ──────────────────────
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
+COPY --from=ghcr.io/astral-sh/uv:0.12.24@sha256:3af4716e991d6956a41e573eab705d0ee08500cd829ed30293eb8472f372c65a /uv /bin/uv
+
+ENV UV_COMPILE_BYTECODE=1 \
+    UV_LINK_MODE=copy \
+    UV_PYTHON_DOWNLOADS=never \
+    UV_PROJECT_ENVIRONMENT=/app/.venv
+WORKDIR /app
+
+# Dependencies first (reused until pyproject.toml or uv.lock change), then the package itself,
+# non-editable. --no-dev: scikit-learn and the test tools never reach the image (ADR 0015); the
+# lock holds no `mcp` (ADR 0016 decision 8: the MCP server is its own uv project).
+COPY apps/api/pyproject.toml apps/api/uv.lock ./
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-dev --no-install-project
+COPY apps/api/src ./src
+RUN --mount=type=cache,target=/root/.cache/uv \
+    uv sync --locked --no-dev --no-editable
+
+# ── Build stage 2: the product pages (`npm run build:ui` → out-ui/), Node 24 as .nvmrc ────────
+# Only out-ui/ leaves this stage: node_modules, the sources and the team site never reach the
+# runtime image. The path mirrors the repository (/src/apps/web), because next.config.ts sets
+# Turbopack's root two folders up.
+FROM node:24.24.0-bookworm-slim@sha256:115c0283a4266dd3efe6c0cd3841738842d8fd66fb8b4fd2eebbaee2ff7d27b8 AS web
+ENV NEXT_TELEMETRY_DISABLED=1 \
+    npm_config_audit=false \
+    npm_config_fund=false \
+    npm_config_update_notifier=false
+WORKDIR /src/apps/web
+COPY apps/web/package.json apps/web/package-lock.json ./
+RUN npm ci
+COPY apps/web ./
+RUN npm run build:ui
+
+# ── Runtime: no uv, no Node, no build tools; non-root; code and configuration read-only ───────
+FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+
+RUN groupadd --system app \
+    && useradd --system --gid app --no-create-home --shell /usr/sbin/nologin app
+# No package installer at runtime (zara's PR 13 review, N3): the base image's pip, in /usr/local
+# (PATH has no virtualenv yet, so `python` is the base interpreter). The virtualenv has no pip of
+# its own (uv does not seed one) and never uses the base's: include-system-site-packages = false.
+RUN python -m pip uninstall --yes pip
+WORKDIR /app
+
+# Everything below stays owned by root (no --chown): the app reads it and can change none of it.
+# alembic.ini and migrations/ are for the release task, which runs from this same digest (PR 14).
+COPY --from=build /app/.venv /app/.venv
+COPY apps/api/alembic.ini ./
+COPY apps/api/migrations ./migrations
+COPY data/sandbox ./data/sandbox
+COPY data/extraction ./data/extraction
+COPY data/safety ./data/safety
+COPY data/widget ./data/widget
+# Only <business_id>/manifest.json files are in the build context (.dockerignore): each
+# business's type and languages, never a document.
+COPY data/sample ./data/sample
+COPY --from=web /src/apps/web/out-ui ./ui
+
+ENV PATH="/app/.venv/bin:$PATH" \
+    PYTHONUNBUFFERED=1 \
+    PYTHONDONTWRITEBYTECODE=1
+
+USER app
+EXPOSE 8000
+
+# 0.0.0.0 inside the container; the platform routes to it.
+CMD ["uvicorn", "--factory", "vectapilot_api.main:create_app", "--host", "0.0.0.0", "--port", "8000"]
