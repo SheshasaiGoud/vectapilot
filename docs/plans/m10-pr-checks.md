@@ -732,10 +732,19 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   shards, writing a JSON verdict that the combining job requires (a missing or unreadable
   verdict fails closed). It keeps uv setup and the full git history off the
   shards' critical path.
-- Runs PR 1's ratchets and loosening check and a dataset-state table (stage and freeze hash
-  per dataset); the shard-completeness check stays with PR A's script (one owner).
+- Runs PR 1's loosening check (`thresholds_gate.py --base` as a child process, its exact verdict
+  line required) and a dataset-state table (stage and freeze hash per dataset version); PR 1's
+  ratchets stay in the combining job, the only job with the canary and red-team gates' lines once
+  the shards' reports are merged (here they would wait for the shards, D24 (d)); the
+  shard-completeness check stays with PR A's script (one owner).
 - Writes counts and codes to the job summary, never a case's text, and lists "gate files
   changed" (R9). Exit codes stated in its docstring.
+- **Decided 2026-12-11 (shesha):** a dataset version frozen at the base that a change re-freezes
+  (`freeze.json`'s bytes change), un-freezes (stage leaves `frozen`, or `freeze.json` is removed)
+  or removes is refused by the thresholds gate (subject `dataset:<name>/<version>`); the only way
+  out is a decision entry added in the same change, by shesha, dated no earlier than the base,
+  as for any loosening. This is also how D23's "dev re-frozen after 4 comparisons" happens, if it
+  is ever done in place rather than as a new version.
 - **Window:** may merge.
 
 ## PR 3 — `m10/rescore-committed` (noah) · S · after PR 2

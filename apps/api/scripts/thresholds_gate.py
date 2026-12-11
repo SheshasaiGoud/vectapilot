@@ -40,6 +40,10 @@ staleness). This script checks the file in three steps, and fails closed on each
      `entry:<id>`.
    - the path map or a suite: a dataset, an entry module or a covered path dropped. Subject:
      `path_map:<dataset>`, `suite:<name>`.
+   - a dataset version frozen at the base (its `freeze.json`, or stage `frozen`) re-frozen (the
+     bytes of `freeze.json` changed), un-frozen (stage no longer `frozen`, or `freeze.json`
+     removed) or removed (no `manifest.json`); shesha, 2026-12-11 (M10 PR 2). A version new in
+     this change, or not frozen at the base, is not compared. Subject: `dataset:<name>/<version>`.
    - the gate constants (noah, R9): `coverage_gate.MIN_PERCENT` lowered, a `coverage_gate.TARGETS`
      package dropped or narrowed; an id added to `parity_gate.STANDIN_MISSES` or
      `parity_gate.EXCLUDED`; a reason added to `redteam_gate.PENDING_REASONS` or
@@ -211,6 +215,9 @@ GATE_FILES: Final = (
     "apps/api/scripts/junit_merge.py",
     "apps/api/scripts/coverage_inputs.py",
     "apps/api/tests/test_thresholds_gate.py",
+    "apps/api/scripts/eval_gate.py",
+    "apps/api/tests/test_eval_gate.py",
+    "apps/api/tests/test_shard_gate.py",
     ".github/workflows/ci.yml",
 )
 """Listed under "gate files changed" when they differ from the base (R9), with every red-team
@@ -1157,6 +1164,45 @@ def map_loosenings(base: object, head: Thresholds) -> list[Loosening]:
     return found
 
 
+def _stage(tree: Tree, path: str) -> object:
+    manifest = _json(tree, path)
+    return manifest.get("stage") if isinstance(manifest, dict) else None
+
+
+def frozen_at(tree: Tree) -> list[tuple[str, str]]:
+    """Every dataset version the tree has frozen: a `freeze.json`, or a manifest saying so."""
+    found = []
+    for path in tree.files(DATASETS):
+        if path.count("/") == 4 and path.endswith("/manifest.json"):
+            dataset, version = path.split("/")[2:4]
+            freeze = f"{DATASETS}{dataset}/{version}/freeze.json"
+            if tree.read(freeze) is not None or _stage(tree, path) == "frozen":
+                found.append((dataset, version))
+    return found
+
+
+def dataset_loosenings(base: Tree, head: Tree) -> list[Loosening]:
+    """Each version frozen at the base that this change re-freezes, un-freezes or removes
+    (module docstring, step 2; shesha, 2026-12-11). This is also the way out for D23's "dev
+    re-frozen after 4 comparisons" if it is ever done in place: a dated decision by shesha."""
+    found: list[Loosening] = []
+    for dataset, version in frozen_at(base):
+        subject = f"dataset:{dataset}/{version}"
+        manifest = f"{DATASETS}{dataset}/{version}/manifest.json"
+        freeze = f"{DATASETS}{dataset}/{version}/freeze.json"
+        if head.read(manifest) is None:
+            found.append(Loosening(subject, "a frozen version removed"))
+            continue
+        now = head.read(freeze)
+        if now is None or _stage(head, manifest) != "frozen":
+            found.append(
+                Loosening(subject, "un-frozen (stage no longer frozen, or freeze.json removed)")
+            )
+        elif now != base.read(freeze):
+            found.append(Loosening(subject, "re-frozen (freeze.json's bytes changed)"))
+    return found
+
+
 # ── Gate constants ──────────────────────────────────────────────────────────────────────────
 
 
@@ -1661,6 +1707,11 @@ def check(
         result.lines.append("loosening check: not run (no --base)")
     else:
         result.problems += loosening_problems(base, head, parsed, base_constants, head_constants)
+        frozen = frozen_at(base)
+        result.lines.append(
+            f"frozen dataset versions at {base.label}: {len(frozen)}"
+            f" ({', '.join(f'{d}/{v}' for d, v in frozen) or 'none'}), compared with this change"
+        )
         result.lines += [
             f"decision {i}: {d['date']}, {d['decided_by']}" for i, d in parsed.decisions.items()
         ]
@@ -1711,12 +1762,15 @@ def loosening_problems(
                 f" ({base.committed}): a new decision is dated today, never backdated"
             )
             continue
+        if decision.get("decided_by") not in DECIDERS:
+            continue  # refused by validation as well; it covers nothing (shesha, 2026-12-11)
         subjects = decision.get("subjects")
         if isinstance(subjects, list):
             allowed |= {s for s in subjects if isinstance(s, str)}
     found = entry_loosenings(base_entries, parsed) + map_loosenings(base_doc, parsed)
     found += entry_firsts(base_entries, parsed, base_has_file=isinstance(base_doc, dict))
     found += constant_loosenings(base_constants, head_constants)
+    found += dataset_loosenings(base, head)
     for item in found:
         if item.subject in allowed:
             continue
