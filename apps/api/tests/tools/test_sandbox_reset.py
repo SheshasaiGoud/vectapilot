@@ -131,7 +131,7 @@ async def test_a_reset_of_a_leaves_every_other_row_byte_for_byte_unchanged(
         async with owner.connect() as connection:
             before = await fingerprint(connection, except_reset_rows_of=a.business_id)
 
-        await cli.reset_with_owner(owner_url(), a)  # the command's own path, committed
+        await cli.reset_with_owner(owner_url(), a, "test")  # the command's own path, committed
 
         async with owner.connect() as connection:
             after = await fingerprint(connection, except_reset_rows_of=a.business_id)
@@ -196,7 +196,7 @@ async def test_the_reset_refuses_a_connection_for_another_business_or_none(
 async def test_a_reset_is_repeatable(owner: AsyncEngine) -> None:
     async with seeded(owner, "a") as (a,):
         first = await counts(owner, a.business_id)
-        await cli.reset_with_owner(owner_url(), a)
+        await cli.reset_with_owner(owner_url(), a, "test")
         second = await counts(owner, a.business_id)
         async with owner.connect() as connection:
             labels = set(

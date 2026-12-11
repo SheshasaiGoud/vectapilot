@@ -82,7 +82,7 @@ from vectapilot_api.answer.types import (
     ModelUnavailable,
     WeakEvidenceOutcome,
 )
-from vectapilot_api.config import Settings
+from vectapilot_api.config import LOCAL_ENVIRONMENTS, Settings
 from vectapilot_api.db import Database
 from vectapilot_api.embeddings.catalog import load_embedding_catalog
 from vectapilot_api.embeddings.factory import build_embedder
@@ -862,8 +862,8 @@ def check_run(
     if not dry_run and cap.cap is None:
         raise HarnessRefused("a live run needs a cap (--max-usd): no paid request without one")
     if fresh:
-        if settings.environment == "production":
-            raise HarnessRefused("--fresh never runs with environment production")
+        if settings.environment not in LOCAL_ENVIRONMENTS:  # an allowlist (M10 PR 5, R6)
+            raise HarnessRefused("--fresh runs only in local, test and ci")
         for business, eval_id in target.mapping.items():
             if (
                 not is_eval_business_id(eval_id)

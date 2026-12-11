@@ -53,8 +53,8 @@ def with_fields(**changes: Any) -> Settings:
 @pytest.mark.parametrize(
     ("fields", "live", "needs", "refusal"),
     [
-        (PAID | {"environment": "production"}, True, "llm", "never runs with environment"),
-        (PAID | {"environment": "production"}, False, "llm", "never runs with environment"),
+        (PAID | {"environment": "production"}, True, "llm", "runs only in local, test and ci"),
+        (PAID | {"environment": "production"}, False, "llm", "runs only in local, test and ci"),
         ({}, True, "llm", "--live needs the paid llm provider"),
         ({}, True, "embeddings", "--live needs the paid embeddings provider"),
         (PAID | {"embeddings_provider": "fake"}, True, "embeddings", "paid embeddings provider"),

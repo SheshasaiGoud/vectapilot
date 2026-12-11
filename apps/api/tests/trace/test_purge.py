@@ -19,6 +19,7 @@ import pytest
 from sqlalchemy import TextClause
 from sqlalchemy.exc import DBAPIError
 
+from vectapilot_api.db import create_command_engine
 from vectapilot_api.extraction import purge as extraction_purge
 from vectapilot_api.staff import purge as handoff_purge
 from vectapilot_api.trace import cli, purge
@@ -188,10 +189,14 @@ PURGED_COUNTS: Final = dict.fromkeys(PURGED, 0) | {"trace_spans": 12, "handoffs"
 class Recorder:
     def __init__(self, error: BaseException | None = None) -> None:
         self.calls: list[tuple[str, str, bool]] = []
+        self.environments: list[str] = []
         self.error = error
 
-    def __call__(self, url: str, business_id: str, dry_run: bool) -> Mapping[str, int]:
+    def __call__(
+        self, url: str, business_id: str, dry_run: bool, environment: str
+    ) -> Mapping[str, int]:
         self.calls.append((url, business_id, dry_run))
+        self.environments.append(environment)
         if self.error is not None:
             raise self.error
         return PURGED_COUNTS
@@ -221,6 +226,7 @@ def test_a_purge_reports_counts_and_fixed_text_only(environment: str) -> None:
 
     assert (code, err) == (0, "")
     assert recorder.calls == [(OWNER, BUSINESS, False)]
+    assert recorder.environments == [environment]  # M10 PR 5: the engine checks the marker
     assert out == report(BUSINESS, PURGED_COUNTS, dry_run=False) + "\n"
     assert out.startswith(
         "trace purge: paws-and-co: expired rows deleted: trace_spans 12, llm_calls 0,"
@@ -250,10 +256,10 @@ def test_a_dry_run_says_what_would_go_and_that_it_rolled_back() -> None:
         ),
         (None, ("--business", BUSINESS), OWNER, "set VECTAPILOT_ENVIRONMENT to local, test or ci"),
         (
-            "staging",
+            "staging",  # M10 PR 5: a real environment now, refused all the same
             ("--business", BUSINESS),
             OWNER,
-            "set VECTAPILOT_ENVIRONMENT to local, test or ci",
+            "the purge runs only in local, test and ci",
         ),
         ("local", ("--business", "Paws & Co"), OWNER, "--business is not a valid business id"),
         (
@@ -321,17 +327,30 @@ async def test_a_dry_run_rolls_back_and_a_purge_commits(monkeypatch: pytest.Monk
     monkeypatch.setattr(cli, "business_transaction", Transaction)
     monkeypatch.setattr(cli, "purge_expired_rows", purged)
 
-    assert await cli.purge_with_owner(OWNER, BUSINESS, dry_run=True) == {"trace_spans": 3}
-    assert await cli.purge_with_owner(OWNER, BUSINESS, dry_run=False) == {"trace_spans": 3}
+    engines: list[str] = []
+    real_engine = create_command_engine
+
+    def owner_engine(url: str, *, environment: str) -> Any:
+        engines.append(environment)
+        return real_engine(url, environment=environment)  # type: ignore[arg-type]
+
+    monkeypatch.setattr(cli, "create_command_engine", owner_engine)
+
+    for dry_run in (True, False):
+        counts = await cli.purge_with_owner(OWNER, BUSINESS, dry_run=dry_run, environment="local")
+        assert counts == {"trace_spans": 3}
+    assert engines == ["local", "local"]  # M10 PR 5: the marker, for the command's environment
     assert seen == [(BUSINESS, False), (BUSINESS, True)]
 
 
 def test_run_purge_runs_the_purge_to_completion(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def purged(url: str, business_id: str, *, dry_run: bool) -> Mapping[str, int]:
-        return {"trace_spans": int(dry_run)}
+    async def purged(
+        url: str, business_id: str, *, dry_run: bool, environment: str
+    ) -> Mapping[str, int]:
+        return {environment: int(dry_run)}
 
     monkeypatch.setattr(cli, "purge_with_owner", purged)
-    assert cli.run_purge(OWNER, BUSINESS, True) == {"trace_spans": 1}
+    assert cli.run_purge(OWNER, BUSINESS, True, "ci") == {"ci": 1}
 
 
 def test_python_m_runs_the_command(monkeypatch: pytest.MonkeyPatch) -> None:

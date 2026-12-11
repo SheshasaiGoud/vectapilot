@@ -60,6 +60,7 @@ from typing import Final, Protocol
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from vectapilot_api.config import Environment
 from vectapilot_api.db import Database, create_api_engine
 from vectapilot_api.trace.context import TraceCounts
 from vectapilot_api.trace.rows import (
@@ -250,9 +251,12 @@ class PostgresTraceStore:
             await self._engine.dispose()
 
 
-def open_trace_store(url: str, *, statement_timeout_s: float) -> PostgresTraceStore:
-    """The store on its own one-connection engine (module docstring). Connects lazily."""
-    engine = create_api_engine(url, pool_size=1, max_overflow=0)
+def open_trace_store(
+    url: str, *, statement_timeout_s: float, environment: Environment
+) -> PostgresTraceStore:
+    """The store on its own one-connection engine (module docstring). Connects lazily; its
+    connection reads the database's deployment marker first (`environment`, M10 PR 5)."""
+    engine = create_api_engine(url, environment=environment, pool_size=1, max_overflow=0)
     return PostgresTraceStore(
         Database(engine),
         statement_timeout_ms=max(1, round(statement_timeout_s * 1000)),

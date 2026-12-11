@@ -11,6 +11,10 @@ the owner's credential, so a shell that only has an owner URL must not pass the 
 nothing, as M5's sandbox reset); a malformed business id; no owner URL. A database error prints its
 type and SQLSTATE only, never its text (a row's values could be in it). Exit codes: 0 purged ·
 1 refused or failed · 2 invalid arguments.
+
+**The database names its environment** (M10 PR 5): the owner engine reads the database's marker
+on connect and refuses, before any statement, a database marked for another environment than
+`VECTAPILOT_ENVIRONMENT` (`db.create_command_engine`).
 """
 
 import argparse
@@ -20,13 +24,16 @@ from collections.abc import Callable, Sequence
 from typing import TextIO
 
 from pydantic import ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
-from vectapilot_api.config import Environment, MigrationSettings
-from vectapilot_api.db import InvalidBusinessId, business_transaction, parse_business_id
+from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
+from vectapilot_api.db import (
+    DeploymentMismatch,
+    InvalidBusinessId,
+    business_transaction,
+    create_command_engine,
+    parse_business_id,
+)
 from vectapilot_api.extraction.purge import (
     PURGE_ENVIRONMENTS,
     PURGE_REFUSED,
@@ -35,12 +42,8 @@ from vectapilot_api.extraction.purge import (
 )
 
 
-class ExtractionCliSettings(BaseSettings):
+class ExtractionCliSettings(VectaPilotSettings):
     """What the command reads besides the owner URL: the environment, required."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
 
     environment: Environment
 
@@ -52,9 +55,10 @@ def owner_url() -> str | None:
         return None
 
 
-async def purge_with_owner(url: str, business_id: str) -> int:
-    """`purge_expired` in one owner transaction for `business_id` (committed on success)."""
-    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+async def purge_with_owner(url: str, business_id: str, environment: Environment) -> int:
+    """`purge_expired` in one owner transaction for `business_id` (committed on success), on an
+    engine that refuses a database marked for another environment (M10 PR 5)."""
+    engine = create_command_engine(url, environment=environment)
     try:
         async with business_transaction(engine, business_id) as connection:
             return await purge_expired(connection, business_id)
@@ -62,11 +66,12 @@ async def purge_with_owner(url: str, business_id: str) -> int:
         await engine.dispose()
 
 
-Purge = Callable[[str, str], int]
+Purge = Callable[[str, str, Environment], int]
+"""(the owner's URL, the business, the command's own environment) -> rows deleted."""
 
 
-def run_purge(url: str, business_id: str) -> int:
-    return asyncio.run(purge_with_owner(url, business_id))
+def run_purge(url: str, business_id: str, environment: Environment) -> int:
+    return asyncio.run(purge_with_owner(url, business_id, environment))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -112,9 +117,11 @@ def main(
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     try:
-        purged = purge(owner, business_id)
+        purged = purge(owner, business_id, cli_settings.environment)
     except PurgeRefused:
         return refuse(PURGE_REFUSED)
+    except DeploymentMismatch as mismatch:
+        return refuse(str(mismatch))
     except (SQLAlchemyError, OSError) as failure:
         state = getattr(getattr(failure, "orig", None), "sqlstate", None)
         detail = type(failure).__name__ + (f" (SQLSTATE {state})" if state else "")

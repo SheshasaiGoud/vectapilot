@@ -82,7 +82,7 @@ async def test_every_edge_span_of_a_widget_turn_is_stored_as_0012_accepts_it(
     session = await new_session(owner, a)
     traces = [moved(trace, a, session) for trace in turns]
     assert len(traces) == 5
-    store = open_trace_store(app_url(), statement_timeout_s=2.0)
+    store = open_trace_store(app_url(), statement_timeout_s=2.0, environment="test")
     traced, counts = writer()
     await traced.start(store)
     for trace in traces:

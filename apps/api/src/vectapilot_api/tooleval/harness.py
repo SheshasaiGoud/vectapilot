@@ -15,8 +15,9 @@ committed, complete live dev run with the same fingerprint, and the person at a 
 the confirmation. Every test run is shesha's.
 
 **The sandbox** is reset as the owner (`VECTAPILOT_MIGRATION_DATABASE_URL`), only in local, test
-and ci (`tools.sandbox.SANDBOX_ENVIRONMENTS`); the agent runs as the app role (`Database`, its
-role check included), exactly as the API does.
+and ci (`TOOLEVAL_ENVIRONMENTS`, its own set since M10 PR 5: the sandbox reset alone may run on
+staging); the agent runs as the app role (`Database`, its role check included), exactly as the
+API does. Both engines refuse a database marked for another environment (`db`, M10 PR 5).
 """
 
 import hashlib
@@ -58,11 +59,14 @@ from vectapilot_api.tooleval.metrics import H2_TOOL_METRICS, ToolMetrics
 from vectapilot_api.tooleval.runinfo import RUN_FILE, TOOL_REPORTS, read_run
 from vectapilot_api.tooleval.scenarios import FREEZE_FILE, MANIFEST_FILE, SCENARIOS_FILE, Scenario
 from vectapilot_api.tooleval.spend import m5_spend
-from vectapilot_api.tools.sandbox import SANDBOX_ENVIRONMENTS
 
 PROG: Final = "python -m vectapilot_api.tooleval"
 RUNBOOK: Final = "docs/plans/m5-pr-checks.md, PR 7"
 TEST_WORDS: Final = "test tool_calls"
+TOOLEVAL_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""Where the tool-call harness runs (M10 PR 5): its own set, never `SANDBOX_RESET_ENVIRONMENTS`
+(which allows staging for the reset alone, D11): a harness resets sandboxes and makes paid calls
+under `--live`, so no deployed environment, nor any environment added later."""
 
 
 class Refused(Exception):
@@ -174,7 +178,7 @@ def synthetic_everywhere(loaded: Loaded) -> bool:
 
 
 def check_settings(settings: Settings, *, live: bool) -> None:
-    if settings.environment not in SANDBOX_ENVIRONMENTS:
+    if settings.environment not in TOOLEVAL_ENVIRONMENTS:
         raise Refused("the tool-call harness resets the sandbox: it runs only in local, test or ci")
     if live and settings.llm_provider == "fake":
         raise Refused(

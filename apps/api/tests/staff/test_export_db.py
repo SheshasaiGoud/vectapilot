@@ -232,7 +232,7 @@ async def test_the_export_reads_one_businesss_labels_and_latest_decisions_inside
     (dataset / "fixture.pdf").write_bytes(DOCUMENT)
     hashed = dataset_hashes(tmp_path / DATASET_DIR)
 
-    found = await run_with_owner(owner_url(), ExportCandidates(a.business_id))
+    found = await run_with_owner(owner_url(), ExportCandidates(a.business_id), "test")
     assert isinstance(found, Candidates)
     export = build_export(
         a.business_id,
@@ -302,8 +302,8 @@ async def test_the_purge_nulls_expired_text_keeps_labels_and_touches_nothing_els
     before_a = {row["id"]: row for row in await rows(owner, a.business_id)}
     before_b = await rows(owner, b.business_id)
 
-    purged = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id))
-    again = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id))
+    purged = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id), "test")
+    again = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id), "test")
 
     after_a = {row["id"]: row for row in await rows(owner, a.business_id)}
     assert (purged, again) == (1, 0)

@@ -170,11 +170,13 @@ class Recorder:
         self.report = report
         self.error = error
         self.calls: list[tuple[str, str, BusinessGuards]] = []
+        self.environments: list[str] = []
 
     async def __call__(
-        self, url: str, business_id: str, guards: BusinessGuards, matcher: Matcher
+        self, url: str, business_id: str, guards: BusinessGuards, matcher: Matcher, environment: str
     ) -> ScanReport:
         self.calls.append((url, business_id, guards))
+        self.environments.append(environment)
         if self.error is not None:
             raise self.error
         assert self.report is not None
@@ -205,6 +207,7 @@ def test_the_command_prints_the_report_and_scans_as_the_app_role() -> None:
     assert out.splitlines() == report.lines()
     [(url, business, guards)] = scan.calls
     assert (url, business, guards) == (URL, BUSINESS, GUARDS)
+    assert scan.environments == [settings().environment]  # M10 PR 5: its engine checks the marker
 
 
 def test_the_command_screens_with_the_named_businesss_guards() -> None:
@@ -329,3 +332,13 @@ def test_python_dash_m_runs_the_command(monkeypatch: pytest.MonkeyPatch) -> None
         runpy.run_module("vectapilot_api.guards", run_name="__main__")
 
     assert exited.value.code == 1
+
+
+def test_a_database_marked_for_another_environment_is_refused() -> None:
+    # M10 PR 5: the scan's engine reads the deployment marker on connect (`create_command_engine`).
+    from vectapilot_api.db import DEPLOYMENT_MISMATCH, DeploymentMismatch
+
+    code, out, err = run(Recorder(error=DeploymentMismatch(DEPLOYMENT_MISMATCH)))
+
+    assert (code, out) == (1, "")
+    assert DEPLOYMENT_MISMATCH in err

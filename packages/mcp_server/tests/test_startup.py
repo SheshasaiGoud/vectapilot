@@ -49,6 +49,21 @@ async def test_refused_outside_local_test_and_ci(environment: str, tmp_path: Pat
     assert str(refused.value) == REFUSED_ENVIRONMENT
 
 
+async def test_a_valid_staging_configuration_is_refused(tmp_path: Path) -> None:
+    """M10 PR 5: staging is a real environment now, valid in Settings (fakes, an https origin),
+    and still refused: the MCP server is local, test and ci only (decision 9), whatever passes
+    validation. No `model_copy` here: these are Settings a staging host could really load."""
+    settings = make_settings(
+        environment="staging",
+        public_origin="https://api.vectapilot.example",
+        tools_config_dir=tmp_path / "missing",
+    )
+    assert settings.environment == "staging"  # validated, not copied in
+    with pytest.raises(StartupRefused) as refused:
+        await prepare(settings, "Not A Business", "Not A Customer")
+    assert str(refused.value) == REFUSED_ENVIRONMENT
+
+
 def test_the_default_environment_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
     """Fail closed: Settings defaults the environment to `local`, which is in the allowlist, so a
     host config that forgets VECTAPILOT_ENVIRONMENT must still be refused."""

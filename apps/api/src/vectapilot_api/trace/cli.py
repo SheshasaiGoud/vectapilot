@@ -14,6 +14,10 @@ the owner's credential); a malformed business id; no owner URL. A database error
 and SQLSTATE only, never its text (a row's values could be in it). Exit codes: 0 purged (or dry
 run) · 1 refused or failed · 2 invalid arguments.
 
+**The database names its environment** (M10 PR 5): the owner engine reads the database's marker
+on connect and refuses, before any statement, a database marked for another environment than
+`VECTAPILOT_ENVIRONMENT` (`db.create_command_engine`).
+
 The one module of `trace/` that prints: counts and fixed text to the owner's terminal, never a
 value of a row. It builds no span, record or row (tests/trace/test_app.py's fence allows it alone).
 """
@@ -25,13 +29,16 @@ from collections.abc import Callable, Mapping, Sequence
 from typing import TextIO
 
 from pydantic import ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.exc import SQLAlchemyError
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
 
-from vectapilot_api.config import Environment, MigrationSettings
-from vectapilot_api.db import InvalidBusinessId, business_transaction, parse_business_id
+from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
+from vectapilot_api.db import (
+    DeploymentMismatch,
+    InvalidBusinessId,
+    business_transaction,
+    create_command_engine,
+    parse_business_id,
+)
 from vectapilot_api.trace.purge import (
     EXTRACTIONS,
     HANDOFFS,
@@ -43,12 +50,8 @@ from vectapilot_api.trace.purge import (
 )
 
 
-class TraceCliSettings(BaseSettings):
+class TraceCliSettings(VectaPilotSettings):
     """What the command reads besides the owner URL: the environment, required."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
 
     environment: Environment
 
@@ -68,10 +71,12 @@ def owner_url() -> str | None:
         return None
 
 
-async def purge_with_owner(url: str, business_id: str, *, dry_run: bool) -> Mapping[str, int]:
+async def purge_with_owner(
+    url: str, business_id: str, *, dry_run: bool, environment: Environment
+) -> Mapping[str, int]:
     """`purge_expired_rows` in one owner transaction for `business_id`: committed, or for a dry
-    run rolled back."""
-    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+    run rolled back. The engine refuses a database marked for another environment (M10 PR 5)."""
+    engine = create_command_engine(url, environment=environment)
     try:
         try:
             async with business_transaction(engine, business_id) as connection:
@@ -85,11 +90,14 @@ async def purge_with_owner(url: str, business_id: str, *, dry_run: bool) -> Mapp
         await engine.dispose()
 
 
-Purge = Callable[[str, str, bool], Mapping[str, int]]
+Purge = Callable[[str, str, bool, Environment], Mapping[str, int]]
+"""(the owner's URL, the business, dry run, the command's own environment) -> the counts."""
 
 
-def run_purge(url: str, business_id: str, dry_run: bool) -> Mapping[str, int]:
-    return asyncio.run(purge_with_owner(url, business_id, dry_run=dry_run))
+def run_purge(
+    url: str, business_id: str, dry_run: bool, environment: Environment
+) -> Mapping[str, int]:
+    return asyncio.run(purge_with_owner(url, business_id, dry_run=dry_run, environment=environment))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -152,9 +160,11 @@ def main(
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     try:
-        purged = purge(owner, business_id, arguments.dry_run)
+        purged = purge(owner, business_id, arguments.dry_run, cli_settings.environment)
     except PurgeRefused:
         return refuse(PURGE_REFUSED)
+    except DeploymentMismatch as mismatch:
+        return refuse(str(mismatch))
     except (SQLAlchemyError, OSError) as failure:
         state = getattr(getattr(failure, "orig", None), "sqlstate", None)
         detail = type(failure).__name__ + (f" (SQLSTATE {state})" if state else "")

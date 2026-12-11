@@ -16,9 +16,29 @@ from vectapilot_api.gateway.types import OpaqueId, RetryPolicy, Seconds
 from vectapilot_api.retrieval.fusion import RRF_K
 from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
 
-Environment = Literal["local", "test", "ci", "production"]
-"""Where the process runs. `production`, and any environment added later, is refused by every
-local-only path (`business.HEADER_ENVIRONMENTS`, `tools.sandbox.SANDBOX_ENVIRONMENTS`)."""
+Environment = Literal["local", "test", "ci", "staging", "production"]
+"""Where the process runs. `staging` and `production`, and any environment added later, are
+refused by every local-only path (`business.HEADER_ENVIRONMENTS` and the other allowlists; one
+named exception, `tools.sandbox.SANDBOX_RESET_ENVIRONMENTS`, D11)."""
+
+LOCAL_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""The environments without customers (M10 R6): an unmarked database belongs to one of them
+(`db.require_deployment`), and the eval harnesses run only here."""
+DEPLOYED_ENVIRONMENTS: Final = frozenset({"staging", "production"})
+"""M10 R6: the one set that names the deployed environments. Every rule for a deployed stack reads
+it, or one of the named subsets below; no `== "production"` anywhere (a static test)."""
+FAKE_PROVIDER_ENVIRONMENTS: Final = frozenset({"test", "ci"})
+"""Where both providers must be the fake (ADR 0006, ADR 0008): the tests and CI."""
+ZERO_COST_ENVIRONMENTS: Final = frozenset({"staging"})
+"""D3 (a): both providers must be the fake and `api_allow_paid_llm` false, so the stack is $0 by
+construction (a red proof; lifted only with D4's ADR 0007 amendment)."""
+PAID_PROVIDER_ENVIRONMENTS: Final = frozenset({"production"})
+"""Where neither provider may be the fake (ADR 0006, ADR 0008)."""
+MATCHER_REQUIRED_ENVIRONMENTS: Final = frozenset({"production"})
+"""D18 (a): the guard self-test's `matcher_unavailable` stops startup here; staging warns."""
+TOOLS_OFF_ENVIRONMENTS: Final = frozenset({"production"})
+"""D34 (a): every business's `tools.json` says `enabled_tools: []` (no tool backend exists for a
+real business); staging runs the sandbox, labelled synthetic."""
 
 MIN_CANDIDATE_K: Final = 10
 """`rag_candidate_k`'s floor (M3 plan PR 4): PR 5's headroom count reads hit@10 on the fused list,
@@ -104,10 +124,51 @@ CORS_DEV_ENVIRONMENTS: Final = frozenset({"local"})
 """Where `cors_dev_origins` is allowed (M8 PR 1, cut 6): only a developer's machine."""
 
 PUBLIC_ORIGIN_REFUSED: Final = (
-    "public_origin (VECTAPILOT_PUBLIC_ORIGIN) is required when environment is 'production':"
-    " session routes compare the browser's Origin with it (S5)"
+    "public_origin (VECTAPILOT_PUBLIC_ORIGIN) is required on a deployed environment (staging or"
+    " production): session routes compare the browser's Origin with it (S5)"
 )
-"""`create_app`'s refusal (M8 PR 1): fixed text, the setting's name only."""
+"""`create_app`'s refusal (M8 PR 1, M10 PR 5): fixed text, the setting's name only."""
+
+DEPLOYED_LIMITS: Final = (
+    "guard_limit_business_per_minute",
+    "guard_limit_customer_per_minute",
+    "guard_budget_usd_per_business_per_day",
+    "session_limit_business_per_minute",
+    "handoff_poll_limit_session_per_minute",
+    "handoff_poll_limit_business_per_minute",
+)
+"""D18 (a): the limits and the budget whose defaults are placeholders (M7 PR 5, M8 PR 1, M8
+PR 2's hand-off polls: zara's PR 5 review, S6). A deployed `create_app` refuses each one the
+platform spec does not set explicitly."""
+PROVIDER_KEY_ENV_VARS: Final = ("ANTHROPIC_API_KEY", "VOYAGE_API_KEY")
+"""The providers' own SDK variables (zara's PR 5 review, S3): on staging neither may exist."""
+STAGING_KEY_SETTING_REFUSED: Final = (
+    "anthropic_api_key (VECTAPILOT_ANTHROPIC_API_KEY) and voyage_api_key"
+    " (VECTAPILOT_VOYAGE_API_KEY) must be unset when environment is 'staging' (D3: no model key"
+    " on a server in M10)"
+)
+STAGING_KEY_ENV_REFUSED: Final = (
+    "ANTHROPIC_API_KEY and VOYAGE_API_KEY must not be in the process environment when"
+    " environment is 'staging' (D3: no model key on a server in M10)"
+)
+PLACEHOLDER_LIMITS_REFUSED: Final = (
+    "{names} must be set explicitly on a deployed environment (D18): the defaults are"
+    " placeholders, never a decision"
+)
+TRACE_STORE_REFUSED: Final = (
+    "trace_store (VECTAPILOT_TRACE_STORE) must be 'on' on a deployed environment (P1): the"
+    " metadata-only trace store is the deployed stack's record"
+)
+OWNER_URL_IN_API: Final = "VECTAPILOT_MIGRATION_DATABASE_URL"
+OWNER_URL_REFUSED: Final = (
+    "VECTAPILOT_MIGRATION_DATABASE_URL must not be in the API's environment on a deployed"
+    " environment (R5): the owner URL lives only in the release task and in owner commands"
+)
+DOTENV_DEPLOYED_REFUSED: Final = (
+    "VECTAPILOT_ENVIRONMENT names a deployed environment in a .env file: deployed environments"
+    " ignore .env, so set it in the process environment"
+)
+"""M10 PR 5: a deployed environment reads no `.env` file, so a file may not name one."""
 
 WIDGET_CLIENT_MARGIN_SECONDS: Final = 5.0
 """P7 (D15 (a)): the widget waits the server's turn bound plus this, so the server's
@@ -175,25 +236,85 @@ G9: the guarded routes' model calls have a budget, the rest does not), filled wi
 # when this module is imported, so no logging setup (ours, pytest's, uvicorn's) turns it on.
 logging.getLogger("pydantic_settings").setLevel(logging.WARNING)
 
+ENVIRONMENT_VARIABLE: Final = "VECTAPILOT_ENVIRONMENT"
 
-class Settings(BaseSettings):
+
+def explicit_environment(init_settings: PydanticBaseSettingsSource) -> str | None:
+    """The environment this process names explicitly: an init value (tests, `Settings(...)`)
+    first, else `VECTAPILOT_ENVIRONMENT` in the process environment (in any letter case, as
+    pydantic-settings reads it), never a `.env` file. None when neither names one."""
+    value = init_settings().get("environment")
+    if isinstance(value, str):
+        return value
+    named = [v for k, v in os.environ.items() if k.upper() == ENVIRONMENT_VARIABLE]
+    # Two spellings of the variable: a deployed one wins, so the `.env` file is ignored.
+    return next((v for v in named if v in DEPLOYED_ENVIRONMENTS), named[0] if named else None)
+
+
+def deployed_sources(
+    settings_cls: type[BaseSettings],
+    init_settings: PydanticBaseSettingsSource,
+    env_settings: PydanticBaseSettingsSource,
+    dotenv_settings: PydanticBaseSettingsSource,
+    file_secret_settings: PydanticBaseSettingsSource,
+) -> tuple[PydanticBaseSettingsSource, ...] | None:
+    """M10 PR 5: on a deployed environment the `.env` file is not a source (the sources without
+    it); elsewhere None (the caller keeps the default sources), after refusing a `.env` file that
+    names a deployed environment. Not read at all when deployed: no file in the image either."""
+    if explicit_environment(init_settings) in DEPLOYED_ENVIRONMENTS:
+        return init_settings, env_settings, file_secret_settings
+    if dotenv_settings().get("environment") in DEPLOYED_ENVIRONMENTS:
+        raise ValidationError.from_exception_data(
+            settings_cls.__name__,
+            [
+                {
+                    "type": PydanticCustomError("deployed_in_env_file", DOTENV_DEPLOYED_REFUSED),
+                    "loc": ("environment",),
+                    "input": None,
+                }
+            ],
+            hide_input=True,
+        )
+    return None
+
+
+class VectaPilotSettings(BaseSettings):
+    """The base of every settings class (M10 PR 5, a static test): `VECTAPILOT_*` variables, a
+    `.env` file only outside the deployed environments (`deployed_sources`)."""
+
+    model_config = SettingsConfigDict(
+        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
+    )
+
+    @classmethod
+    def settings_customise_sources(
+        cls,
+        settings_cls: type[BaseSettings],
+        init_settings: PydanticBaseSettingsSource,
+        env_settings: PydanticBaseSettingsSource,
+        dotenv_settings: PydanticBaseSettingsSource,
+        file_secret_settings: PydanticBaseSettingsSource,
+    ) -> tuple[PydanticBaseSettingsSource, ...]:
+        deployed = deployed_sources(
+            settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+        )
+        if deployed is not None:
+            return deployed
+        return init_settings, env_settings, dotenv_settings, file_secret_settings
+
+
+class Settings(VectaPilotSettings):
     """Typed configuration.
 
     Required values have no default, so a missing one stops the app at startup with a clear
     validation error (fail fast) instead of failing later on the first request. The cross-field
     rules for the LLM gateway (ADR 0006, Settings) are checked in `_llm_rules`.
-    """
 
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_",
-        env_file=".env",
-        extra="ignore",
-        # Hides the bad value from str()/repr() of a ValidationError (a DSN may hold a password).
-        # `.errors()` and `.json()` still carry it: log `errors(include_input=False)` only.
-        # It does not hide text a validator writes into its own message: validator messages name
-        # fields and rules, never values.
-        hide_input_in_errors=True,
-    )
+    The model config is `VectaPilotSettings`': `hide_input_in_errors` hides the bad value from
+    str()/repr() of a ValidationError (a DSN may hold a password); `.errors()` and `.json()` still
+    carry it, so log `errors(include_input=False)` only. It does not hide text a validator writes
+    into its own message: validator messages name fields and rules, never values.
+    """
 
     environment: Environment = "local"
     # A DSN can hold a password. Secret[...] still validates the URL but prints as '**********'
@@ -349,6 +470,12 @@ class Settings(BaseSettings):
     (`ROUTER_TIMEOUT_RULE`, M7 PR 5), so a slow but successful fallback call is not always cut off,
     and with `agent_turn_timeout_seconds` within `AGENT_ROUTER_TURN_BOUND_SECONDS`. Both are
     checked whatever `agent_router` says, so switching the router on never meets a new refusal."""
+    health_handoff_only_acknowledged: bool = False
+    """`VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED` (D18 (a), M10 PR 5): on a deployed environment
+    while `agent_router` is `off`, a served health business hands off every message (W11, with
+    its guidance), so `create_app` refuses to start until this says, on purpose, that the stack is
+    hand-off-only for health businesses (staging's demo says so on its pages, R13). Read nowhere
+    else: it changes no behaviour, only whether such a stack may start."""
 
     # ── Guards (M7, ADR 0018; D2 (a)) ──
     guard_routes: Literal["off", "on"] = "on"
@@ -547,7 +674,15 @@ class Settings(BaseSettings):
         Its limit: it sees only the `PROCESS_ENV_ONLY` names in the one `.env` file read here. A
         key under another name (the SDK's `ANTHROPIC_API_KEY`), in another file, or loaded into
         the environment by a tool (`uv run --env-file`) is not detected by this check.
+
+        On a deployed environment (M10 PR 5) the `.env` file is neither read nor a source
+        (`deployed_sources`), so there is nothing to check.
         """
+        deployed = deployed_sources(
+            settings_cls, init_settings, env_settings, dotenv_settings, file_secret_settings
+        )
+        if deployed is not None:
+            return deployed
         in_file = dotenv_settings()
         if found := [name for name in PROCESS_ENV_ONLY if name in in_file]:
             # A ValidationError like every other settings rule. Built from fixed text: the key
@@ -574,10 +709,31 @@ class Settings(BaseSettings):
     def _llm_rules(self) -> Self:
         """ADR 0006's fail-fast rules. Every message names fields and rules, never a value."""
         problems: list[str] = []
-        if self.environment in ("test", "ci") and self.llm_provider != "fake":
+        if self.environment in FAKE_PROVIDER_ENVIRONMENTS and self.llm_provider != "fake":
             problems.append("llm_provider must be 'fake' when environment is 'test' or 'ci'")
-        if self.environment == "production" and self.llm_provider == "fake":
+        if self.environment in PAID_PROVIDER_ENVIRONMENTS and self.llm_provider == "fake":
             problems.append("llm_provider must not be 'fake' when environment is 'production'")
+        if self.environment in ZERO_COST_ENVIRONMENTS:
+            # D3 (a), M10 PR 5: staging is $0 by construction (a red proof).
+            if self.llm_provider != "fake":
+                problems.append(
+                    "llm_provider must be 'fake' when environment is 'staging' (D3: $0 in M10)"
+                )
+            if self.api_allow_paid_llm:
+                problems.append(
+                    "api_allow_paid_llm (VECTAPILOT_API_ALLOW_PAID_LLM) must be false when"
+                    " environment is 'staging' (D3: $0 in M10)"
+                )
+            # zara's PR 5 review, S3: no model key at all, set or merely present (fixed text:
+            # the variables are named, never a value).
+            if self.anthropic_api_key is not None or self.voyage_api_key is not None:
+                problems.append(STAGING_KEY_SETTING_REFUSED)
+            if any(name.upper() in PROVIDER_KEY_ENV_VARS for name in os.environ):
+                problems.append(STAGING_KEY_ENV_REFUSED)
+        if self.environment in DEPLOYED_ENVIRONMENTS and self.log_level == "DEBUG":
+            problems.append(
+                "log_level may not be 'DEBUG' on a deployed environment (staging or production)"
+            )
         if self.llm_provider == "anthropic":
             key = self.anthropic_api_key
             if key is None or not key.get_secret_value().strip():
@@ -618,9 +774,11 @@ class Settings(BaseSettings):
     def _session_problems(self) -> list[str]:
         """M8 PR 1's fail-fast rules for sessions. Every message names fields, never a value."""
         problems: list[str] = []
-        production = self.environment == "production"
-        if production and self.public_origin is not None and is_loopback_http(self.public_origin):
-            problems.append("public_origin must be https when environment is 'production'")
+        deployed = self.environment in DEPLOYED_ENVIRONMENTS
+        if deployed and self.public_origin is not None and is_loopback_http(self.public_origin):
+            problems.append(
+                "public_origin must be https on a deployed environment (staging or production)"
+            )
         if self.cookie_insecure_dev and self.environment not in INSECURE_COOKIE_ENVIRONMENTS:
             problems.append(
                 "cookie_insecure_dev may be true only when environment is local or test"
@@ -679,11 +837,15 @@ class Settings(BaseSettings):
     def _embedding_problems(self) -> list[str]:
         """ADR 0008's fail-fast rules, as ADR 0006's for the LLM provider. Never a value."""
         problems: list[str] = []
-        if self.environment in ("test", "ci") and self.embeddings_provider != "fake":
+        if self.environment in FAKE_PROVIDER_ENVIRONMENTS and self.embeddings_provider != "fake":
             problems.append("embeddings_provider must be 'fake' when environment is 'test' or 'ci'")
-        if self.environment == "production" and self.embeddings_provider == "fake":
+        if self.environment in PAID_PROVIDER_ENVIRONMENTS and self.embeddings_provider == "fake":
             problems.append(
                 "embeddings_provider must not be 'fake' when environment is 'production'"
+            )
+        if self.environment in ZERO_COST_ENVIRONMENTS and self.embeddings_provider != "fake":
+            problems.append(
+                "embeddings_provider must be 'fake' when environment is 'staging' (D3: $0 in M10)"
             )
         if self.embeddings_provider == "voyage":
             key = self.voyage_api_key
@@ -796,10 +958,10 @@ class Settings(BaseSettings):
         )
 
     def require_public_origin(self) -> None:
-        """The API server's startup rule (M8 PR 1): production needs `public_origin`. Like
-        `require_guard_config`, only `create_app` calls it (the MCP server and the CLIs build
-        Settings without it). Raised as a ValidationError from fixed text."""
-        if self.environment != "production" or self.public_origin is not None:
+        """The API server's startup rule (M8 PR 1, M10 PR 5): a deployed environment needs
+        `public_origin`. Like `require_guard_config`, only `create_app` calls it (the MCP server
+        and the CLIs build Settings without it). Raised as a ValidationError from fixed text."""
+        if self.environment not in DEPLOYED_ENVIRONMENTS or self.public_origin is not None:
             return
         raise ValidationError.from_exception_data(
             type(self).__name__,
@@ -813,6 +975,42 @@ class Settings(BaseSettings):
             hide_input=True,
         )
 
+    def require_deployed_settings(self) -> None:
+        """The API server's startup rules for a deployed environment that Settings alone can
+        decide (M10 PR 5; D18 (a), P1, R5). Only `create_app` calls it: an owner command run on
+        a deployed stack serves nothing, so none of these applies to it. One error per rule, fixed
+        text naming settings only (R7); nothing outside `DEPLOYED_ENVIRONMENTS`.
+
+        - D18: each of `DEPLOYED_LIMITS` set explicitly (any source but a default: in
+          `model_fields_set`), even to its default's value: the platform spec decides it.
+        - P1: `trace_store` is "on".
+        - R5: `VECTAPILOT_MIGRATION_DATABASE_URL` is not in the process environment at all (in
+          any letter case, as pydantic-settings would read it): platforms often inject a database
+          URL into every service, and only the release task and owner commands may hold it.
+        """
+        if self.environment not in DEPLOYED_ENVIRONMENTS:
+            return
+        errors: list[tuple[PydanticCustomError, str]] = []
+        if missing := [name for name in DEPLOYED_LIMITS if name not in self.model_fields_set]:
+            names = {"names": ", ".join(missing)}
+            refused = PydanticCustomError("placeholder_limits", PLACEHOLDER_LIMITS_REFUSED, names)
+            errors.append((refused, missing[0]))
+        if self.trace_store != "on":
+            errors.append(
+                (PydanticCustomError("trace_store_off", TRACE_STORE_REFUSED), "trace_store")
+            )
+        if any(name.upper() == OWNER_URL_IN_API for name in os.environ):
+            errors.append(
+                (PydanticCustomError("owner_url_in_api", OWNER_URL_REFUSED), "environment")
+            )
+        if not errors:
+            return
+        raise ValidationError.from_exception_data(
+            type(self).__name__,
+            [{"type": error, "loc": (loc,), "input": None} for error, loc in errors],
+            hide_input=True,
+        )
+
     def llm_retry_policy(self) -> RetryPolicy:
         """The retry settings as H2's `RetryPolicy` (valid by construction: see `_llm_rules`)."""
         return RetryPolicy(
@@ -822,20 +1020,16 @@ class Settings(BaseSettings):
         )
 
 
-class MigrationSettings(BaseSettings):
+class MigrationSettings(VectaPilotSettings):
     """What Alembic and `vectapilot-db-provision` read; the API never does (ADR 0009).
 
     The owner's URL is a separate variable from the API's, so the API process can be started
     without it: the API logs in as `vectapilot_app`, never as the owner.
     """
 
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_",
-        env_file=".env",
-        extra="ignore",
-        hide_input_in_errors=True,
-    )
-
+    environment: Environment = "local"
+    """`VECTAPILOT_ENVIRONMENT`, as in `Settings`: provisioning marks a deployed database with it
+    and refuses a database marked for another environment (`db_provision`, M10 PR 5)."""
     migration_database_url: Secret[PostgresDsn]
     """`VECTAPILOT_MIGRATION_DATABASE_URL`: the role that owns the schema and runs migrations."""
     database_url: Secret[PostgresDsn] | None = None

@@ -30,9 +30,6 @@ from decimal import Decimal
 from pathlib import Path
 from typing import Final, TextIO, cast
 
-from sqlalchemy.ext.asyncio import create_async_engine
-from sqlalchemy.pool import NullPool
-
 from vectapilot_api.agent.profiles import (
     AgentConfigError,
     AgentProfile,
@@ -45,7 +42,7 @@ from vectapilot_api.agent.service import AgentRun, AgentService
 from vectapilot_api.agent.steps import build_agent_step
 from vectapilot_api.agent.types import LoopLimits
 from vectapilot_api.config import Settings
-from vectapilot_api.db import Database, create_api_engine
+from vectapilot_api.db import Database, create_api_engine, create_command_engine
 from vectapilot_api.evalrun.budget import CappedGateway, CapReached, CostCap, usd
 from vectapilot_api.evalrun.intervals import DEFAULT_CONFIDENCE
 from vectapilot_api.evalrun.ledger import LedgerEntry, append_ledger
@@ -400,8 +397,11 @@ class _Run:
             cap=self.cap,
             records=self.records.next_for,
         )
-        app_engine = create_api_engine(str(settings.database_url.get_secret_value()))
-        owner = create_async_engine(self.owner_url, poolclass=NullPool, hide_parameters=True)
+        # M10 PR 5: both refuse a database marked for another environment, before any statement.
+        app_engine = create_api_engine(
+            str(settings.database_url.get_secret_value()), environment=settings.environment
+        )
+        owner = create_command_engine(self.owner_url, environment=settings.environment)
         seeds = {b: t.seed for b, t in self.tools.items()}
         try:
             database = Database(app_engine)

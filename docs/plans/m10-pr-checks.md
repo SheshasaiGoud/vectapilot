@@ -930,6 +930,22 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   `packages/mcp_server/tests/test_startup.py` (the `mcp` job).
 - **Window:** `config.py` and the harness entry checks change, not a fenced path; the M3
   goldens stay byte-identical (run them).
+- **zara's review, applied (2026-12-11):** S1–S6, N1, N4, N5 and Q7 are in the PR. Follow-ups
+  for later PRs:
+  - **N2 (PR 16 runbook):** provisioning a local database while `VECTAPILOT_ENVIRONMENT=staging`
+    is set marks it, and every local command then refuses it. To recover, run
+    `ALTER DATABASE vectapilot RESET vectapilot.deployment` as the owner. Never use
+    `make reset-db` for this.
+  - **N3 (PR 14):** the release task checks that provisioning printed "; database marked".
+  - **Q5 (after M3's window):** `evalrun`'s engines get the connect listener. Then
+    `require_markers`' entry call in `evalrun/cli.py` and the static test's `evalrun/` exception
+    are removed.
+  - **Q8 (follow-up in PR 8):** `seed.json` becomes optional when `enabled_tools` is empty, and a
+    seed is refused in `TOOLS_OFF_ENVIRONMENTS`.
+  - **Q1 (PR 7/14, read on the day):** S1's integration tests
+    (`tests/test_deployment_marker_db.py`, `test_s1_…`) show whether an owner that is no
+    superuser needs `GRANT SET ON PARAMETER vectapilot.deployment`. If DO's owner cannot set the
+    placeholder, the fallback is `COMMENT ON DATABASE`. The choice is shesha's.
 
 ## PR 6 — `m10/hardening` (diego; zara reviews, sofia the compose part) · M · after PR 5 · [D15, D16]
 - `db_provision.py` builds the SCRAM-SHA-256 verifier client-side and sends it instead of the

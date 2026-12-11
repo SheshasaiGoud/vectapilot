@@ -129,7 +129,8 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
 - `uv run python -m vectapilot_api.evalset check|ready|report|lookup|show|freeze|import-friends` —
   eval v0 tools (ADR 0012), no model or network; `freeze` writes files, once per dataset version
 - `VECTAPILOT_ENVIRONMENT=local uv run python -m vectapilot_api.tools sandbox reset --business <id>` —
-  reseed one business's M5 sandbox (owner role; local, test and ci only; never touches `tool_audit`)
+  reseed one business's M5 sandbox (owner role; local, test, ci and staging, never production (M10
+  D11); refuses a database marked for another environment; never touches `tool_audit`)
 - `uv run python -m vectapilot_api.evalrun run|ingest|summarize|label-sheet` — the eval harness
   (ADR 0013; runbook `docs/learning/m2-eval-run.md`). `run --split dev|test` is a dry run unless
   `--live --max-usd X` (≤ $1.00, typed again at a terminal): shesha's alone, agents never pass `--live`.

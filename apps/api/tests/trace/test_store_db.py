@@ -142,7 +142,7 @@ async def test_the_writer_stores_each_business_under_rls_and_a_reads_only_its_ow
 ) -> None:
     a, b = businesses
     session = await new_session(owner, a)
-    store = open_trace_store(app_url(), statement_timeout_s=2.0)
+    store = open_trace_store(app_url(), statement_timeout_s=2.0, environment="test")
     traces, counts = writer()
     await traces.start(store)
     traces(trace_of(a, session))
@@ -207,7 +207,7 @@ async def test_with_the_writers_one_connection_hung_an_urgent_hand_off_is_still_
     # app's own engine still stores an urgent hand-off for that session within the store's bound.
     a, _ = businesses
     session = await new_session(owner, a)
-    base = open_trace_store(app_url(), statement_timeout_s=60.0)
+    base = open_trace_store(app_url(), statement_timeout_s=60.0, environment="test")
     assert base._engine is not None
     hung = asyncio.Event()
     writes: list[str] = []
@@ -278,7 +278,7 @@ async def test_the_writers_statement_timeout_ends_with_its_transaction(
     # Mutation W7 (review of PR 2): the bound is set for the write's own transaction (`true`), so
     # the one pooled connection goes back to the role's own value, never keeps the writer's.
     a, _ = businesses
-    store = open_trace_store(app_url(), statement_timeout_s=2.0)
+    store = open_trace_store(app_url(), statement_timeout_s=2.0, environment="test")
     assert store._engine is not None
     show = text("SHOW statement_timeout")
     try:
@@ -302,7 +302,7 @@ async def test_a_businesss_drops_are_stored_for_it_and_read_by_it_alone(
 ) -> None:
     # noah F2 (c): what a business lost reaches Postgres, under RLS, for that business only.
     a, b = businesses
-    store = open_trace_store(app_url(), statement_timeout_s=2.0)
+    store = open_trace_store(app_url(), statement_timeout_s=2.0, environment="test")
     traces, counts = writer()
     traces(trace_of(a))  # before the start: lost, and kept for a
     await traces.start(store)

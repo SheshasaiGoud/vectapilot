@@ -78,6 +78,8 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     "agent_router": "off",
     "agent_router_model_dir": None,
     "agent_router_timeout_seconds": 15.0,
+    # M10 PR 5 (D18): read only by a deployed create_app; tests of that rule set it.
+    "health_handoff_only_acknowledged": False,
     "guard_routes": "on",
     "guard_answer": "off",
     "guard_config_dir": None,
@@ -217,6 +219,34 @@ def client(app: FastAPI) -> Iterator[TestClient]:
     # `with` runs the app's lifespan (startup and shutdown), like a real server.
     with TestClient(app) as test_client:
         yield test_client
+
+
+OWNER_URL_VARIABLE: Final = "VECTAPILOT_MIGRATION_DATABASE_URL"
+
+
+def without_owner_url(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployed API refuses the owner URL in its environment (M10 PR 5, R5); CI's `api` job sets
+    one for the whole job, so a test that starts a deployed app removes it (every letter case)."""
+    for name in list(os.environ):
+        if name.upper() == OWNER_URL_VARIABLE:
+            monkeypatch.delenv(name)
+
+
+def no_trace_writer(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`trace_store = on` (required when deployed, P1) without the writer's lifespan task: the
+    no-op sink, so a started app opens no store on the unreachable test database."""
+    from vectapilot_api import main
+    from vectapilot_api.trace.types import discard
+
+    monkeypatch.setattr(main, "trace_sink", lambda settings, counts: discard)
+
+
+@pytest.fixture
+def deployed_process(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """The process a deployed app starts in, for tests: no owner URL, no trace writer task."""
+    without_owner_url(monkeypatch)
+    no_trace_writer(monkeypatch)
+    return monkeypatch
 
 
 @pytest.fixture

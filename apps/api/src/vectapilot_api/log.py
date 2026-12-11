@@ -64,10 +64,11 @@ def silence_untrusted_parsers() -> None:
 LOG_MASKING: Final = "log_masking"
 """The startup warning of `configure_logging(..., redact=True)` if its probe finds H2 a stub (not
 since H2 was written, 2026-11-20): free text in the API's log lines is then not masked
-(`guards/redact.py`, the interim). Fixed codes only."""
+(`guards/redact.py`, the interim). Fixed codes only. A deployed `create_app` refuses to start
+then (D18 (a), M10 PR 5), after this warning is written."""
 
 
-def configure_logging(level: str, *, redact: bool = False) -> None:
+def configure_logging(level: str, *, redact: bool = False) -> bool:
     """Send every log line — ours and uvicorn's — to stdout as JSON.
 
     `redact=True` is `create_app`'s alone (M7 PR 3, G10): the lines are redacted
@@ -75,6 +76,9 @@ def configure_logging(level: str, *, redact: bool = False) -> None:
     (`AccessLine`, which needs `create_app`'s `RequestScope`). The guards are imported only then,
     so the M1 measurement CLI and the MCP server, which import this module for `JsonFormatter`,
     never load them.
+
+    Returns whether the lines are masked: True only with `redact=True` and H2's masker available
+    (the probe, `log_masker`); `create_app` refuses a deployed start on False (D18 (a)).
     """
     access_filter: DropQueryString = DropQueryString()
     formatter: logging.Formatter = JsonFormatter()
@@ -106,3 +110,4 @@ def configure_logging(level: str, *, redact: bool = False) -> None:
         logging.getLogger("vectapilot_api").warning(
             LOG_MASKING, extra={"status": "masker_unavailable"}
         )
+    return redact and not masking_off

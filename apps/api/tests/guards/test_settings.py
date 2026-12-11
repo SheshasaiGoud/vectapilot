@@ -15,6 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_settings
+from tests.deployed import tools_off
 from tests.guards.helpers import (
     BUSINESSES,
     CORPUS_DIR,
@@ -48,6 +49,7 @@ PRODUCTION: Final[dict[str, Any]] = {
     "embeddings_provider": "voyage",
     "voyage_api_key": "not-a-real-key",
     "public_origin": "https://api.vectapilot.example",  # production needs one (M8 PR 1)
+    "trace_store": "on",  # a deployed environment needs it (M10 PR 5, P1)
 }
 GUARD_ENV: Final = (
     "VECTAPILOT_GUARD_ROUTES",
@@ -176,6 +178,7 @@ def test_production_refuses_to_start_guarded_routes_without_the_guard_folder(
     assert only["msg"] == GUARD_CONFIG_REFUSED
 
 
+@pytest.mark.usefixtures("deployed_process")
 def test_production_without_a_served_business_starts_without_the_folder() -> None:
     app = create_app(make_settings(**PRODUCTION))
 
@@ -280,13 +283,15 @@ def test_with_guard_routes_off_the_served_businesses_still_need_their_files(
 
 
 def test_the_sample_businesses_guard_folder_lets_production_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, deployed_process: pytest.MonkeyPatch
 ) -> None:
     # The helper other tests use to start production with a guarded route (fixture terms only).
-    use_answer_key_selftest(monkeypatch)
+    # Production's tools are off (M10 PR 5, D34) and its health businesses hand off (D18).
+    use_answer_key_selftest(deployed_process)
     settings = make_settings(
         **PRODUCTION,
-        tools_config_dir=SANDBOX_DIR,
+        health_handoff_only_acknowledged=True,
+        tools_config_dir=tools_off(tmp_path / "tools"),
         extraction_config_dir=EXTRACTION_DIR,
         corpus_dir=SAMPLE_CORPUS,
         guard_config_dir=sample_guard_dir(tmp_path / "guard"),

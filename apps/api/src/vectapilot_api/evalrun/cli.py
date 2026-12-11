@@ -101,7 +101,8 @@ from pydantic import ValidationError
 
 from vectapilot_api.answer.prompt import PROMPT_VERSION
 from vectapilot_api.answer.service import ANSWER_ALIAS
-from vectapilot_api.config import MigrationSettings, Settings
+from vectapilot_api.config import LOCAL_ENVIRONMENTS, Environment, MigrationSettings, Settings
+from vectapilot_api.db import DeploymentMismatch, require_markers
 from vectapilot_api.embeddings.catalog import load_embedding_catalog
 from vectapilot_api.embeddings.runner import EMBEDDING_CALL
 from vectapilot_api.evalrun import explain
@@ -281,6 +282,9 @@ class Io:
     """The files under a directory as committed in HEAD (M3's spend, `spend.py`)."""
     head_ref: Callable[[Path], str] = read_head_ref
     """The branch and short commit HEAD is at, named in the plan's M3 spend line (`spend.py`)."""
+    database_marker: Callable[[Sequence[str | None], Environment, float], None] = require_markers
+    """M10 PR 5's entry check (`db.require_markers`: the harness's own engines carry no marker
+    check in M3's window); CLI tests that need no Postgres pass a stand-in."""
 
 
 def default_io() -> Io:
@@ -606,6 +610,11 @@ def run_command(args: argparse.Namespace, io: Io) -> int:
         raise Refused(str(refused)) from None
     settings = io.load_settings(live)
     _check_settings(settings, live)
+    io.database_marker(
+        (str(settings.database_url.get_secret_value()), io.owner_url()),
+        settings.environment,
+        settings.readiness_timeout_seconds,
+    )
     mode: RetrievalMode = (
         settings.rag_retrieval_mode if args.retrieval_mode is None else args.retrieval_mode
     )
@@ -897,8 +906,8 @@ def _spend_lines(spend: M3Spend | None, why: str | None, live: bool) -> str:
 
 
 def _check_settings(settings: Settings, live: bool) -> None:
-    if settings.environment == "production":
-        raise Refused("the eval harness never runs with environment production")
+    if settings.environment not in LOCAL_ENVIRONMENTS:  # an allowlist (M10 PR 5, R6)
+        raise Refused("the eval harness runs only in local, test and ci")
     if live and (settings.llm_provider == "fake" or settings.embeddings_provider == "fake"):
         raise Refused(
             "--live needs the paid providers in Settings: llm_provider anthropic and"
@@ -1111,6 +1120,11 @@ def ingest_command(args: argparse.Namespace, io: Io) -> int:
     corpus_dir: Path = args.corpus or repo_root_of(dataset_dir) / dataset.manifest.corpus
     settings = io.load_settings(False)
     _check_settings(settings, live=False)
+    io.database_marker(
+        (str(settings.database_url.get_secret_value()), io.owner_url()),
+        settings.environment,
+        settings.readiness_timeout_seconds,
+    )
     config = RunConfig(
         chunking=ChunkingConfig(max_chars=args.max_chars, overlap_chars=args.overlap),
         search_k=settings.rag_context_k,
@@ -1251,6 +1265,11 @@ def latency_command(args: argparse.Namespace, io: Io) -> int:
     dataset = read_dataset(dataset_dir, args.corpus)
     settings = io.load_settings(False)
     _check_settings(settings, live=False)
+    io.database_marker(
+        (str(settings.database_url.get_secret_value()), io.owner_url()),
+        settings.environment,
+        settings.readiness_timeout_seconds,
+    )
     if settings.embeddings_provider != "fake":
         raise Refused("latency runs with the fake embedder only: set embeddings_provider = fake")
     chunking = ChunkingConfig(max_chars=args.max_chars, overlap_chars=args.overlap)
@@ -1314,6 +1333,7 @@ def run(argv: Sequence[str] | None, io: Io) -> int:
         return label_sheet_command(args, io)
     except (
         Refused,
+        DeploymentMismatch,  # the entry check's fixed text (M10 PR 5)
         GitError,
         DatasetError,
         CorpusError,

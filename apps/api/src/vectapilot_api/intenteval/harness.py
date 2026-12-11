@@ -25,7 +25,7 @@ from decimal import Decimal
 from pathlib import Path, PurePosixPath
 from typing import Final, TextIO
 
-from vectapilot_api.config import Settings
+from vectapilot_api.config import LOCAL_ENVIRONMENTS, Settings
 from vectapilot_api.embeddings.base import Embedder, EmbeddingSpec
 from vectapilot_api.embeddings.factory import build_embedder
 from vectapilot_api.evalrun.budget import CostCap
@@ -189,8 +189,8 @@ def corpus_synthetic(loaded: Loaded) -> bool:
 
 def check_settings(settings: Settings, *, live: bool, needs: str) -> None:
     """`needs` is `llm` or `embeddings`: the provider a live run of this command pays."""
-    if settings.environment == "production":
-        raise Refused("the intent harness never runs with environment production")
+    if settings.environment not in LOCAL_ENVIRONMENTS:  # an allowlist (M10 PR 5, R6)
+        raise Refused("the intent harness runs only in local, test and ci")
     provider = settings.llm_provider if needs == "llm" else settings.embeddings_provider
     if live and provider == "fake":
         raise Refused(

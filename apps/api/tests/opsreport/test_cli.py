@@ -56,11 +56,15 @@ class Run:
         self.root = tmp_path
         self.rows = rows if rows is not None else rows_of([turn(1, session_n=1, ms=50.0)])
         self.reads: list[tuple[str, str, ReportWindow]] = []
+        self.environments: list[str] = []
         self.out = io.StringIO()
         self.err = io.StringIO()
 
-    def read(self, url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def read(
+        self, url: str, business_id: str, window: ReportWindow, environment: str
+    ) -> ReportRows:
         self.reads.append((url, business_id, window))
+        self.environments.append(environment)
         return self.rows
 
     def git(self) -> GitInfo:
@@ -216,10 +220,29 @@ def test_outside_a_repository_it_refuses(tmp_path: Path) -> None:
 def test_read_failures_are_refused_with_their_own_words(
     tmp_path: Path, error: Exception, message: str
 ) -> None:
-    def failing(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def failing(url: str, business_id: str, window: ReportWindow, environment: str) -> ReportRows:
         raise error
 
     assert message in refused(Run(tmp_path), ARGS, read=failing)
+
+
+def test_a_database_marked_for_another_environment_is_refused(tmp_path: Path) -> None:
+    # M10 PR 5: the reader's engine reads the deployment marker on connect.
+    from vectapilot_api.db import DEPLOYMENT_MISMATCH, DeploymentMismatch
+
+    def marked(url: str, business_id: str, window: ReportWindow, environment: str) -> ReportRows:
+        raise DeploymentMismatch(DEPLOYMENT_MISMATCH)
+
+    assert (
+        refused(Run(tmp_path), ARGS, read=marked) == f"opsreport refused: {DEPLOYMENT_MISMATCH}\n"
+    )
+    assert not (tmp_path / REPORT_DIR).exists()
+
+
+def test_the_read_runs_for_the_settings_environment(tmp_path: Path) -> None:
+    run = Run(tmp_path)
+    assert run(ARGS) == 0, run.err.getvalue()
+    assert run.environments == [settings().environment]
 
 
 class DriverError(Exception):
@@ -227,7 +250,7 @@ class DriverError(Exception):
 
 
 def test_a_database_error_prints_its_type_and_sqlstate_never_its_text(tmp_path: Path) -> None:
-    def failing(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def failing(url: str, business_id: str, window: ReportWindow, environment: str) -> ReportRows:
         raise OperationalError("SELECT secret-statement", {}, DriverError("secret-detail"))
 
     message = refused(Run(tmp_path), ARGS, read=failing)
@@ -262,7 +285,7 @@ async def test_the_read_opens_the_app_engine_and_disposes_it(
         async def dispose(self) -> None:
             Engine.disposed = True
 
-    def engine(url: str, **options: int) -> Engine:
+    def engine(url: str, **options: object) -> Engine:
         seen["engine"] = (url, options)
         return Engine()
 
@@ -274,9 +297,13 @@ async def test_the_read_opens_the_app_engine_and_disposes_it(
     monkeypatch.setattr(cli, "read_report_rows", read)
     window = ReportWindow(since=datetime(2026, 12, 1, tzinfo=UTC), until=NOW)
 
-    assert await cli._read_async(APP_URL, BUSINESS, window) == ReportRows()
+    assert await cli._read_async(APP_URL, BUSINESS, window, "local") == ReportRows()
 
-    assert seen["engine"] == (APP_URL, {"pool_size": 1, "max_overflow": 0})
+    # M10 PR 5: the engine reads the database's marker for the command's own environment.
+    assert seen["engine"] == (
+        APP_URL,
+        {"environment": "local", "pool_size": 1, "max_overflow": 0},
+    )
     assert seen["read"] == (
         "Database",
         BUSINESS,
@@ -309,13 +336,13 @@ async def test_a_read_past_its_backstop_stops_and_still_disposes_the_engine(
     window = ReportWindow(since=datetime(2026, 12, 1, tzinfo=UTC), until=NOW)
 
     with pytest.raises(TimeoutError):
-        await cli._read_async(APP_URL, BUSINESS, window)
+        await cli._read_async(APP_URL, BUSINESS, window, "local")
 
     assert disposed == [True]
 
 
 def test_a_read_past_its_backstop_is_refused_and_writes_nothing(tmp_path: Path) -> None:
-    def slow(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    def slow(url: str, business_id: str, window: ReportWindow, environment: str) -> ReportRows:
         raise TimeoutError
 
     message = refused(Run(tmp_path), ARGS, read=slow)
@@ -350,13 +377,15 @@ def test_the_module_runs_as_a_command() -> None:
 
 
 def test_the_sync_read_runs_the_async_one(monkeypatch: pytest.MonkeyPatch) -> None:
-    async def read(url: str, business_id: str, window: ReportWindow) -> ReportRows:
+    async def read(
+        url: str, business_id: str, window: ReportWindow, environment: str
+    ) -> ReportRows:
         return ReportRows(confirmed_traces=(ConfirmedTraceRow(business_id, url),))
 
     monkeypatch.setattr(cli, "_read_async", read)
     window = ReportWindow(since=datetime(2026, 12, 1, tzinfo=UTC), until=NOW)
 
-    assert cli.read_rows(APP_URL, BUSINESS, window).confirmed_traces == (
+    assert cli.read_rows(APP_URL, BUSINESS, window, "local").confirmed_traces == (
         ConfirmedTraceRow(BUSINESS, APP_URL),
     )
     assert cli._now().tzinfo is UTC

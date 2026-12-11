@@ -38,6 +38,10 @@ read-only snapshot (`reader.read_report_rows`). Connected as the owner, it refus
   in what would be written (nothing is written then; both files or neither). Spans are purged
   weekly: run it before.
   Exit codes: 0 written · 1 refused or failed · 2 invalid arguments.
+- **The database names its environment** (M10 PR 5): the engine reads the database's marker on
+  connect and refuses a database marked for another environment than `VECTAPILOT_ENVIRONMENT`
+  (default `local`, as the API's: an unmarked database). Which environments may run the report
+  at all is PR 8's (D11).
 """
 
 import argparse
@@ -49,14 +53,14 @@ from pathlib import Path
 from typing import Final, Literal, TextIO
 
 from pydantic import PostgresDsn, Secret, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 from sqlalchemy.exc import SQLAlchemyError
 
-from vectapilot_api.config import Settings
+from vectapilot_api.config import Environment, Settings, VectaPilotSettings
 from vectapilot_api.convoeval.runs import DRY_DIR, LIVE_DIR, join_path, root_of_run
 from vectapilot_api.convoeval.summary import RUN_FILE, RunInfo
 from vectapilot_api.db import (
     Database,
+    DeploymentMismatch,
     InvalidBusinessId,
     UnsafeDatabaseRole,
     create_api_engine,
@@ -112,15 +116,13 @@ def _default(name: str) -> object:
     return Settings.model_fields[name].default
 
 
-class OpsReportSettings(BaseSettings):
+class OpsReportSettings(VectaPilotSettings):
     """The app role's URL, and the settings the header names (same names and defaults as
     `Settings`; the server does not store its settings in rows, so this is the report process's
     reading, and the header says so)."""
 
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
-
+    environment: Environment = "local"
+    """The environment the database's marker must match (M10 PR 5); not a header setting."""
     database_url: Secret[PostgresDsn]
     rag_retrieval_mode: RetrievalMode = _default("rag_retrieval_mode")  # type: ignore[assignment]
     rag_context_k: int = _default("rag_context_k")  # type: ignore[assignment]
@@ -132,11 +134,14 @@ class OpsReportSettings(BaseSettings):
         return {key: str(getattr(self, key)) for key in CONFIG_KEYS}
 
 
-Read = Callable[[str, str, ReportWindow], ReportRows]
+Read = Callable[[str, str, ReportWindow, Environment], ReportRows]
+"""(the app role's URL, the business, the window, the environment) -> the rows."""
 
 
-async def _read_async(url: str, business_id: str, window: ReportWindow) -> ReportRows:
-    engine = create_api_engine(url, pool_size=1, max_overflow=0)
+async def _read_async(
+    url: str, business_id: str, window: ReportWindow, environment: Environment
+) -> ReportRows:
+    engine = create_api_engine(url, environment=environment, pool_size=1, max_overflow=0)
     try:
         async with asyncio.timeout(READ_TIMEOUT_S):
             return await read_report_rows(
@@ -151,8 +156,10 @@ async def _read_async(url: str, business_id: str, window: ReportWindow) -> Repor
         await engine.dispose()
 
 
-def read_rows(url: str, business_id: str, window: ReportWindow) -> ReportRows:
-    return asyncio.run(_read_async(url, business_id, window))
+def read_rows(
+    url: str, business_id: str, window: ReportWindow, environment: Environment
+) -> ReportRows:
+    return asyncio.run(_read_async(url, business_id, window, environment))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -250,7 +257,9 @@ def main(
 
     url = str(report_settings.database_url.get_secret_value())
     try:
-        rows = read(url, business_id, window)
+        rows = read(url, business_id, window, report_settings.environment)
+    except DeploymentMismatch as mismatch:
+        return refuse(str(mismatch))
     except UnsafeDatabaseRole:
         return refuse("the database role can skip row-level security: connect as vectapilot_app")
     except (RowCapExceeded, RowShapeError) as error:

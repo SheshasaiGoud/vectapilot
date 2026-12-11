@@ -59,9 +59,8 @@ from typing import Final, TextIO
 
 import httpx2
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
-from pydantic_settings import BaseSettings, SettingsConfigDict
 
-from vectapilot_api.config import Environment
+from vectapilot_api.config import Environment, VectaPilotSettings
 from vectapilot_api.convoeval.checks import check_dataset
 from vectapilot_api.convoeval.driver import (
     DRIVER_ENVIRONMENTS,
@@ -116,12 +115,8 @@ class LiveRunEntry(BaseModel):
     again_reason: str | None = Field(default=None, max_length=200)
 
 
-class DriverSettings(BaseSettings):
+class DriverSettings(VectaPilotSettings):
     """What `run` reads of the configuration: the environment, required (no default)."""
-
-    model_config = SettingsConfigDict(
-        env_prefix="VECTAPILOT_", env_file=".env", extra="ignore", hide_input_in_errors=True
-    )
 
     environment: Environment
 

@@ -470,10 +470,10 @@ async def test_an_expired_extraction_is_hidden_from_the_app_role_and_purged_by_t
         app_ids = {r.id for r in await rows(app_role, b, IDS)}
         app_parents = {r.extraction_id for r in await rows(app_role, b, FIELD_PARENTS)}
         owner_ids = {r.id for r in await rows(owner, b, IDS)}
-        purged = await cli.purge_with_owner(owner_url(), b)
+        purged = await cli.purge_with_owner(owner_url(), b, "test")
         after = {r.id for r in await rows(owner, b, IDS)}
         parents_after = {r.extraction_id for r in await rows(owner, b, FIELD_PARENTS)}
-        again = await cli.purge_with_owner(owner_url(), b)
+        again = await cli.purge_with_owner(owner_url(), b, "test")
 
     assert (app_ids, app_parents) == ({new}, {new})  # hidden from the app role, fields too
     assert owner_ids == {old, new}  # ...but still there until the purge
@@ -523,7 +523,9 @@ async def test_purging_a_leaves_every_other_row_of_every_business_table_unchange
     async with two_with_expired_rows(owner, tmp_path) as (a, b):
         async with owner.connect() as connection:
             before = await fingerprint(connection, except_extractions_of=a)
-        purged = await cli.purge_with_owner(owner_url(), a)  # the command's own path, committed
+        purged = await cli.purge_with_owner(
+            owner_url(), a, "test"
+        )  # the command's own path, committed
         async with owner.connect() as connection:
             after = await fingerprint(connection, except_extractions_of=a)
         a_left = await rows(owner, a, COUNT_FIELDS)

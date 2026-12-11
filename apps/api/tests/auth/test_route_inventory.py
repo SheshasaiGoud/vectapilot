@@ -52,6 +52,7 @@ from sqlalchemy import TextClause
 
 from tests.auth.fakes import TOKEN, ScriptedDatabase
 from tests.conftest import make_settings
+from tests.deployed import create_deployed_app
 from tests.guards.test_settings import PRODUCTION
 from vectapilot_api.actions import confirm as confirm_module
 from vectapilot_api.actions import pending as pending_module
@@ -74,7 +75,6 @@ from vectapilot_api.auth.dependencies import (
 )
 from vectapilot_api.auth.http import UNREADABLE_REQUEST, SessionRoute
 from vectapilot_api.business import REFUSED_ENVIRONMENT, get_business_id
-from vectapilot_api.main import create_app
 from vectapilot_api.staff import actions as staff_actions
 from vectapilot_api.staff import extractions as staff_extractions
 from vectapilot_api.staff import handoffs as staff_handoffs
@@ -164,7 +164,7 @@ def concrete(path: str) -> str:
 
 @pytest.fixture(scope="module")
 def app() -> FastAPI:
-    return create_app(make_settings(**PRODUCTION))
+    return create_deployed_app(make_settings(**PRODUCTION))
 
 
 @pytest.fixture(scope="module")

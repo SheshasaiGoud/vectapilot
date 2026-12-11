@@ -116,7 +116,8 @@ def business_config(settings: Settings, business_id: BusinessId) -> ToolsConfig:
 
 def open_database(settings: Settings) -> Database:
     """The API's engine and role check (ADR 0009), connecting as `VECTAPILOT_DATABASE_URL`."""
-    return Database(create_api_engine(str(settings.database_url.get_secret_value())))
+    url = str(settings.database_url.get_secret_value())
+    return Database(create_api_engine(url, environment=settings.environment))
 
 
 async def check_database(database: Database, business_id: BusinessId) -> None:
