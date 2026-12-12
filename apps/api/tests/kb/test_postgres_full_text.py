@@ -3,6 +3,10 @@
 Integration only (CI; locally `make test-integration`). Every row is written and read as the app
 role, under RLS; the owner only registers and removes the test business. `ts_config` is always
 read as `ts_config::text`, never raw (asyncpg's `regconfig` codec is not relied on).
+
+The Hindi, Telugu and code-mixed strings live in `vectapilot_api.deploy.textprobe` (M10 PR 7), so
+the preflight's behavioural probe runs on exactly the strings these tests store; the last test
+runs that probe here and compares it with its constants byte for byte.
 """
 
 import uuid
@@ -19,6 +23,13 @@ from tests.conftest import integration
 from tests.kb.test_postgres_store import counts, registered_business
 from vectapilot_api.config import Settings
 from vectapilot_api.db import Database, business_transaction
+from vectapilot_api.deploy.textprobe import (
+    CODE_MIXED_PHRASE,
+    HINDI_QUESTION,
+    PROBE_SQL,
+    PROBES,
+    TELUGU_PHRASE,
+)
 from vectapilot_api.ingestion.language_map import (
     FALLBACK_CONFIG,
     TEXT_SEARCH_CONFIGS,
@@ -148,7 +159,7 @@ async def test_an_en_chunk_with_fees_matches_the_lexeme_fee(
 
 async def test_an_hi_chunk_gets_hindi(app_engine: AsyncEngine, business: str) -> None:
     # कितना ("how much") is stemmed to कित by `hindi`, and kept whole by `simple`.
-    await store_one_chunk(app_engine, business, "hi", "परामर्श शुल्क कितना है")
+    await store_one_chunk(app_engine, business, "hi", HINDI_QUESTION)
 
     facts = await chunk_facts(app_engine, business, expected="hindi", lexeme="कित")
 
@@ -160,7 +171,7 @@ async def test_an_hi_chunk_gets_hindi(app_engine: AsyncEngine, business: str) ->
 @pytest.mark.parametrize(
     ("language", "content", "lexeme"),
     [
-        ("te", "క్లినిక్ ఫీజులు", "ఫీజులు"),  # no Telugu config: lower-cased, never stemmed
+        ("te", TELUGU_PHRASE, "ఫీజులు"),  # no Telugu config: lower-cased, never stemmed
         ("fr", "Les tarifs", "tarifs"),
     ],
 )
@@ -181,7 +192,7 @@ async def test_a_tag_with_subtags_gets_its_languages_config(
     app_engine: AsyncEngine, business: str, language: str
 ) -> None:
     # Romanized Hinglish under `hindi`: its Latin words are stemmed as English ('fees' -> 'fee').
-    await store_one_chunk(app_engine, business, language, "Appointment fees kitni hai")
+    await store_one_chunk(app_engine, business, language, CODE_MIXED_PHRASE)
     expected = text_search_config(language)
 
     facts = await chunk_facts(app_engine, business, expected=expected, lexeme="fee")
@@ -238,3 +249,29 @@ async def test_the_config_name_is_bound_never_spliced_into_the_statement(
 
     assert getattr(refused.value.orig, "sqlstate", None) == UNDEFINED_OBJECT
     assert await counts(app_engine, business) == (0, 0)  # one transaction: no document either
+
+
+async def test_the_text_search_probe_matches_its_constants(app_engine: AsyncEngine) -> None:
+    """The preflight's probe (M10 PR 7; ananya M1), on CI's Postgres: the same fixed strings
+    these tests store, each under its config, byte for byte. Red when a Postgres upgrade, a locale
+    or a provider changes word splitting or stemming: then `tsv` is rebuilt (PR 16) and the
+    constants are re-read on purpose."""
+    found = []
+    async with app_engine.connect() as connection:
+        for probe in PROBES:
+            row = (
+                await connection.execute(
+                    text(PROBE_SQL), {"config": probe.config, "text": probe.text}
+                )
+            ).one()
+            found.append((probe.label, row.tsvector, row.tsquery))
+
+    assert found == [(probe.label, probe.tsvector, probe.tsquery) for probe in PROBES]
+    # The probe reads the strings the tests above store, under the configs the map gives them
+    # (the two locale probes after them, ananya's B1, are tests/deploy/test_checks.py's).
+    assert {(probe.config, probe.text) for probe in PROBES[:4]} == {
+        (text_search_config("hi"), HINDI_QUESTION),
+        (text_search_config("te"), TELUGU_PHRASE),
+        (text_search_config("en"), CODE_MIXED_PHRASE),
+        (text_search_config("hi-Latn"), CODE_MIXED_PHRASE),
+    }

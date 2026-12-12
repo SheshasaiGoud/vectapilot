@@ -39,6 +39,9 @@ MATCHER_REQUIRED_ENVIRONMENTS: Final = frozenset({"production"})
 TOOLS_OFF_ENVIRONMENTS: Final = frozenset({"production"})
 """D34 (a): every business's `tools.json` says `enabled_tools: []` (no tool backend exists for a
 real business); staging runs the sandbox, labelled synthetic."""
+MODEL_STRICT_ENVIRONMENTS: Final = frozenset({"production"})
+"""M10 PR 7 (ananya M4) [proposal]: a chunk embedded by another model than the configured one
+fails the deploy preflight here; staging warns (it runs the fake embedder)."""
 
 MIN_CANDIDATE_K: Final = 10
 """`rag_candidate_k`'s floor (M3 plan PR 4): PR 5's headroom count reads hit@10 on the fused list,

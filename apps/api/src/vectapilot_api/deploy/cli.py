@@ -1,0 +1,173 @@
+"""`python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` (M10
+PR 7; ADR 0021 D9 (a), D10 (a)).
+
+The owner's read-only check of a target database, run by the release task before it migrates
+(PR 14) and in D20's restore drill (PR 16). It reads both URLs as provisioning does
+(`MigrationSettings`: the owner's, and the API's, which must log in as `vectapilot_app`), the
+embedding settings and the corpus folder as the API does, and prints one line per finding and a
+status line. What it checks, and why: `preflight.py` and `checks.py`.
+
+- `--mode deploy` (the default): an upgrade runs next, so a database behind this image's head
+  passes and one at a revision this image does not know fails. `--mode rollback` (R4): no
+  upgrade runs, so the database must be at or ahead of this image's head.
+- `--after-migrate`: the release task's second run, after `alembic upgrade head` and
+  `vectapilot-db-provision`. A first deploy's pending checks are misses then, and the database
+  must be at this image's head (deploy mode) and carry its marker.
+
+**Refused** (exit 1, before any connection): no `VECTAPILOT_ENVIRONMENT` (no default: the owner's
+credential is in reach), no owner URL, no API URL or one for another role or database, an
+embedding model the catalog does not allow, an unreadable corpus manifest. A database error
+prints its type and SQLSTATE only. Exit codes: 0 no miss · 1 a miss, refused or failed · 2
+invalid arguments. Every line names checks, roles, tables, configs and revisions, never a URL.
+"""
+
+import argparse
+import asyncio
+import sys
+from collections.abc import Callable, Sequence
+from pathlib import Path
+from typing import TextIO, cast
+
+from pydantic import Field, ValidationError
+from sqlalchemy.exc import SQLAlchemyError
+
+from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
+from vectapilot_api.db import InvalidBusinessId
+from vectapilot_api.db_provision import ProvisionError, app_password
+from vectapilot_api.deploy.checks import Finding, Mode, Status
+from vectapilot_api.deploy.preflight import PreflightError, Target, gather_findings
+from vectapilot_api.embeddings.catalog import (
+    EmbeddingCatalogError,
+    EmbeddingsProvider,
+    load_embedding_catalog,
+)
+from vectapilot_api.evalset.corpus import CorpusError
+from vectapilot_api.gateway.types import OpaqueId
+
+
+class PreflightSettings(VectaPilotSettings):
+    """What the preflight reads besides the two URLs: the target environment (required), the
+    embedding settings the API resolves its model from, and the corpus folder."""
+
+    environment: Environment
+    embeddings_provider: EmbeddingsProvider = "fake"
+    embeddings_model: OpaqueId | None = None
+    embeddings_dimension: int = Field(default=1024, gt=0)
+    corpus_dir: Path | None = None
+
+
+Urls = tuple[str, str]
+"""(the owner's URL, the API's URL)."""
+
+
+def database_urls() -> Urls | None:
+    try:
+        settings = MigrationSettings()
+    except ValidationError:
+        return None
+    if settings.database_url is None:
+        return None
+    return (
+        str(settings.migration_database_url.get_secret_value()),
+        str(settings.database_url.get_secret_value()),
+    )
+
+
+Run = Callable[[str, str, Target], list[Finding]]
+
+
+def run_preflight(owner_url: str, app_url: str, target: Target) -> list[Finding]:
+    return asyncio.run(gather_findings(owner_url, app_url, target))
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="python -m vectapilot_api.deploy", description="Deploy-time checks (M10)."
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+    preflight = commands.add_parser(
+        "preflight", help="check a target database before a release (owner, read-only)"
+    )
+    preflight.add_argument("--mode", choices=("deploy", "rollback"), default="deploy")
+    preflight.add_argument(
+        "--after-migrate",
+        action="store_true",
+        help="the second run, after the upgrade and provisioning: nothing may be pending",
+    )
+    return parser
+
+
+def report(findings: Sequence[Finding], environment: str, mode: str, after: bool) -> str:
+    """One line per finding, then the status line (which, not the exit code alone, decides)."""
+    stage = ", after migrate" if after else ""
+    lines = [f"preflight: {environment}, mode {mode}{stage}"]
+    lines += [f"{f.status.value:<8}{f.check}: {f.detail}" for f in findings]
+    misses = sum(f.status is Status.MISS for f in findings)
+    warnings = sum(f.status is Status.WARN for f in findings)
+    pending = sum(f.status is Status.PENDING for f in findings)
+    verdict = "refused" if misses else "passed"
+    lines.append(
+        f"preflight {verdict}: {misses} miss(es), {warnings} warning(s), {pending} pending"
+        + ("; run again with --after-migrate after the upgrade" if pending else "")
+    )
+    return "\n".join(lines)
+
+
+def main(
+    argv: Sequence[str] | None = None,
+    *,
+    settings: Callable[[], PreflightSettings] = PreflightSettings,
+    urls: Callable[[], Urls | None] = database_urls,
+    run: Run = run_preflight,
+    out: TextIO | None = None,
+    err: TextIO | None = None,
+) -> int:
+    stdout = out or sys.stdout
+    stderr = err or sys.stderr
+    arguments = build_parser().parse_args(argv)
+
+    def refuse(message: str) -> int:
+        print(f"preflight refused: {message}", file=stderr)
+        return 1
+
+    try:
+        cli_settings = settings()
+    except ValidationError:
+        return refuse("set VECTAPILOT_ENVIRONMENT, and valid embedding settings")
+    given = urls()
+    if given is None:
+        return refuse(
+            "VECTAPILOT_MIGRATION_DATABASE_URL (the owner's) and VECTAPILOT_DATABASE_URL (the"
+            " API's) are both required"
+        )
+    owner_url, app_url = given
+    try:
+        app_password(owner_url, app_url)  # the API's URL is the app role's, on the same database
+    except ProvisionError as error:
+        return refuse(str(error))
+    try:
+        spec = load_embedding_catalog().resolve(
+            cli_settings.embeddings_provider,
+            cli_settings.embeddings_model,
+            cli_settings.embeddings_dimension,
+        )
+    except EmbeddingCatalogError as error:
+        return refuse(str(error))
+    target = Target(
+        environment=cli_settings.environment,
+        mode=cast(Mode, arguments.mode),
+        after_migrate=arguments.after_migrate,
+        model=spec.model,
+        corpus_dir=cli_settings.corpus_dir,
+    )
+    try:
+        findings = run(owner_url, app_url, target)
+    except (CorpusError, InvalidBusinessId, PreflightError) as error:
+        return refuse(str(error))
+    except (SQLAlchemyError, OSError, TimeoutError) as failure:
+        state = getattr(getattr(failure, "orig", None), "sqlstate", None)
+        detail = type(failure).__name__ + (f" (SQLSTATE {state})" if state else "")
+        print(f"preflight failed, nothing changed: {detail}", file=stderr)
+        return 1
+    print(report(findings, target.environment, target.mode, target.after_migrate), file=stdout)
+    return 1 if any(f.status is Status.MISS for f in findings) else 0

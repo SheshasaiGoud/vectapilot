@@ -406,8 +406,10 @@ async def test_the_app_role_is_safe_and_owns_nothing(
     # UPDATE or DELETE (only the owner's purge deletes). `llm_calls`' table-wide INSERT (0002) is
     # narrowed to named columns there too, so it shows SELECT only here.
     traces = {"trace_spans", "embedding_calls", "trace_drops"}
+    # Migration 0014 (M10 PR 7): SELECT on `alembic_version`, the startup schema check's read
+    # (one revision id, no business data, no RLS needed).
     assert {tuple(row) for row in grants} == (
-        {("businesses", "SELECT"), ("llm_calls", "SELECT")}
+        {("businesses", "SELECT"), ("llm_calls", "SELECT"), ("alembic_version", "SELECT")}
         | {(table, "SELECT") for table in traces}
         | {("documents", privilege) for privilege in write}
         | {("chunks", privilege) for privilege in write}
