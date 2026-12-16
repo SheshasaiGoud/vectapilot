@@ -2,8 +2,9 @@
 
 Read as text with PR 7a's parser (`tests/test_compose_logging.py`): no YAML parser is a
 dependency of the API. `docker compose -f infra/compose.yaml [--profile cache] config` checks the
-rendered file. The service must keep: the existing `redis:8-alpine` image, 64 MB with
-`allkeys-lru`, no RDB snapshots and no AOF, a read-only filesystem (a client's `BGSAVE` fails
+rendered file. The service must keep: the `redis:8-alpine` image (pinned by digest since M10
+PR 6), 64 MB with `allkeys-lru`, no RDB snapshots and no AOF, a read-only filesystem (a client's
+`BGSAVE` fails
 instead of writing cached text into the container's layer: sofia 1, zara 2 of PR 7's review), no
 volume, no published port, the `cache` profile (so `make up` never starts it), the shared log
 anchor; and `api` must not depend on it. Its service keys are exactly `KEYS` (sofia 3): a
@@ -15,6 +16,7 @@ from typing import Final
 
 import pytest
 
+from tests.test_compose_images import REDIS_IMAGE
 from tests.test_compose_logging import USE, compose_text, service_blocks
 
 FLAGS: Final = (
@@ -84,7 +86,8 @@ def test_redis_cache_runs_read_only() -> None:
 def test_redis_cache_runs_the_existing_image_with_the_decided_flags() -> None:
     block = cache_block()
 
-    assert "    image: redis:8-alpine\n" in block
+    # M10 PR 6 (A15): the limiter's image, pinned by the same digest (test_compose_images.py).
+    assert f"    image: {REDIS_IMAGE}\n" in block
     assert block.count(FLAGS) == 1
     assert block.count("maxmemory") == 2  # nothing overrides the limit or the policy
     assert block.count("--save") == 1 and block.count("--appendonly") == 1

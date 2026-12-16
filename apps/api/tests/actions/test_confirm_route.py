@@ -27,6 +27,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import make_settings
+from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL
 from tests.test_business_header import registry_says
 from vectapilot_api.actions.router import ACTION_NOT_FOUND
 from vectapilot_api.actions.types import (
@@ -120,6 +121,8 @@ def post(
 def test_production_refuses_the_route_before_the_service() -> None:
     settings = make_settings(
         environment="production",
+        database_url=TLS_DATABASE_URL,  # TLS when deployed (M10 PR 6, D15 (a'))
+        redis_url=TLS_REDIS_URL,
         llm_provider="anthropic",
         anthropic_api_key="not-a-real-key",
         api_allow_paid_llm=True,

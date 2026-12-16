@@ -149,3 +149,60 @@ def test_invalid_arguments_exit_2() -> None:
     with pytest.raises(SystemExit) as stopped:
         main(["purge"], settings=lambda: settings(), err=io.StringIO())
     assert stopped.value.code == 2
+
+
+# M10 PR 6 (zara's N5): outside local, test and ci the cache URL is D15 (a')'s transport.
+TLS_CACHE_URL: Final = "rediss://:not-a-real-secret@cache.internal:25061/0"
+TLS_LIMITER_URL: Final = "rediss://:not-a-real-secret@limiter.internal:25061/0"
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize(
+    ("cache_url", "refusal"),
+    [
+        (CACHE_URL, "cache_redis_url must be a rediss:// URL on this environment"),
+        ("rediss://cache.internal:25061/0", "cache_redis_url must carry the server's password"),
+        (TLS_CACHE_URL + "?ssl_cert_reqs=none", "cache_redis_url's query may name db alone"),
+    ],
+)
+def test_a_deployed_purge_refuses_a_cache_url_without_tls_before_connecting(
+    environment: str, cache_url: str, refusal: str
+) -> None:
+    def no_connection(url: str, timeout: float) -> object:
+        raise AssertionError("connected")
+
+    err = io.StringIO()
+    cli = settings(environment=environment, cache_redis_url=cache_url, redis_url=TLS_LIMITER_URL)
+    code = main(
+        ["purge", "--business", SHOP_A],
+        settings=lambda: cli,
+        connect=no_connection,  # type: ignore[arg-type]
+        err=err,
+    )
+
+    assert code == 1
+    assert err.getvalue().startswith(f"cache purge refused: {refusal}")
+    assert "not-a-real-secret" not in err.getvalue()
+    assert "cache.internal" not in err.getvalue()
+
+
+def test_a_deployed_purge_with_tls_runs() -> None:
+    fake = planted()
+    code, out, err = run(
+        ["purge", "--business", SHOP_A, "--dry-run"],
+        settings(environment="staging", cache_redis_url=TLS_CACHE_URL, redis_url=TLS_LIMITER_URL),
+        fake,
+    )
+
+    assert (code, out, err) == (0, f"cache purge {SHOP_A}: would remove 2 entries\n", "")
+
+
+@pytest.mark.parametrize("environment", ["local", "test", "ci"])
+def test_local_test_and_ci_keep_a_plain_cache_url(environment: str) -> None:
+    code, _, err = run(
+        ["purge", "--business", SHOP_A, "--dry-run"],
+        settings(environment=environment, cache_redis_url=CACHE_URL, redis_url=LIMITER_URL),
+        planted(),
+    )
+
+    assert (code, err) == (0, "")

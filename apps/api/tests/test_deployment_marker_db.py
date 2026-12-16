@@ -19,10 +19,11 @@ import pytest
 from sqlalchemy import make_url, pool, text
 from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
+import vectapilot_api.db
 from tests.conftest import integration
 from tests.tools.helpers import SANDBOX_DIR
 from vectapilot_api import db_provision
-from vectapilot_api.config import MigrationSettings
+from vectapilot_api.config import AppRoleLimits, MigrationSettings
 from vectapilot_api.db import (
     DEPLOYMENT_MISMATCH,
     FOREIGN_COMMENT,
@@ -38,6 +39,20 @@ from vectapilot_api.db_provision import MARKED_FOR_ANOTHER, ProvisionError, prov
 from vectapilot_api.tools.cli import ToolsCliSettings, main, run_reset
 
 pytestmark = [integration, pytest.mark.anyio]
+
+LIMITS: Final = AppRoleLimits(
+    statement_timeout_ms=10_000, idle_in_transaction_timeout_ms=30_000, connection_limit=10
+)
+"""M10 PR 6: a deployed provision also sets the role's limits (D16 (a)), and needs them."""
+
+
+@pytest.fixture(autouse=True)
+def plain_local_transport(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests are about the marker. The local and CI Postgres has no TLS, so a `staging` or
+    `production` engine pointed at it would stop at the transport check first (M10 PR 6,
+    `db.require_tls`) and never reach the marker. Set aside for this module only; the transport
+    rule has its own tests (tests/test_transport.py, tests/test_hardening_db.py)."""
+    monkeypatch.setattr(vectapilot_api.db, "require_tls", lambda url, environment: None)
 
 
 def owner_url() -> str:
@@ -212,15 +227,21 @@ async def test_a_staging_provision_marks_the_database_and_a_local_one_is_refused
 ) -> None:
     engine = create_async_engine(scratch.url, poolclass=pool.NullPool)
     try:
-        await provision_database(engine, throwaway_role, secrets.token_hex(8), "staging")
+        await provision_database(
+            engine, throwaway_role, secrets.token_hex(16), "staging", limits=LIMITS
+        )
         assert await marker_of(scratch) == "staging"  # a new session reads it
 
-        await provision_database(engine, throwaway_role, secrets.token_hex(8), "staging")  # again
+        await provision_database(
+            engine, throwaway_role, secrets.token_hex(16), "staging", limits=LIMITS
+        )  # again
         with pytest.raises(ProvisionError) as refused:
-            await provision_database(engine, throwaway_role, secrets.token_hex(8), "local")
+            await provision_database(engine, throwaway_role, secrets.token_hex(16), "local")
         assert str(refused.value) == MARKED_FOR_ANOTHER
         with pytest.raises(ProvisionError):
-            await provision_database(engine, throwaway_role, secrets.token_hex(8), "production")
+            await provision_database(
+                engine, throwaway_role, secrets.token_hex(16), "production", limits=LIMITS
+            )
     finally:
         await engine.dispose()
     assert await marker_of(scratch) == "staging"
@@ -229,7 +250,7 @@ async def test_a_staging_provision_marks_the_database_and_a_local_one_is_refused
 async def test_a_local_provision_never_marks(scratch: Scratch, throwaway_role: str) -> None:
     engine = create_async_engine(scratch.url, poolclass=pool.NullPool)
     try:
-        await provision_database(engine, throwaway_role, secrets.token_hex(8), "local")
+        await provision_database(engine, throwaway_role, secrets.token_hex(16), "local")
     finally:
         await engine.dispose()
 
@@ -264,7 +285,9 @@ async def test_provisioning_never_overwrites_a_foreign_comment(
     engine = create_async_engine(scratch.url, poolclass=pool.NullPool)
     try:
         with pytest.raises(ProvisionError) as refused:
-            await provision_database(engine, throwaway_role, secrets.token_hex(8), "staging")
+            await provision_database(
+                engine, throwaway_role, secrets.token_hex(16), "staging", limits=LIMITS
+            )
     finally:
         await engine.dispose()
 
@@ -363,7 +386,9 @@ async def test_s1_finding_a_nocreaterole_owner_cannot_run_provisionings_password
     engine = create_async_engine(plain_owner.database.url, poolclass=pool.NullPool)
     try:
         with pytest.raises(ProvisionError) as refused:
-            await provision_database(engine, plain_owner.role, plain_owner.password, "staging")
+            await provision_database(
+                engine, plain_owner.role, plain_owner.password, "staging", limits=LIMITS
+            )
     finally:
         await engine.dispose()
 
@@ -412,8 +437,32 @@ async def test_s1_a_createrole_owner_provisions_its_own_app_role_and_marks_stagi
     try:
         async with engine.begin() as connection:
             await connection.exec_driver_sql(f'CREATE ROLE "{app_role}" NOLOGIN')
-        await provision_database(engine, app_role, secrets.token_hex(8), "staging")
+        await provision_database(engine, app_role, secrets.token_hex(16), "staging", limits=LIMITS)
     finally:
         await engine.dispose()
 
     assert await marker_of(createrole_owner.database) == "staging"
+    # M10 PR 6 (D16 (a)): such an owner also sets the role's limits, in the same transaction.
+    admin = await autocommit(owner_url())
+    try:
+        async with admin.connect() as connection:
+            limit = await connection.scalar(
+                text("SELECT rolconnlimit FROM pg_catalog.pg_roles WHERE rolname = :r"),
+                {"r": app_role},
+            )
+            settings = await connection.scalar(
+                text(
+                    "SELECT s.setconfig FROM pg_catalog.pg_db_role_setting s"
+                    " JOIN pg_catalog.pg_roles r ON r.oid = s.setrole"
+                    " JOIN pg_catalog.pg_database d ON d.oid = s.setdatabase"
+                    " WHERE r.rolname = :r AND d.datname = :d"
+                ),
+                {"r": app_role, "d": createrole_owner.database.name},
+            )
+    finally:
+        await admin.dispose()
+    assert limit == 10
+    assert sorted(settings) == [
+        "idle_in_transaction_session_timeout=30000",
+        "statement_timeout=10000",
+    ]

@@ -12,6 +12,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from tests.conftest import make_settings
+from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL
 from vectapilot_api.business import (
     DATABASE_UNAVAILABLE,
     HEADER_ENVIRONMENTS,
@@ -114,6 +115,8 @@ def test_production_refuses_the_header(
     registry_says(monkeypatch, exists=True)  # even a registered business is refused
     settings = make_settings(
         environment="production",
+        database_url=TLS_DATABASE_URL,  # TLS when deployed (M10 PR 6, D15 (a'))
+        redis_url=TLS_REDIS_URL,
         llm_provider="anthropic",
         anthropic_api_key="not-a-real-key",
         api_allow_paid_llm=True,  # production is never fake, so the API needs the opt-in

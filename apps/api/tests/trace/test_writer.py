@@ -852,7 +852,8 @@ async def test_the_writers_engine_is_its_own_one_connection_app_role_engine(
 
     monkeypatch.setattr(db_module, "check_deployment_on_connect", recording)
     store = open_trace_store(
-        "postgresql+asyncpg://vectapilot_app:not-a-real-secret@127.0.0.1:1/vectapilot",
+        # TLS: a staging engine refuses a plain URL (M10 PR 6, D15 (a')).
+        "postgresql+asyncpg://vectapilot_app:not-a-real-secret@127.0.0.1:1/vectapilot?ssl=verify-full",
         statement_timeout_s=2.0,
         environment="staging",
     )

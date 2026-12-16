@@ -177,6 +177,10 @@
     and Postgres over TLS with a Redis ACL user where the platform allows one, otherwise the
     default user's password and trusted sources (D15); `statement_timeout` by provision on
     deployed databases only, and pools sized under the plan's connection budget (D16 (a)).
+    *Amended 2026-12-11 (shesha, S3 of zara's M10 PR 6 review; `docs/plans/m10-pr-checks.md`,
+    PR 6):* under D15 every Postgres URL on a deployed environment says `ssl=verify-full`, the
+    API's own included (not `require`), with nothing else in its query; PR 14 mounts the
+    provider's CA file for the API too.
 11. **No external error tracker, exporter later, `traceresponse` declined** (D27 (a)); untraced
     app errors counted in-house per business (D28 (a)).
 

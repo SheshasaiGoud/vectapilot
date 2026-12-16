@@ -14,8 +14,10 @@ from vectapilot_api.deploy.cli import PreflightSettings, Urls, main, report
 from vectapilot_api.deploy.preflight import PreflightError, Target
 from vectapilot_api.evalset.corpus import CorpusError
 
-OWNER = "postgresql+asyncpg://vectapilot:owner-secret@db.example:5432/vectapilot"
-APP = "postgresql+asyncpg://vectapilot_app:app-secret@db.example:5432/vectapilot"
+OWNER = "postgresql+asyncpg://vectapilot:owner-secret@db.example:5432/vectapilot?ssl=verify-full"
+APP = "postgresql+asyncpg://vectapilot_app:app-secret@db.example:5432/vectapilot?ssl=verify-full"
+PLAIN_OWNER = OWNER.removesuffix("?ssl=verify-full")
+PLAIN_APP = APP.removesuffix("?ssl=verify-full")
 SECRETS = ("owner-secret", "app-secret", "db.example")
 
 
@@ -86,7 +88,10 @@ def test_missing_urls_are_refused() -> None:
     ("app", "problem"),
     [
         (OWNER, "VECTAPILOT_DATABASE_URL must log in as vectapilot_app"),
-        (APP.removesuffix("/vectapilot") + "/other", "both database URLs must point to the same"),
+        (
+            APP.replace("/vectapilot?", "/other?"),
+            "both database URLs must point to the same",
+        ),
     ],
 )
 def test_an_api_url_for_another_role_or_database_is_refused(app: str, problem: str) -> None:
@@ -94,6 +99,27 @@ def test_an_api_url_for_another_role_or_database_is_refused(app: str, problem: s
 
     assert (code, targets) == (1, [])
     assert problem in err
+
+
+@pytest.mark.parametrize(
+    ("environment", "urls"),
+    [
+        ("staging", (PLAIN_OWNER, PLAIN_APP)),  # no TLS on a deployed target
+        ("production", (OWNER.replace("verify-full", "require"), APP)),  # TLS, not verified
+        ("local", (PLAIN_OWNER, PLAIN_APP)),  # a remote host from a local shell (N3)
+    ],
+)
+def test_the_transport_rule_refuses_before_any_connection(
+    environment: str, urls: tuple[str, str]
+) -> None:
+    """M10 PR 6 (D15 (a')): the preflight carries the owner URL like provisioning does, so the
+    same rule applies first: verify-full outside local, test and ci; a local host inside."""
+    code, _, err, targets = run_cli(
+        ["preflight"], cli_settings=settings(environment=environment), urls=urls
+    )
+
+    assert (code, targets) == (1, [])
+    assert err.startswith("preflight refused: ")
 
 
 def test_an_embedding_model_the_catalog_refuses_is_refused() -> None:

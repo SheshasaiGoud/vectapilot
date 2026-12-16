@@ -40,6 +40,7 @@ from sqlalchemy.exc import OperationalError
 
 from tests.canary.read_paths import pending_hand_write
 from tests.conftest import make_settings
+from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL
 from tests.extraction.fakes import CANARY, SUNRISE_ID, referral
 from tests.extraction.helpers import CORPUS_DIR, EXTRACTION_DIR, MARKER, read_json, write_json
 from tests.extraction.served import (
@@ -136,6 +137,8 @@ def test_production_refuses_the_route_before_anything_is_read(
     settings = make_settings(
         guard_config_dir=sample_guard_dir(tmp_path / "guard"),
         environment="production",
+        database_url=TLS_DATABASE_URL,  # TLS when deployed (M10 PR 6, D15 (a'))
+        redis_url=TLS_REDIS_URL,
         llm_provider="anthropic",
         anthropic_api_key="not-a-real-key",
         api_allow_paid_llm=True,

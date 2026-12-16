@@ -37,6 +37,7 @@ from vectapilot_api.cache.config import (
 from vectapilot_api.config import (
     DEPLOYED_ENVIRONMENTS,
     GUARD_OFF_ENVIRONMENTS,
+    UNLIMITED_ROLE_ENVIRONMENTS,
     WIDGET_HTTP_ORIGIN_ENVIRONMENTS,
     Settings,
 )
@@ -449,13 +450,24 @@ def create_app(
         # of `app.business_id` (M3 PR 1, ADR 0009 amendment).
         # M10 PR 5: every new connection reads the database's marker first and refuses one of
         # another environment (DeploymentMismatch, an UnsafeDatabaseRole: startup stops below).
+        # M10 PR 6 (D16 (a)): the pool's sizes and checkout bound from Settings, which checked
+        # them against the connection budget; outside local, test and ci the URL must use TLS.
         engine = create_api_engine(
-            str(settings.database_url.get_secret_value()), environment=settings.environment
+            str(settings.database_url.get_secret_value()),
+            environment=settings.environment,
+            pool_size=settings.db_pool_size,
+            max_overflow=settings.db_max_overflow,
+            pool_timeout=settings.db_pool_timeout_seconds,
         )
+        # M10 PR 6 (S4): where provisioning sets the role's bounds, the role check requires them.
         # M10 PR 7 (D9 (a), R4): after the role check, the app role reads `alembic_version`; a
         # database behind this image's head stops startup (SchemaBehind, an UnsafeDatabaseRole),
         # one ahead of it (a rollback) serves and logs `schema_ahead_of_image`.
-        database = Database(engine, schema_check=require_schema_head)
+        database = Database(
+            engine,
+            require_role_timeouts=settings.environment not in UNLIMITED_ROLE_ENVIRONMENTS,
+            schema_check=require_schema_head,
+        )
         # ADR 0009: a role that could skip or switch off RLS (superuser, BYPASSRLS, owner of a
         # relation, or a member of such a role) stops startup here (UnsafeDatabaseRole).
         try:
@@ -466,7 +478,14 @@ def create_app(
             raise
         app.state.db_engine = engine
         app.state.database = database
-        app.state.redis = Redis.from_url(str(settings.redis_url.get_secret_value()))
+        # M10 PR 6: an explicit pool and socket backstops (Settings refuses a URL that would
+        # override them, and outside local, test and ci one that is not D15 (a')'s rediss://).
+        app.state.redis = Redis.from_url(
+            str(settings.redis_url.get_secret_value()),
+            max_connections=settings.redis_max_connections,
+            socket_timeout=settings.redis_socket_timeout_seconds,
+            socket_connect_timeout=settings.redis_socket_connect_timeout_seconds,
+        )
         # M7 PR 5 (G9): limits and budgets on the same lazy client; every call is bounded by
         # `guard_redis_timeout_seconds` and fails closed. Read by the routes from PR 6.
         app.state.limiter = (

@@ -54,6 +54,16 @@ x-api-environment: &api-environment
   # the API never connects to it, so `make up` without the profile is unaffected.
   VECTAPILOT_CACHE_REDIS_URL: redis://redis-cache:6379/0
 
+# M10 PR 6 (A15): every pulled image is pinned by digest (`name:tag@sha256:...`): a tag can be
+# re-pointed, a digest cannot. Compose pulls by the digest; the tag only documents it. The
+# digests are multi-arch index digests, read 2026-12-11 from Docker Hub's tag API and the
+# registry's manifest endpoint (they agree). Postgres uses CI's pin (`.github/workflows/ci.yml`,
+# M2 PR 2: 18.6 on Debian 12, pgvector 0.8.7), so the local stack and CI run one image; a test
+# keeps the two equal. Today's `pg18` tag is another image (18.7, Debian 13, pgvector 1.0.0):
+# a new glibc changes text sort order, so that bump is its own PR with a collation check. Bump
+# by hand, both files together. Only `vectapilot-api:dev`, built here and never pulled, has a
+# tag alone (apps/api/tests/test_compose_images.py).
+
 # M9 PR 7a (P5): log rotation for every service through this one anchor. Docker's default driver,
 # `json-file`, never rotates, so a container's log could grow without bound. The `local` driver
 # keeps at most `max-file` files of `max-size` each per container (older files compressed), and
@@ -70,7 +80,7 @@ x-logging: &logging
 
 services:
   postgres:
-    image: pgvector/pgvector:pg18
+    image: pgvector/pgvector:pg18@sha256:2358fcba361ed2233a5ed81b5fe4ca779ccb304120ce531a3bf51c0ed7e2bc11
     environment:
       POSTGRES_USER: vectapilot
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-vectapilot-dev}
@@ -87,7 +97,8 @@ services:
       retries: 10
 
   redis:
-    image: redis:8-alpine
+    # redis:8-alpine as read 2026-12-11: Redis 8.12.2 (image built 2026-12-08).
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     ports: ["127.0.0.1:6379:6379"]
     logging: *logging
     healthcheck:
@@ -105,12 +116,13 @@ services:
   # and a read-only filesystem, so even a client's `BGSAVE` or `CONFIG SET save` cannot write
   # cached model text to disk (sofia and zara, PR 7 review). No published port (only the API
   # reaches it, on the compose network), no `depends_on` from `api` and no `/readyz` check: the
-  # cache fails open. Auth/ACL and TLS on both Redis services are M10 items; the app's ACL user
+  # cache fails open. Auth and TLS: deployed stacks only (M10 PR 6, D15 (a'): rediss:// with a
+  # password); this local stack stays plain. Where a platform has ACL users, the app's user
   # keeps `CONFIG GET maxmemory*` and `INFO server` (the startup checks) and is denied `SAVE`,
   # `BGSAVE`, `CONFIG SET`, `DEBUG` and `MONITOR`. apps/api/tests/cache/test_compose_cache.py pins
   # these keys and flags.
   redis-cache:
-    image: redis:8-alpine
+    image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
     profiles: ["cache"]
     read_only: true
     command:

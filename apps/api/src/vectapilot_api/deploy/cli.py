@@ -33,7 +33,7 @@ from sqlalchemy.exc import SQLAlchemyError
 
 from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
 from vectapilot_api.db import InvalidBusinessId
-from vectapilot_api.db_provision import ProvisionError, app_password
+from vectapilot_api.db_provision import ProvisionError, app_password, require_transport
 from vectapilot_api.deploy.checks import Finding, Mode, Status
 from vectapilot_api.deploy.preflight import PreflightError, Target, gather_findings
 from vectapilot_api.embeddings.catalog import (
@@ -143,6 +143,9 @@ def main(
     owner_url, app_url = given
     try:
         app_password(owner_url, app_url)  # the API's URL is the app role's, on the same database
+        # M10 PR 6 (D15 (a')): both URLs pass the transport rule before any connection, as for
+        # provisioning: verify-full outside local, test and ci; a local host inside them.
+        require_transport(owner_url, app_url, cli_settings.environment)
     except ProvisionError as error:
         return refuse(str(error))
     try:
