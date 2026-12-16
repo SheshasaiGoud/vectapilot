@@ -42,7 +42,11 @@ from vectapilot_api.extraction.files import ExtractionConfig
 from vectapilot_api.gateway.providers.base import ProviderRequest
 from vectapilot_api.gateway.providers.fake import FakeProvider
 from vectapilot_api.gateway.types import Message
-from vectapilot_api.guards.budget import BudgetedGateway, build_budgeted_gateway
+from vectapilot_api.guards.budget import (
+    BudgetedEmbeddingRunner,
+    BudgetedGateway,
+    build_budgeted_gateway,
+)
 from vectapilot_api.guards.fake_limiter import FakeLimiter
 from vectapilot_api.guards.output import OUTPUT_FINDINGS, check_reply
 from vectapilot_api.guards.search import ScreeningSearchService
@@ -729,7 +733,14 @@ def test_the_answer_pipeline_is_create_apps_guarded_answer_wiring(
         assert vars(service).keys() == vars(served).keys()
         assert _without(service, "_search", "_gateway") == _without(served, "_search", "_gateway")
         assert type(service._search) is type(served._search) is ScreeningSearchService
-        assert _without(service._search, "_search") == _without(served._search, "_search")
+        assert _without(service._search, "_search", "_runner") == _without(
+            served._search, "_search", "_runner"
+        )
+        # M10 PR 10: each search embeds through its own budgeted runner around the app's one,
+        # built the same way (`BudgetedEmbeddingRunner.around`): equal, field by field.
+        runner, served_runner = service._search._runner, served._search._runner
+        assert type(runner) is type(served_runner) is BudgetedEmbeddingRunner
+        assert vars(runner) == vars(served_runner)
         recorder = service._search._search
         assert isinstance(recorder, RecordingSearch)
         assert recorder.inner is served._search._search is vector_search

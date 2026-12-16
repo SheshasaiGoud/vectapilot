@@ -53,7 +53,7 @@ def alembic_chain() -> list[str]:
 def test_the_history_is_alembics_chain_oldest_first() -> None:
     # A new migration fails here until it is appended to SCHEMA_HISTORY.
     assert list(SCHEMA_HISTORY) == alembic_chain()
-    assert SCHEMA_HEAD == SCHEMA_HISTORY[-1] == "0015"
+    assert SCHEMA_HEAD == SCHEMA_HISTORY[-1] == "0016"
 
 
 HISTORY = ("0001", "0002", "0003")

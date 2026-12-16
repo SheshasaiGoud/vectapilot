@@ -395,27 +395,45 @@ def test_invalid_fields_names_the_settings_never_their_values() -> None:
     assert audit.invalid_fields(raised.value) == {"environment", "owner_actor"}
 
 
-# ── The migration mirrors the types (0015 is the source of the CHECKs) ────────────────────────
+# ── The migrations mirror the types (0015 is the source of the CHECKs; 0016 widens COMMANDS) ─
 
 
-def migration() -> ModuleType:
-    spec = importlib.util.spec_from_file_location("migration_0015", MIGRATION)
+def migration(path: Path = MIGRATION, name: str = "migration_0015") -> ModuleType:
+    spec = importlib.util.spec_from_file_location(name, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
 
 
+def migration_0016() -> ModuleType:
+    return migration(MIGRATION.with_name("0016_business_switches.py"), "migration_0016")
+
+
 @pytest.mark.parametrize(
     ("constant", "kind"),
     [
-        ("COMMANDS", audit.AuditCommand),
         ("OUTCOMES", audit.AuditOutcome),
         ("COUNT_KEYS", audit.CountKey),
     ],
 )
 def test_the_migrations_lists_are_the_modules_types_in_order(constant: str, kind: object) -> None:
     assert getattr(migration(), constant) == get_args(kind)
+
+
+def test_0016s_commands_are_the_modules_and_0015s_come_first() -> None:
+    """M10 PR 10: 0016 replaces the command CHECK with 0015's list and the four switch commands
+    appended; its downgrade restores 0015's list exactly."""
+    commands = get_args(audit.AuditCommand)
+    later = migration_0016()
+    assert commands == later.COMMANDS
+    assert later.COMMANDS_0015 == migration().COMMANDS == commands[: len(migration().COMMANDS)]
+    assert later.SWITCH_COMMANDS == (
+        "paid-calls-enable",
+        "paid-calls-disable",
+        "tool-writes-enable",
+        "tool-writes-disable",
+    )
 
 
 def test_the_migrations_actor_pattern_and_cap_are_the_modules() -> None:

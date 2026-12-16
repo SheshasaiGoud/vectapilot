@@ -45,7 +45,7 @@ from vectapilot_api.embeddings.fake import FakeEmbedder
 from vectapilot_api.embeddings.runner import EmbeddingRunner, batch_deadline_s
 from vectapilot_api.gateway.catalog import load_catalog
 from vectapilot_api.gateway.providers.base import Provider, ProviderRequest
-from vectapilot_api.guards.budget import BudgetedGateway
+from vectapilot_api.guards.budget import BudgetedEmbeddingRunner, BudgetedGateway
 from vectapilot_api.guards.limits import Limiter
 from vectapilot_api.guards.normalize import clean
 from vectapilot_api.guards.output import Matcher
@@ -226,11 +226,12 @@ def answer_service(
     search: VectorSearch,
     stored_models: StoredModels | None = None,
 ) -> AnswerService:
-    """The guarded `AnswerService` as `create_app` builds it (module docstring)."""
+    """The guarded `AnswerService` as `create_app` builds it (module docstring): since M10 PR 10
+    its search embeds through the gateway's own budget (`BudgetedEmbeddingRunner.around`)."""
     return AnswerService(
         ScreeningSearchService(
             database,
-            runner,
+            BudgetedEmbeddingRunner.around(runner, limiter=gateway.limiter),
             matcher=matcher,
             retrieval=RetrievalConfig.from_settings(settings),
             search=search,

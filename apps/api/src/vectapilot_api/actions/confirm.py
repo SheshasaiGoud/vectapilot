@@ -16,6 +16,15 @@ READ COMMITTED (W8: a waiting second confirm re-reads the row instead of failing
    expiry (W5: a repeat, concurrent or retried confirm returns one stored result and writes
    nothing). The action id is the idempotency key (D4).
 4. **Expired?** `expires_at` against the database's clock: `ActionNotFound`.
+4a. **Writes switched off?** (M10 PR 10, ADR 0021 D17 (a), leo M2.) The business's `tool_writes`
+   switch (`READ_TOOL_WRITES`, migration 0016) is read here, inside this transaction
+   and after the action lock, never cached: an action proposed before the owner switched writes
+   off stays confirmable for up to `action_lifetime_seconds`, and no model call stands between
+   them. `disabled`: the action is marked confirmed and finished `failed` with
+   `writes_disabled` (W5: a repeat returns this stored result, even after the switch is back
+   on), `tools.execute` never runs, and the audit row is inserted. No row means enabled
+   (as `guards.switches.is_enabled`, which this package does not import: a test keeps the two
+   equal); a read that fails rolls the attempt back (`ConfirmFailed`).
 5. **Confirm and execute,** in the same transaction: `confirmed_at` and `confirm_trace_id` are set
    (only here, W2), `tools.execute` re-validates and writes (W5; a SAVEPOINT turns a lost slot
    into `slot_unavailable`), the action is marked `executed` with its result or `failed` with its
@@ -82,6 +91,7 @@ from vectapilot_api.tools.create_ticket import CreateTicketOutput
 from vectapilot_api.tools.execute import (
     ConfirmedAction,
     Executed,
+    Failed,
     WriteOutcome,
     execute,
 )
@@ -130,6 +140,11 @@ MARK_CONFIRMED: Final = text(
     " RETURNING business_id, confirmed_at, confirm_trace_id"
 )
 """The only statement that sets `confirmed_at` and `confirm_trace_id` (W2)."""
+READ_TOOL_WRITES: Final = text(
+    "SELECT business_id, tool_writes FROM business_switches WHERE business_id = :business_id"
+)
+"""4a (M10 PR 10): the business's `tool_writes` switch, on the confirm's own connection; the
+same text as `guards.switches.READ_TOOL_WRITES` (a test compares)."""
 FINISH: Final = text(
     "UPDATE pending_actions SET status = :status, finished_at = now(),"
     " result = CAST(:result AS jsonb), failure_reason = :failure_reason"
@@ -316,6 +331,7 @@ class ConfirmService:
             return await audited(ConfirmOutcome.REPLAYED, stored_response(row))
         if row.expired:
             return await audited(ConfirmOutcome.EXPIRED)
+        writes = await tool_writes_enabled(connection, scope)  # 4a: after the lock, uncached
         params = {"action_id": action_id}
         marked = await scope.fetch(connection, MARK_CONFIRMED, params | {"trace_id": trace_id})
         if len(marked) != 1:  # pragma: no cover (the row is locked and pending)
@@ -328,7 +344,11 @@ class ConfirmService:
             confirmed_at=marked[0].confirmed_at,
             confirm_trace_id=marked[0].confirm_trace_id,
         )
-        outcome = await execute(connection, action, scope)
+        outcome: WriteOutcome = (
+            await execute(connection, action, scope)
+            if writes
+            else Failed(WriteFailure.WRITES_DISABLED)
+        )
         response = self._response(action, outcome)
         finished = await connection.execute(
             FINISH,
@@ -350,6 +370,13 @@ class ConfirmService:
         if isinstance(outcome, Executed):
             return executed_response(action.id, action.tool, outcome.output)
         return failed_response(action.id, action.tool, outcome.reason)
+
+
+async def tool_writes_enabled(connection: AsyncConnection, scope: ToolScope) -> bool:
+    """The business's `tool_writes` switch, read on the confirm's own connection (module
+    docstring, 4a): True when `enabled` or when it has no row."""
+    rows = await scope.fetch(connection, READ_TOOL_WRITES)
+    return not rows or rows[0].tool_writes == "enabled"  # anything else: fail closed
 
 
 def entry_of(record: CallRecord) -> AuditEntry:

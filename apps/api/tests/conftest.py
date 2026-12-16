@@ -100,6 +100,11 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     "guard_limit_customer_per_minute": 100_000,
     "guard_budget_usd_per_business_per_day": "100",
     "guard_redis_timeout_seconds": 0.25,
+    # M10 PR 10 (D17 (a)): no spend folder (every business the platform's budget, as before) and
+    # the reader's proposed cache time; a test that checks the spend controls sets its own.
+    "spend_config_dir": None,
+    "provider_monthly_limit_usd": None,
+    "paid_calls_cache_seconds": 30.0,
     # M8 PR 1 (ADR 0019). No origin: every Origin-checked route refuses unless a test sets one
     # (TestClient's own is `http://testserver`, which `auth.origins` refuses; tests use https).
     "public_origin": None,

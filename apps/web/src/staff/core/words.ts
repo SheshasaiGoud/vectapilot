@@ -118,10 +118,16 @@ const FAILURES: Readonly<Record<string, string>> = {
   booking_changed: "The booking had changed",
   not_enabled: "The tool is not enabled",
   invalid_arguments: "The details no longer fit the tool",
+  // M10 PR 10 (zara's Q8): the business's `tool_writes` switch was off at confirm time.
+  writes_disabled: "Changes through the assistant were paused for this business",
 };
 
+/** The failure codes with words of their own (the API's `WriteFailure`, pinned in the test). */
+export const FAILURE_CODES: readonly string[] = Object.keys(FAILURES);
+
 export function failureWords(failure: string): string {
-  return FAILURES[failure] ?? `Failure code: ${failure}`;
+  // `Object.hasOwn`, never a plain lookup: a code such as `constructor` must read as a code.
+  return Object.hasOwn(FAILURES, failure) ? FAILURES[failure] : `Failure code: ${failure}`;
 }
 
 /** The label's options: neutral and each defined, with no counterfactual about the assistant

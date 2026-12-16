@@ -68,6 +68,7 @@ DEPLOYED_RULES: Final[dict[str, frozenset[str]]] = {
     "config.MATCHER_REQUIRED_ENVIRONMENTS": frozenset({"production"}),
     "config.TOOLS_OFF_ENVIRONMENTS": frozenset({"production"}),
     "config.MODEL_STRICT_ENVIRONMENTS": frozenset({"production"}),
+    "config.REAL_SPEND_ENVIRONMENTS": frozenset({"production"}),  # M10 PR 10 (zara's S3)
 }
 """The sets that name deployed environments on purpose: rules for them, never permissions."""
 EVERY_ENVIRONMENT: Final[dict[str, frozenset[str]]] = {

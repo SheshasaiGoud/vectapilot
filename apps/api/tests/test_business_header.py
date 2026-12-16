@@ -12,7 +12,7 @@ from fastapi import Depends, FastAPI
 from fastapi.testclient import TestClient
 
 from tests.conftest import make_settings
-from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL
+from tests.deployed import PRODUCTION_SPEND, TLS_DATABASE_URL, TLS_REDIS_URL
 from vectapilot_api.business import (
     DATABASE_UNAVAILABLE,
     HEADER_ENVIRONMENTS,
@@ -125,6 +125,7 @@ def test_production_refuses_the_header(
         public_origin="https://api.vectapilot.example",  # production needs one (M8 PR 1)
         trace_store="on",  # a deployed environment needs it (M10 PR 5, P1)
         surface="widget",  # a deployed app names its one surface (M10 PR 9, D7 (a))
+        **PRODUCTION_SPEND,  # per-business budgets, no synthetic file (M10 PR 10)
     )
 
     with TestClient(probe_app(settings)) as client:

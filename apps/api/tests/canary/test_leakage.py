@@ -267,6 +267,13 @@ OWNER_PLANT: Final = (
         " VALUES (:b, :extraction_id, 'canary', 'review', 'medium', ARRAY['unsure'],"
         " to_jsonb(CAST(:canary AS text)), :canary, 1)"
     ),
+    # M10 PR 10 (migration 0016): each business's switches, so the app role's read of the table
+    # has a row of every business to leak; the owner writes it, the app role may only read it.
+    # Both enabled: the guarded read paths must still answer (paid calls off would hand off).
+    text(
+        "INSERT INTO business_switches (business_id, paid_calls, tool_writes)"
+        " VALUES (:b, 'enabled', 'enabled')"
+    ),
 )
 APP_PLANT: Final = (
     text(
@@ -358,6 +365,7 @@ UPROOT: Final = (
     text("DELETE FROM extractions WHERE business_id = :b"),  # fields go with their extraction
     text("DELETE FROM llm_calls WHERE business_id = :b"),
     text("DELETE FROM documents WHERE business_id = :b"),  # chunks go with their document
+    text("DELETE FROM business_switches WHERE business_id = :b"),  # M10 PR 10
     text("DELETE FROM businesses WHERE business_id = :b"),
 )
 

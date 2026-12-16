@@ -410,8 +410,10 @@ async def test_the_app_role_is_safe_and_owns_nothing(
     # (one revision id, no business data, no RLS needed).
     # Migration 0015 (M10 PR 8): nothing on `owner_audit`, by design: the owner writes it and
     # nothing the app does reads it (tests/canary/test_owner_audit.py).
+    # Migration 0016 (M10 PR 10): SELECT on `business_switches` only; the owner writes it.
     assert {tuple(row) for row in grants} == (
         {("businesses", "SELECT"), ("llm_calls", "SELECT"), ("alembic_version", "SELECT")}
+        | {("business_switches", "SELECT")}
         | {(table, "SELECT") for table in traces}
         | {("documents", privilege) for privilege in write}
         | {("chunks", privilege) for privilege in write}

@@ -33,6 +33,7 @@ UPROOT: Final = (
     "llm_calls",
     "chunks",
     "documents",
+    "business_switches",  # M10 PR 10: a test's switch row, before its registry row
     "businesses",
 )
 

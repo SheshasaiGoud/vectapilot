@@ -12,12 +12,15 @@ from collections.abc import Mapping
 from typing import Final
 
 from vectapilot_api.config import (
+    API_PAID_PROVIDERS,
     DEPLOYED_ENVIRONMENTS,
     MATCHER_REQUIRED_ENVIRONMENTS,
+    REAL_SPEND_ENVIRONMENTS,
     TOOLS_OFF_ENVIRONMENTS,
     Settings,
 )
 from vectapilot_api.guards.selftest import SelftestResult, SelftestStatus
+from vectapilot_api.guards.spend import SpendBudgets
 from vectapilot_api.intents.policy import HEALTH_TYPES, BusinessType
 from vectapilot_api.tools.files import BusinessTools
 from vectapilot_api.widget.config import WidgetRegistry
@@ -43,6 +46,17 @@ HEALTH_ACK_REFUSED: Final = (
     "health_handoff_only_acknowledged (VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED) must be true on"
     " a deployed environment while agent_router is 'off' and a health business is served: every"
     " health message hands off (D18)"
+)
+
+SPEND_DIR_REQUIRED: Final = (
+    "a deployed environment with a paid provider allowed (VECTAPILOT_API_ALLOW_PAID_LLM) requires"
+    " per-business budgets (VECTAPILOT_SPEND_CONFIG_DIR and VECTAPILOT_PROVIDER_MONTHLY_LIMIT_USD):"
+    " without them every business shares the platform's day's budget, unchecked against the"
+    " provider's monthly limit (M10 PR 10)"
+)
+SPEND_SYNTHETIC_REFUSED: Final = (
+    "production refuses spend files marked synthetic (VECTAPILOT_SPEND_CONFIG_DIR):"
+    " {count} file(s) say synthetic: true; a real business needs its own reviewed file (M10 PR 10)"
 )
 
 
@@ -111,3 +125,18 @@ def require_health_acknowledged(
     )
     if health:
         raise DeploymentRefused(HEALTH_ACK_REFUSED)
+
+
+def require_spend_controls(settings: Settings, spend: SpendBudgets | None) -> None:
+    """M10 PR 10 (zara's S3 and Q7): a deployed environment that allows a paid provider (the
+    opt-in, with a provider in `API_PAID_PROVIDERS` other than the fake) starts only with the
+    spend folder, and production refuses any of its files that says `synthetic: true`. Staging is
+    fake and unopted by construction (D3 (a)), so only the second half bites in M10's staging-only
+    plan; production's first paid boot (M11) meets both. Fixed text with a count, never an id."""
+    if settings.environment not in DEPLOYED_ENVIRONMENTS:
+        return
+    paid = any(getattr(settings, name) != "fake" for name in API_PAID_PROVIDERS)
+    if settings.api_allow_paid_llm and paid and settings.spend_config_dir is None:
+        raise DeploymentRefused(SPEND_DIR_REQUIRED)
+    if settings.environment in REAL_SPEND_ENVIRONMENTS and spend is not None and spend.synthetic:
+        raise DeploymentRefused(SPEND_SYNTHETIC_REFUSED.format(count=len(spend.synthetic)))

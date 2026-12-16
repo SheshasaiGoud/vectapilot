@@ -202,6 +202,9 @@ class DecidedBy(StrEnum):
     INPUT_CAP = "input_cap"
     GUARD_ERROR = "guard_error"
     GUARDS_NOT_CONFIGURED = "guards_not_configured"
+    PAID_CALLS_OFF = "paid_calls_off"
+    """M10 PR 10 (D17 (a)): the business's `paid_calls` switch is `disabled`, or the provider's
+    spend limit is reached (`limits.RefusalKind.OFF`)."""
 
 
 class GuardAction(StrEnum):

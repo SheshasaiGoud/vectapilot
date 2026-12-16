@@ -30,6 +30,7 @@ from vectapilot_api.agent.profiles import AgentProfile, build_profile, build_pro
 from vectapilot_api.agent.service import AgentService, AnswerSource
 from vectapilot_api.agent.types import LoopLimits, TurnLoop
 from vectapilot_api.gateway.catalog import load_catalog
+from vectapilot_api.gateway.providers.base import Provider
 from vectapilot_api.gateway.providers.fake import FakeProvider
 from vectapilot_api.gateway.types import BusinessId, RetryPolicy
 from vectapilot_api.guards.agent import AgentGuard, read_only_tools
@@ -203,7 +204,7 @@ def profile(business: str) -> AgentProfile:
     return build_profile(NO_DATABASE, config, config.business_type)
 
 
-def budgeted(provider: FakeProvider, limiter: Limiter) -> BudgetedGateway:
+def budgeted(provider: Provider, limiter: Limiter) -> BudgetedGateway:
     return BudgetedGateway(
         provider,
         load_catalog(),
@@ -245,14 +246,20 @@ def guarded(
     router: object = None,
     provider: FakeProvider | None = None,
     tools: ProfileWrap | None = None,
+    budget: Callable[[FakeLimiter], Limiter] | None = None,
+    gateway_provider: Provider | None = None,
 ) -> Guarded:
     """`AgentGuard` as `create_app` wires it, on stand-ins (`config=True`: the fixture folder;
     `False` or None: no guard folder). `tools` replaces both services' profiles' executors (as
-    `guards.executor.screening_profiles` does in `create_app`)."""
+    `guards.executor.screening_profiles` does in `create_app`). `budget` wraps the limiter the
+    gateway and the guard ask about the budget (M10 PR 10: `guards.paid_calls.SwitchedLimiter`,
+    as `create_app` wraps it); `gateway_provider` replaces the gateway's provider (a mocked
+    Anthropic provider), leaving `provider` the unused fake."""
     limiter = limiter or FakeLimiter()
+    budget_limiter: Limiter = limiter if budget is None else budget(limiter)
     matcher = matcher or LookupMatcher()
     provider = provider or FakeProvider()
-    gateway = budgeted(provider, limiter)
+    gateway = budgeted(gateway_provider or provider, budget_limiter)
     screened = ScreeningProposalStore(store, matcher=matcher, check=check or check_reply)
     propagate: tuple[type[Exception], ...] = (GuardRefused, *GUARD_PROPAGATE)
     loaded = load_fixtures() if config is True else (config or None)
@@ -276,8 +283,9 @@ def guarded(
     full = service(wrap(profiles()), loop)
     read_only = service(wrap(profiles(read_only=True)), read_only_loop or loop)
     guard = AgentGuard(
+        router_on=routing == "on",
         config=loaded if isinstance(loaded, GuardConfig) else None,
-        limiter=limiter,
+        limiter=budget_limiter,
         matcher=matcher,
         profiles=profiles(),
         gateway=gateway,

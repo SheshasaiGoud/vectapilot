@@ -1381,7 +1381,7 @@ def test_router_on_a_poisoned_chunk_never_reaches_the_answer_model(
     limiter = FakeLimiter()
     answers = AnswerService(
         search_over([kept, poisoned], LookupMatcher({POISON: {"fx_ignore_previous"}})),
-        budgeted(provider, limiter),  # type: ignore[arg-type]
+        budgeted(provider, limiter),
         RagConfig(min_score=0.3, context_k=5, weak_evidence_outcome="dont_know"),
     )
     check = FixedCheck()

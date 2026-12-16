@@ -555,6 +555,7 @@ def build_pipeline(
         )
 
     guard = AgentGuard(
+        router_on=routed,  # as `create_app`'s `agent_router == "on"` (M10 PR 10)
         config=world.guards,
         limiter=limiter,
         matcher=seams.matcher,
