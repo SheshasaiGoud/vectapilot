@@ -408,6 +408,8 @@ async def test_the_app_role_is_safe_and_owns_nothing(
     traces = {"trace_spans", "embedding_calls", "trace_drops"}
     # Migration 0014 (M10 PR 7): SELECT on `alembic_version`, the startup schema check's read
     # (one revision id, no business data, no RLS needed).
+    # Migration 0015 (M10 PR 8): nothing on `owner_audit`, by design: the owner writes it and
+    # nothing the app does reads it (tests/canary/test_owner_audit.py).
     assert {tuple(row) for row in grants} == (
         {("businesses", "SELECT"), ("llm_calls", "SELECT"), ("alembic_version", "SELECT")}
         | {(table, "SELECT") for table in traces}

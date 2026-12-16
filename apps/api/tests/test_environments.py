@@ -48,7 +48,7 @@ LOCAL_ONLY: Final[dict[str, frozenset[str]]] = {
     "business.HEADER_ENVIRONMENTS": LOCAL,
     "trace.purge.PURGE_ENVIRONMENTS": LOCAL,
     "extraction.purge.PURGE_ENVIRONMENTS": LOCAL,
-    "staff.cli.STAFF_CLI_ENVIRONMENTS": LOCAL,
+    "staff.cli.STAFF_DATA_ENVIRONMENTS": LOCAL,  # M10 PR 8: export and purge only (R11, D13)
     "convoeval.driver.DRIVER_ENVIRONMENTS": LOCAL,
     "extracteval.harness.HARNESS_ENVIRONMENTS": LOCAL,
     "tooleval.harness.TOOLEVAL_ENVIRONMENTS": LOCAL,
@@ -69,6 +69,13 @@ DEPLOYED_RULES: Final[dict[str, frozenset[str]]] = {
     "config.MODEL_STRICT_ENVIRONMENTS": frozenset({"production"}),
 }
 """The sets that name deployed environments on purpose: rules for them, never permissions."""
+EVERY_ENVIRONMENT: Final[dict[str, frozenset[str]]] = {
+    "config.OWNER_COMMAND_ENVIRONMENTS": frozenset(
+        {"local", "test", "ci", "staging", "production"}
+    ),
+}
+"""M10 PR 8 (D11 (a)): the owner commands that run on every environment, written out as an
+allowlist, so an environment added later is refused until it is listed on purpose."""
 
 
 def python_files(*roots: Path) -> Iterator[Path]:
@@ -101,7 +108,12 @@ def test_the_environments_are_the_local_three_and_the_deployed_two() -> None:
 
 
 def test_every_environment_set_is_classified_with_its_written_out_value() -> None:
-    assert environment_sets() == LOCAL_ONLY | EXCEPTION | DEPLOYED_RULES
+    assert environment_sets() == LOCAL_ONLY | EXCEPTION | DEPLOYED_RULES | EVERY_ENVIRONMENT
+
+
+def test_the_owner_command_set_is_every_environment_written_out() -> None:
+    [(name, value)] = EVERY_ENVIRONMENT.items()
+    assert environment_sets()[name] == value == frozenset(get_args(Environment))
 
 
 @pytest.mark.parametrize("name", sorted(LOCAL_ONLY))
@@ -273,7 +285,10 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     from vectapilot_api.deploy.cli import PreflightSettings
     from vectapilot_api.extraction.cli import ExtractionCliSettings
     from vectapilot_api.guards.cli import ScanSettings
+    from vectapilot_api.kb.cli import KbCliSettings
     from vectapilot_api.opsreport.cli import OpsReportSettings
+    from vectapilot_api.owner.audit import OwnerActorSettings
+    from vectapilot_api.owner.cli import OwnerCliSettings
     from vectapilot_api.staff.cli import StaffCliSettings
     from vectapilot_api.tools.cli import ToolsCliSettings
     from vectapilot_api.trace.cli import TraceCliSettings
@@ -281,6 +296,7 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     classes: tuple[type, ...] = (Settings, MigrationSettings, CacheCliSettings, DriverSettings)
     classes += (ExtractionCliSettings, ScanSettings, OpsReportSettings, StaffCliSettings)
     classes += (ToolsCliSettings, TraceCliSettings, PreflightSettings)
+    classes += (KbCliSettings, OwnerActorSettings, OwnerCliSettings)  # M10 PR 8
     assert all(issubclass(c, VectaPilotSettings) for c in classes)
 
 

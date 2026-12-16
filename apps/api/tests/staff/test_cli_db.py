@@ -6,6 +6,11 @@ from the database's clock), disable the member (their live sessions revoked, oth
 left; a link for them is then refused), and the
 refusals the database decides (an unregistered business, a member of another business). A planted
 business is removed afterwards, its rows first.
+
+M10 PR 8: every command writes one `owner_audit` row (migration 0015): `ok` with its counts in
+the command's transaction, `refused` or `failed` in a transaction of its own after the rollback;
+never a name, a staff id, a token or a token's hash. The test businesses' audit rows are removed
+afterwards (`tests.owner.audit_db.forget_audit`).
 """
 
 import secrets
@@ -22,6 +27,7 @@ from sqlalchemy.pool import NullPool
 
 from tests.canary.sessions import SESSION_UPROOT
 from tests.conftest import integration
+from tests.owner.audit_db import AuditRow, audit_rows, forget_audit
 from vectapilot_api.auth.store import SessionKind, StaffRole, insert_session
 from vectapilot_api.auth.tokens import make_token, parse_token, token_sha256
 from vectapilot_api.config import MigrationSettings
@@ -32,6 +38,7 @@ from vectapilot_api.staff.owner import IssuedLink
 pytestmark = [integration, pytest.mark.anyio]
 
 ORIGIN: Final = "https://api.vectapilot.example"
+ACTOR: Final = "test-suite"
 
 
 def owner_url() -> str:
@@ -64,6 +71,7 @@ async def businesses(owner: AsyncEngine) -> AsyncIterator[tuple[str, str]]:
                     text("DELETE FROM businesses WHERE business_id = :b"),
                 ):
                     await connection.execute(statement, {"b": business_id})
+        await forget_audit(owner, *ids)
 
 
 async def staff_session(engine: AsyncEngine, business_id: str, staff_id: UUID) -> UUID:
@@ -94,9 +102,11 @@ async def test_add_issue_and_disable_as_the_owner(
     a, _ = businesses
     url = owner_url()
 
-    staff_id = await run_with_owner(url, Add(a, "Synthetic Reviewer", StaffRole.REVIEWER), "test")
+    staff_id = await run_with_owner(
+        url, Add(a, "Synthetic Reviewer", StaffRole.REVIEWER), "test", actor=ACTOR
+    )
     assert isinstance(staff_id, UUID)
-    issued = await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN), "test")
+    issued = await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN), "test", actor=ACTOR)
 
     assert isinstance(issued, IssuedLink)
     assert parse_token(issued.token).business_id == a
@@ -125,36 +135,82 @@ async def test_add_issue_and_disable_as_the_owner(
     )
 
     # Zara's review: disabling revokes the member's live sessions, and only theirs.
-    other = await run_with_owner(url, Add(a, "Synthetic Admin", StaffRole.ADMIN), "test")
+    other = await run_with_owner(
+        url, Add(a, "Synthetic Admin", StaffRole.ADMIN), "test", actor=ACTOR
+    )
     assert isinstance(other, UUID)
     sessions = {member: await staff_session(owner, a, member) for member in (staff_id, other)}
 
-    assert await run_with_owner(url, Disable(a, staff_id), "test") is True
-    assert await run_with_owner(url, Disable(a, staff_id), "test") is False
-    assert await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN), "test") is None
+    assert await run_with_owner(url, Disable(a, staff_id), "test", actor=ACTOR) is True
+    assert await run_with_owner(url, Disable(a, staff_id), "test", actor=ACTOR) is False
+    assert (
+        await run_with_owner(url, IssueLink(a, staff_id, 900, ORIGIN), "test", actor=ACTOR) is None
+    )
     assert {member: await revoked(owner, a, sessions[member]) for member in sessions} == {
         staff_id: True,
         other: False,
     }
+    # M10 PR 8: one row per command, counts only: the link's row holds neither the token nor its
+    # hash, and no row holds a name or a staff id.
+    rows = await audit_rows(owner, a)
+    assert rows == [
+        AuditRow("staff-add", "ok", ACTOR, {"members": 1}),
+        AuditRow("staff-issue-link", "ok", ACTOR, {"links": 1}),
+        AuditRow("staff-add", "ok", ACTOR, {"members": 1}),
+        AuditRow("staff-disable", "ok", ACTOR, {"members": 1}),
+        AuditRow("staff-disable", "refused", ACTOR, {}),
+        AuditRow("staff-issue-link", "refused", ACTOR, {}),
+    ]
+    shown = repr(rows)
+    for secret in (issued.token, token_sha256(issued.token), str(staff_id), "Synthetic"):
+        assert secret not in shown
 
 
-async def test_a_member_of_another_business_gets_no_link(businesses: tuple[str, str]) -> None:
+async def test_a_member_of_another_business_gets_no_link(
+    owner: AsyncEngine, businesses: tuple[str, str]
+) -> None:
     a, b = businesses
     url = owner_url()
-    staff_id = await run_with_owner(url, Add(a, "Synthetic Admin", StaffRole.ADMIN), "test")
+    staff_id = await run_with_owner(
+        url, Add(a, "Synthetic Admin", StaffRole.ADMIN), "test", actor=ACTOR
+    )
     assert isinstance(staff_id, UUID)
 
-    assert await run_with_owner(url, IssueLink(b, staff_id, 900, ORIGIN), "test") is None
-    assert await run_with_owner(url, Disable(b, staff_id), "test") is False
-    assert await run_with_owner(url, IssueLink(a, uuid4(), 900, ORIGIN), "test") is None
+    assert (
+        await run_with_owner(url, IssueLink(b, staff_id, 900, ORIGIN), "test", actor=ACTOR) is None
+    )
+    assert await run_with_owner(url, Disable(b, staff_id), "test", actor=ACTOR) is False
+    assert (
+        await run_with_owner(url, IssueLink(a, uuid4(), 900, ORIGIN), "test", actor=ACTOR) is None
+    )
+    # M10 PR 8: an audit row for each refused command, in its own business; nothing was written
+    # (the refused link inserted no row: the transaction rolled back before the refused row).
+    assert [r.outcome for r in await audit_rows(owner, b)] == ["refused", "refused"]
+    assert await audit_rows(owner, a) == [
+        AuditRow("staff-add", "ok", ACTOR, {"members": 1}),
+        AuditRow("staff-issue-link", "refused", ACTOR, {}),
+    ]
+    async with business_transaction(owner, b) as connection:
+        links = await connection.scalar(
+            text("SELECT count(*) FROM staff_login_links WHERE business_id = :b"), {"b": b}
+        )
+    assert links == 0
 
 
-async def test_an_unregistered_business_is_refused_by_the_database() -> None:
+async def test_an_unregistered_business_is_refused_by_the_database(owner: AsyncEngine) -> None:
+    unregistered = f"staffcli-none-{secrets.token_hex(4)}"
     with pytest.raises(IntegrityError) as refused:
         await run_with_owner(
             owner_url(),
-            Add(f"staffcli-none-{secrets.token_hex(4)}", "X", StaffRole.REVIEWER),
+            Add(unregistered, "X", StaffRole.REVIEWER),
             "test",
+            actor=ACTOR,
         )
 
     assert getattr(refused.value.orig, "sqlstate", None) == "23503"  # the registry's foreign key
+    # M10 PR 8: the failure is audited after the rollback, in a transaction of its own (no foreign
+    # key on owner_audit: a row may name a business the registry does not hold).
+    try:
+        assert await audit_rows(owner, unregistered) == [AuditRow("staff-add", "failed", ACTOR, {})]
+    finally:
+        await forget_audit(owner, unregistered)

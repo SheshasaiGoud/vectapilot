@@ -22,14 +22,29 @@ class Recorder:
     def __init__(self, error: BaseException | None = None) -> None:
         self.calls: list[tuple[str, SandboxSeed]] = []
         self.environments: list[str] = []
+        self.actors: list[str] = []
         self.error = error
 
-    def __call__(self, url: str, seed: SandboxSeed, environment: str) -> ResetCounts:
+    def __call__(self, url: str, seed: SandboxSeed, environment: str, actor: str) -> ResetCounts:
         self.calls.append((url, seed))
         self.environments.append(environment)
+        self.actors.append(actor)
         if self.error is not None:
             raise self.error
         return ResetCounts(len(seed.slots), len(seed.bookings), len(seed.orders))
+
+
+class Refusals:
+    """Stands in for `owner.audit.record_refusal_now` (the real one: tests/owner)."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.calls: list[tuple[str, str, str, str, str]] = []
+        self.error = error
+
+    def __call__(self, url: str, environment: str, business: str, command: str, actor: str) -> None:
+        self.calls.append((url, environment, business, command, actor))
+        if self.error is not None:
+            raise self.error
 
 
 def run(
@@ -38,17 +53,20 @@ def run(
     config_dir: Path | None = None,
     url: str | None = OWNER,
     reset: Recorder | None = None,
+    refusals: Refusals | None = None,
     cwd: Path = SANDBOX_DIR,
+    actor: str | None = None,
 ) -> tuple[int, str, str, Recorder]:
     recorder = reset or Recorder()
     out, err = io.StringIO(), io.StringIO()
     code = main(
         ["sandbox", "reset", *args],
         settings=lambda: ToolsCliSettings.model_validate(
-            {"environment": environment, "tools_config_dir": config_dir}
+            {"environment": environment, "tools_config_dir": config_dir, "owner_actor": actor}
         ),
         url=lambda: url,
         reset=recorder,
+        refusal=refusals if refusals is not None else Refusals(),
         cwd=lambda: cwd,
         out=out,
         err=err,
@@ -58,7 +76,9 @@ def run(
 
 @pytest.mark.parametrize("environment", ["local", "test", "ci", "staging"])
 def test_a_reset_seeds_the_named_business(environment: str) -> None:
-    code, out, err, recorder = run("--business", "paws-and-co", environment=environment)
+    code, out, err, recorder = run(
+        "--business", "paws-and-co", environment=environment, actor="shesha"
+    )
 
     assert (code, err) == (0, "")
     assert out == (
@@ -69,15 +89,64 @@ def test_a_reset_seeds_the_named_business(environment: str) -> None:
     assert url == OWNER and seed.business_id == "paws-and-co"
     # M10 PR 5: the engine reads the database's marker for the command's own environment.
     assert recorder.environments == [environment]
+    assert recorder.actors == ["shesha"]  # M10 PR 8: written to owner_audit
 
 
-def test_production_is_refused_before_anything_else() -> None:
-    code, out, err, recorder = run("--business", "paws-and-co", environment="production")
+def test_staging_requires_the_actor() -> None:
+    code, out, err, recorder = run("--business", "paws-and-co", environment="staging")
 
     assert (code, out, recorder.calls) == (1, "", [])
-    assert err == (
-        "sandbox reset refused: the sandbox reset runs only in local, test, ci and staging\n"
+    assert err.startswith("sandbox reset refused: set VECTAPILOT_OWNER_ACTOR")
+
+
+def test_local_resets_are_audited_as_local() -> None:
+    assert run("--business", "paws-and-co", reset=(recorder := Recorder()))[0] == 0
+    assert recorder.actors == ["local"]
+
+
+RESET_REFUSED: Final = "the sandbox reset runs only in local, test, ci and staging"
+
+
+def test_production_is_refused_before_the_reset_and_the_refusal_audited() -> None:
+    # D34 (a): no production seed. The refusal is one owner_audit row (M10 PR 8, D11 (a)).
+    refusals = Refusals()
+    code, out, err, recorder = run(
+        "--business", "paws-and-co", environment="production", actor="shesha", refusals=refusals
     )
+
+    assert (code, out, recorder.calls) == (1, "", [])
+    assert err == f"sandbox reset refused: {RESET_REFUSED} (owner_audit row written)\n"
+    assert refusals.calls == [(OWNER, "production", "paws-and-co", "sandbox-reset", "shesha")]
+
+
+@pytest.mark.parametrize(
+    ("options", "tail"),
+    [
+        ({"url": None}, "; not audited: VECTAPILOT_MIGRATION_DATABASE_URL is not set"),
+        ({}, "; not audited: MISMATCH"),
+        ({}, "; and UNWRITTEN"),
+    ],
+    ids=["no owner url", "another environment's database", "the row cannot be written"],
+)
+def test_a_production_refusal_that_cannot_be_audited_says_so(
+    options: dict[str, Any], tail: str
+) -> None:
+    from vectapilot_api.db import DeploymentMismatch
+    from vectapilot_api.owner.audit import AuditUnwritten
+
+    error = {"MISMATCH": DeploymentMismatch("MISMATCH"), "UNWRITTEN": AuditUnwritten("UNWRITTEN")}
+    refusals = Refusals(next((e for k, e in error.items() if k in tail), None))
+    code, out, err, recorder = run(
+        "--business",
+        "paws-and-co",
+        environment="production",
+        actor="shesha",
+        refusals=refusals,
+        **options,
+    )
+
+    assert (code, out, recorder.calls) == (1, "", [])
+    assert err == f"sandbox reset refused: {RESET_REFUSED}{tail}\n"
 
 
 def test_a_database_marked_for_another_environment_is_refused() -> None:
@@ -116,6 +185,7 @@ def run_from_the_environment(
         ["sandbox", "reset", "--business", "paws-and-co", "--config-dir", str(SANDBOX_DIR)],
         url=url,
         reset=recorder,
+        refusal=Refusals(),
         out=io.StringIO(),
         err=err,
     )
@@ -125,7 +195,8 @@ def run_from_the_environment(
 @pytest.mark.parametrize(
     ("environment", "message"),
     [
-        ("production", "the sandbox reset runs only in local, test, ci and staging"),
+        # Production without an actor stops at the actor, before the owner URL is asked for.
+        ("production", "set VECTAPILOT_OWNER_ACTOR on a deployed environment"),
         (None, "set VECTAPILOT_ENVIRONMENT to local, test, ci or staging"),  # fail closed
         ("demo", "set VECTAPILOT_ENVIRONMENT to local, test, ci or staging"),
     ],
@@ -133,10 +204,11 @@ def run_from_the_environment(
 def test_the_environment_guard_reads_the_real_environment(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path, environment: str | None, message: str
 ) -> None:
+    monkeypatch.delenv("VECTAPILOT_OWNER_ACTOR", raising=False)
     code, err, asked, recorder = run_from_the_environment(monkeypatch, tmp_path, environment)
 
     assert (code, asked, recorder.calls) == (1, [], [])
-    assert err == f"sandbox reset refused: {message}\n"
+    assert err.startswith(f"sandbox reset refused: {message}")
 
 
 def test_the_real_environment_lets_local_through(
@@ -158,6 +230,7 @@ def test_an_invalid_config_dir_setting_is_refused() -> None:
         ),
         url=lambda: OWNER,
         reset=Recorder(),
+        refusal=Refusals(),
         err=err,
     )
 
@@ -231,6 +304,26 @@ def test_a_connection_error_is_reported_without_a_traceback() -> None:
 
     assert (code, out) == (1, "")
     assert err == "sandbox reset failed, nothing changed: ConnectionRefusedError\n"
+
+
+def test_an_invalid_actor_is_refused_by_name() -> None:
+    code, _, err, recorder = run("--business", "paws-and-co", actor="shesha@example.com")
+
+    assert (code, recorder.calls) == (1, [])
+    assert err == (
+        "sandbox reset refused: VECTAPILOT_OWNER_ACTOR is 2-40 lowercase letters, digits and"
+        " single hyphens (never an e-mail)\n"
+    )
+
+
+def test_a_reset_whose_failed_row_cannot_be_written_fails_closed() -> None:
+    from vectapilot_api.owner.audit import AuditUnwritten
+
+    unwritten = AuditUnwritten("OSError, and the failed row could not be written to owner_audit")
+    code, out, err, _ = run("--business", "paws-and-co", reset=Recorder(unwritten))
+
+    assert (code, out) == (1, "")
+    assert err == f"sandbox reset failed, nothing changed: {unwritten}\n"
 
 
 def test_a_refusal_from_the_reset_itself_is_reported() -> None:

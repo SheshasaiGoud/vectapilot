@@ -71,7 +71,7 @@ def test_the_purges_targets_are_exactly_the_closed_list_and_never_tool_audit() -
     assert target(extraction_purge.PURGE) == "extractions"
     assert target(handoff_purge.PURGE_HANDOFFS) == "handoffs"
     every = {*targets, "extractions", "handoffs"}
-    assert not every & {"tool_audit", "pending_actions", "sessions", "staff_users"}
+    assert not every & {"tool_audit", "owner_audit", "pending_actions", "sessions", "staff_users"}
     assert (*CLOSED_LIST, EXTRACTIONS, HANDOFFS) == PURGED
 
 
