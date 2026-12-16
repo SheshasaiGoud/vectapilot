@@ -234,3 +234,40 @@
   update or a restore onto a new node): rebuild `tsv` before serving.
 - Any canary, completeness, loosening or `main`-only red proof passes when it should fail: stop
   and fix it first.
+
+**Amendments to this ADR** (appended; the text above is unchanged; each line points to its PR
+in `docs/plans/m10-pr-checks.md`, which keeps the detail and the reviews).
+- **2026-12-11 · D15 / PR 6 (#120).** `ssl=verify-full` for the API's own Postgres URL as well,
+  outside local, test and ci (shesha): already recorded inline under decision 10, not repeated.
+- **2026-12-16 · D7 / PR 9 (#123)**, the team's applied recommendations (PR 9, "Built"):
+  `VECTAPILOT_SURFACE` is `widget` or `staff`; unset mounts both, in local, test and ci only, and a
+  deployed app without it does not start. The header routes mount on the widget surface, where
+  `HEADER_ENVIRONMENTS` still refuses them. The staff app's `public_origin` must equal PR 8's
+  `VECTAPILOT_STAFF_PUBLIC_ORIGIN`, the committed template's origin that `staff issue-link`
+  uses on a deployed environment.
+- **2026-12-16 · D12 / PR 9 (#123).** Staff idle state is a Redis window per session (no
+  migration), so the dashboard depends on Redis and fails closed (a typed 503) while Redis is
+  down. 30 minutes (`staff_idle_timeout_seconds` = 1,800) is a proposal, not a measurement, set
+  explicitly on a deployed environment. **shesha decided 2026-12-16 (zara's should-fix 3): polls
+  check and never renew**: the dashboard's automatic reads send `X-VP-Poll`, on which the window
+  is only read, so a dashboard left open signs out after the idle timeout.
+- **2026-12-16 · D19 (b) / PR 9 (#123).** The limiter's client key is an HMAC of `business_id`
+  and the ASGI peer address (IPv6 grouped by its /64) under a random per-process key rotated
+  hourly [proposal]; the staff login window is per client and per claimed business (the link's
+  prefix). Proxy trust: a deployed app does not start unless `FORWARDED_ALLOW_IPS` (or
+  `UVICORN_FORWARDED_ALLOW_IPS`) is set explicitly, never `*` or a network covering every
+  address, and not loopback only. The access line writes no client address. Urgent-queue flood
+  grouping is deferred (ledger N5, before M11).
+- **2026-12-16 · D11 / PR 8 (#122)** (PR 8, "Built"). `owner_audit` is migration 0015
+  (append-only by trigger, no grant, RLS forced). The per-environment template
+  `deploy/env/<environment>.env` is committed, read from HEAD and holds an allowlist of
+  non-secret names (PR 14 widens it). **shesha decided 2026-12-16 (zara's S5): on a deployed
+  environment the KB CLI ingests only files inside the repository and byte-identical to HEAD**,
+  tighter than the plan's "from shesha's working copy". `staff issue-link` refuses on staging
+  until PR 14 writes the staff origin into the template. `--token-sha256` is deferred (no user
+  under D11 (a)).
+- **2026-12-16 · D21 / D23 / PR 4 (#121), shesha decided (each as recommended; PR 4, "Decided by
+  shesha, 2026-12-16").** "No verdict" on a §6 target (below `RATE_MIN_N`) blocks `pilot`, so
+  `pilot` waits for larger eval sets (ledger N1); `demo` is unaffected. A committed run with a
+  leak exit (4), or convoeval's red-flag exit (3), blocks `pilot` until shesha's dated
+  `run:<label>` decision; a later clean run does not clear it.
