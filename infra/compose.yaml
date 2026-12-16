@@ -41,6 +41,10 @@ x-api-environment: &api-environment
   # below. The API validates the whole folder at startup: strict origins, each UI language one its
   # corpus manifest supports, and an enabled health business needs its guard guidance (S8).
   VECTAPILOT_WIDGET_CONFIG_DIR: /app/data/widget
+  # M10 PR 11 (rule 9): each business's span and call retention and its M11 window flag
+  # (synthetic, D4 (a)'s placeholder days), mounted read-only below. Validated at startup against
+  # the corpus manifests; the trace writer stamps new rows with these days.
+  VECTAPILOT_RETENTION_CONFIG_DIR: /app/data/retention
   # M8 PR 2 (S5, D2 (a), D12 (b)): the API's own origin as the browser names it. Session creation
   # and every non-GET staff route compare the request's Origin with it (without it they answer
   # 403). http is accepted for localhost and 127.0.0.1 outside production only.
@@ -182,6 +186,9 @@ services:
       # M8 PR 1: takes effect when the api container is next recreated (`make up`); a recreate,
       # not a reset.
       - ../data/widget:/app/data/widget:ro
+      # M10 PR 11: takes effect when the api container is next recreated (`make up`); a recreate,
+      # not a reset.
+      - ../data/retention:/app/data/retention:ro
       # M8 PR 4: the built UI (`cd apps/web && npm run build:ui`, git-ignored). Build it before
       # `make up`: Docker creates a missing folder as an empty one, and then no page is served.
       # Each build deletes and recreates out-ui/, so after a rebuild run `docker compose -f

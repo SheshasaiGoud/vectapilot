@@ -16,6 +16,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field, replace
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Final
 
 import pytest
@@ -307,11 +308,16 @@ def test_each_window_ends_now_and_reaches_back_its_length(
     assert datetime.fromisoformat(body["since"]) == NOW - length
 
 
-def test_retention_is_the_trace_writers_own_default() -> None:
-    """noah's review (diego Q1): the route's retention and the writer's default are one function
-    until M10 gives both one per-business source; a drift between them would move the window."""
+def test_retention_is_the_trace_writers_own_function(served: Served) -> None:
+    """noah's review (diego Q1), M10 PR 11: the route's retention and the writer's are one
+    function, the app's per-business `RetentionFor` (`app.state.retention`); a drift between them
+    would move the window. Without a retention folder (local, test and ci) it is the writer's
+    default itself."""
     default = inspect.signature(TraceWriter.__init__).parameters["retention"].default
-    assert get_retention(None) is default is default_retention  # type: ignore[arg-type]
+    request = SimpleNamespace(app=served.app)
+
+    assert get_retention(request) is served.app.state.retention  # type: ignore[arg-type]
+    assert served.app.state.retention is default is default_retention
 
 
 def test_retention_is_the_businesss_own_span_retention(served: Served) -> None:

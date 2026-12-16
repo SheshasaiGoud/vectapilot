@@ -27,8 +27,9 @@ import pytest
 from fastapi.testclient import TestClient
 
 from tests.conftest import make_settings
-from tests.deployed import PRODUCTION_SPEND, TLS_DATABASE_URL, TLS_REDIS_URL
+from tests.deployed import PRODUCTION_SPEND, RETENTION_DIR, TLS_DATABASE_URL, TLS_REDIS_URL
 from tests.test_business_header import registry_says
+from tests.tools.helpers import CORPUS_DIR
 from vectapilot_api.actions.router import ACTION_NOT_FOUND
 from vectapilot_api.actions.types import (
     ActionNotFound,
@@ -132,6 +133,8 @@ def test_production_refuses_the_route_before_the_service() -> None:
         trace_store="on",  # a deployed environment needs it (M10 PR 5, P1)
         surface="widget",  # a deployed app names its one surface (M10 PR 9, D7 (a))
         **PRODUCTION_SPEND,  # per-business budgets, no synthetic file (M10 PR 10)
+        retention_config_dir=RETENTION_DIR,  # required when deployed (M10 PR 11)
+        corpus_dir=CORPUS_DIR,  # the retention files name the manifests' businesses
     )
 
     response, stand_in = post(EXECUTED, settings)

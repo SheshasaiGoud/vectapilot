@@ -35,7 +35,7 @@ def build_tree(root: Path) -> None:
     write(root / "ui/_next/static/chunks/app.js", "")
     write(root / "alembic.ini", "[alembic]")
     write(root / "migrations/env.py", "")
-    for folder in ("sandbox", "extraction", "safety", "widget"):
+    for folder in ("sandbox", "extraction", "safety", "widget", "retention"):
         write(root / "data" / folder / "businesses" / "shop.json")
     write(root / "data/sample/shop/manifest.json")
     write(root / "data/sample/clinic/manifest.json")

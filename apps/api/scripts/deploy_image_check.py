@@ -10,7 +10,8 @@ Standard library only: the image has no test tools. Fails on any of:
 - a missing product page (`ui/widget.html`, `ui/staff.html`), or no static assets under
   `ui/_next/static/`;
 - a missing or empty configuration folder (`data/sandbox`, `data/extraction`, `data/safety`,
-  `data/widget`), or a missing `alembic.ini` or `migrations/env.py` (the release task's);
+  `data/widget`, `data/retention`), or a missing `alembic.ini` or `migrations/env.py` (the release
+  task's);
 - under `data/sample/`, anything but `<business_id>/manifest.json`, or no manifest at all (the
   documents never ship: they are ingested from shesha's machine, M10 PR 8);
 - anywhere under the root: a name starting with `.env` or `id_`, a `node_modules`, `.git`,
@@ -59,6 +60,7 @@ REQUIRED_TREES: Final = (
     "data/extraction",
     "data/safety",
     "data/widget",
+    "data/retention",
 )
 """Folders that must hold at least one file: the pages' assets and the configuration folders."""
 SAMPLE: Final = "data/sample"

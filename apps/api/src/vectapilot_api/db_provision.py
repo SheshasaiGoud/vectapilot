@@ -31,13 +31,28 @@ app role (PR 5's S1 finding; D10 (a)).
 **A deployed app password has at least `MIN_DEPLOYED_PASSWORD_CHARS` characters** (zara's PR 6
 review, S5), outside `UNLIMITED_ROLE_ENVIRONMENTS`: refused before connecting, fixed text.
 
+**The purge role** (M10 PR 11, D13 (a)): with `VECTAPILOT_PURGE_DATABASE_URL` set, the same
+transaction gives `vectapilot_purge` (migration 0017, created NOLOGIN) its login and password the
+way the app role gets them: the URL must log in as `vectapilot_purge` on the owner's database
+with a password other than the app role's, the password reaches the server only as its SCRAM
+verifier, it has at least `MIN_DEPLOYED_PASSWORD_CHARS` characters outside
+`UNLIMITED_ROLE_ENVIRONMENTS`, the URL passes the transport rule, and outside
+`UNLIMITED_ROLE_ENVIRONMENTS` the role gets its own `statement_timeout`,
+`idle_in_transaction_session_timeout` (`IN DATABASE`) and `CONNECTION LIMIT`
+(`MigrationSettings.purge_role_limits`). Outside `UNLIMITED_ROLE_ENVIRONMENTS` the URL is
+required: the purges run there under this role, so a deployed database without its login would
+keep every expired row. In local, test and ci an unset URL leaves the role as it is (NOLOGIN after
+the migration). The owner holds ADMIN on the role because it created it (Postgres 16+ grants a
+CREATEROLE creator that option).
+
 **The deployment marker** (M10 PR 5; the database comment since 2026-12-11, shesha): everything
 runs in one owner transaction, in this order:
 1. read the database's comment (`db.READ_DEPLOYMENT`) and refuse, before any write, a database
    marked for another environment than `VECTAPILOT_ENVIRONMENT`, or one whose comment is not
    ours (`provision_problem`, `db.parse_marker`): a foreign comment is never overwritten;
 2. `ALTER ROLE vectapilot_app WITH LOGIN PASSWORD <verifier>`; outside
-   `UNLIMITED_ROLE_ENVIRONMENTS` also its limits (above);
+   `UNLIMITED_ROLE_ENVIRONMENTS` also its limits (above); then, with a purge URL, the same for
+   `vectapilot_purge` (above);
 3. on a deployed environment only, `COMMENT ON DATABASE <current_database()> IS
    'vectapilot.deployment=<environment>'`, the database named by Postgres itself and both
    quoted by `format('%I', '%L')`. Postgres allows it to the database's owner: the owner role
@@ -48,6 +63,7 @@ runs in one owner transaction, in this order:
 
 import asyncio
 from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Final, Protocol
 
 from sqlalchemy import make_url, pool, text
@@ -64,6 +80,7 @@ from vectapilot_api.config import (
 from vectapilot_api.db import (
     APP_ROLE,
     FOREIGN_COMMENT,
+    PURGE_ROLE,
     READ_DEPLOYMENT,
     DeploymentMismatch,
     ForeignComment,
@@ -115,6 +132,23 @@ LIMITS_REQUIRED: Final = (
     " environment (D16 (a)): nothing was changed"
 )
 """Fixed text (R7)."""
+PURGE_CREDENTIAL_TOO_SHORT: Final = (
+    "the purge role's password (in VECTAPILOT_PURGE_DATABASE_URL) must have at least 32 characters"
+    " to provision a deployed environment (S5): nothing was changed"
+)
+"""Fixed text (R7): never the password or its length."""
+PURGE_URL_REQUIRED: Final = (
+    "VECTAPILOT_PURGE_DATABASE_URL (vectapilot_purge and its password) must be set to provision a"
+    " deployed environment (M10 PR 11, D13 (a)): the purges run there under that role; nothing"
+    " was changed"
+)
+"""Fixed text (R7)."""
+PURGE_CREDENTIAL_REUSED: Final = (
+    "the purge role's password must differ from the app role's and the owner's"
+    " (VECTAPILOT_PURGE_DATABASE_URL, VECTAPILOT_DATABASE_URL, VECTAPILOT_MIGRATION_DATABASE_URL):"
+    " nothing was changed"
+)
+"""Fixed text (R7): one leaked password must not open two roles."""
 
 
 class ProvisionError(RuntimeError):
@@ -135,6 +169,33 @@ def app_password(owner_url: str, app_url: str) -> str:
     if (owner.host, owner.port, owner.database) != (app.host, app.port, app.database):
         raise ProvisionError("both database URLs must point to the same database")
     return str(app.password)
+
+
+@dataclass(frozen=True)
+class PurgeLogin:
+    """What provisioning sets on `PURGE_ROLE` (module docstring): its password (from
+    `VECTAPILOT_PURGE_DATABASE_URL`) and, outside `UNLIMITED_ROLE_ENVIRONMENTS`, its limits."""
+
+    password: str
+    limits: AppRoleLimits
+
+    def __repr__(self) -> str:  # never the password, in a traceback or a log line
+        return f"PurgeLogin(limits={self.limits!r})"
+
+
+def purge_password(owner_url: str, purge_url: str, app_password: str) -> str:
+    """The password to set on `PURGE_ROLE`, after checking the purge URL really is the purge
+    role's, on the owner's database, with a password of its own (fixed text, never a value)."""
+    owner, purge = make_url(owner_url), make_url(purge_url)
+    if purge.username != PURGE_ROLE:
+        raise ProvisionError(f"VECTAPILOT_PURGE_DATABASE_URL must log in as {PURGE_ROLE}")
+    if not purge.password:
+        raise ProvisionError("VECTAPILOT_PURGE_DATABASE_URL must contain the purge role's password")
+    if (owner.host, owner.port, owner.database) != (purge.host, purge.port, purge.database):
+        raise ProvisionError("the purge URL must point to the owner's database")
+    if str(purge.password) in (app_password, owner.password):  # zara N3: the owner's too
+        raise ProvisionError(PURGE_CREDENTIAL_REUSED)
+    return str(purge.password)
 
 
 def provision_problem(comment: str | None, environment: str) -> str | None:
@@ -262,43 +323,60 @@ async def provision_database(
     environment: str,
     *,
     limits: AppRoleLimits | None = None,
+    purge: PurgeLogin | None = None,
 ) -> None:
-    """The module docstring's three steps in one transaction of `engine`'s (owner) role: the
-    marker check before any write, the password's verifier (and, outside
-    `UNLIMITED_ROLE_ENVIRONMENTS`, the role's `limits`), then (deployed only) the marker.
+    """The module docstring's steps in one transaction of `engine`'s (owner) role: the marker
+    check before any write, the password's verifier (and, outside `UNLIMITED_ROLE_ENVIRONMENTS`,
+    the role's `limits`), the same for `PURGE_ROLE` when `purge` is given, then (deployed only)
+    the marker.
 
-    Refused before connecting: a password outside printable ASCII, and, where `limits` are set,
-    missing `limits` or a password shorter than `MIN_DEPLOYED_PASSWORD_CHARS` (S5). Inside
-    `UNLIMITED_ROLE_ENVIRONMENTS`, `limits` is ignored: never sent."""
+    Refused before connecting: a password outside printable ASCII (the purge role's too), and,
+    where `limits` are set, missing `limits` or a password shorter than
+    `MIN_DEPLOYED_PASSWORD_CHARS` (S5; the purge role's too). Inside
+    `UNLIMITED_ROLE_ENVIRONMENTS`, `limits` (and the purge role's) are ignored: never sent."""
     verifier = verifier_for(password)
+    purge_verifier = None if purge is None else verifier_for(purge.password)
     limited = environment not in UNLIMITED_ROLE_ENVIRONMENTS
     if limited and limits is None:
         raise ProvisionError(LIMITS_REQUIRED)
     if limited and len(password) < MIN_DEPLOYED_PASSWORD_CHARS:
         raise ProvisionError(APP_CREDENTIAL_TOO_SHORT)
+    if limited and purge is not None and len(purge.password) < MIN_DEPLOYED_PASSWORD_CHARS:
+        raise ProvisionError(PURGE_CREDENTIAL_TOO_SHORT)
+    step = "read the database's marker"  # the failure names the step it stopped at (zara N2)
     try:
         async with engine.begin() as connection:
             comment = (await connection.execute(_READ_MARKER)).scalar_one()
             if (problem := provision_problem(comment, environment)) is not None:
                 raise ProvisionError(problem)
+            step = f"provision {role}"
             await _alter_role(connection, role, verifier)
             if limited and limits is not None:  # `limits` checked above; for the type checker
                 await _limit_role(connection, role, limits)
+            if purge is not None and purge_verifier is not None:
+                step = f"provision {PURGE_ROLE}"
+                await _alter_role(connection, PURGE_ROLE, purge_verifier)
+                if limited:
+                    await _limit_role(connection, PURGE_ROLE, purge.limits)
             if environment in DEPLOYED_ENVIRONMENTS:
+                step = "mark the database"
                 marker = {"comment": marker_comment(environment)}
                 result = await connection.execute(_MARK_DATABASE, marker)
                 await connection.exec_driver_sql(result.scalar_one())
     except (OSError, SQLAlchemyError) as error:
-        raise _failed(error, f"provision {role} and the database's marker") from None
+        raise _failed(error, step) from None
 
 
-def require_transport(owner_url: str, app_url: str, environment: str) -> None:
-    """D15 (a'), M10 PR 6: both URLs pass `db.require_tls` (outside
-    `PLAIN_TRANSPORT_ENVIRONMENTS` `ssl=verify-full` and nothing else; inside, a local host).
-    `ProvisionError` with `transport`'s fixed text, before any connection."""
+def require_transport(
+    owner_url: str, app_url: str, environment: str, purge_url: str | None = None
+) -> None:
+    """D15 (a'), M10 PR 6: every URL passes `db.require_tls` (outside
+    `PLAIN_TRANSPORT_ENVIRONMENTS` `ssl=verify-full` and nothing else; inside, a local host): the
+    owner's, the API's and, when given, the purge role's (M10 PR 11). `ProvisionError` with
+    `transport`'s fixed text, before any connection."""
     try:
-        require_tls(owner_url, environment)
-        require_tls(app_url, environment)
+        for url in (owner_url, app_url, *([] if purge_url is None else [purge_url])):
+            require_tls(url, environment)
     except DeploymentMismatch as insecure:
         message = str(insecure)
     else:
@@ -312,14 +390,39 @@ async def provision(
     environment: str = "local",
     *,
     limits: AppRoleLimits | None = None,
+    purge_url: str | None = None,
+    purge_limits: AppRoleLimits | None = None,
 ) -> None:
+    """Check every URL (users, then transport), then provision in one owner transaction
+    (`provision_database`). Outside `UNLIMITED_ROLE_ENVIRONMENTS` a purge URL is required (module
+    docstring), refused before connecting; `purge_limits` default to `MigrationSettings`'
+    proposals."""
     password = app_password(owner_url, app_url)
-    require_transport(owner_url, app_url, environment)
+    purge = None
+    if purge_url is not None:
+        purge = PurgeLogin(
+            purge_password(owner_url, purge_url, password),
+            purge_limits or _default_purge_limits(),
+        )
+    require_transport(owner_url, app_url, environment, purge_url)
+    if purge is None and environment not in UNLIMITED_ROLE_ENVIRONMENTS:
+        raise ProvisionError(PURGE_URL_REQUIRED)
     engine = create_async_engine(owner_url, poolclass=pool.NullPool, hide_parameters=True)
     try:
-        await provision_database(engine, APP_ROLE, password, environment, limits=limits)
+        await provision_database(
+            engine, APP_ROLE, password, environment, limits=limits, purge=purge
+        )
     finally:
         await engine.dispose()
+
+
+def _default_purge_limits() -> AppRoleLimits:
+    fields = MigrationSettings.model_fields
+    return AppRoleLimits(
+        statement_timeout_ms=fields["purge_statement_timeout_ms"].default,
+        idle_in_transaction_timeout_ms=fields["purge_idle_in_transaction_timeout_ms"].default,
+        connection_limit=fields["purge_connection_limit"].default,
+    )
 
 
 def main() -> None:
@@ -328,11 +431,26 @@ def main() -> None:
         raise SystemExit("VECTAPILOT_DATABASE_URL (the API's URL, as vectapilot_app) is required")
     owner_url = str(settings.migration_database_url.get_secret_value())
     app_url = str(settings.database_url.get_secret_value())
+    purge_url = (
+        None
+        if settings.purge_database_url is None
+        else str(settings.purge_database_url.get_secret_value())
+    )
     try:
         asyncio.run(
-            provision(owner_url, app_url, settings.environment, limits=settings.app_role_limits())
+            provision(
+                owner_url,
+                app_url,
+                settings.environment,
+                limits=settings.app_role_limits(),
+                purge_url=purge_url,
+                purge_limits=settings.purge_role_limits(),
+            )
         )
     except ProvisionError as error:
         raise SystemExit(str(error)) from None
     marked = settings.environment in DEPLOYED_ENVIRONMENTS
-    print(f"{APP_ROLE}: login enabled, password set" + ("; database marked" if marked else ""))
+    purged = "" if purge_url is None else f"; {PURGE_ROLE}: login enabled, password set"
+    print(
+        f"{APP_ROLE}: login enabled, password set{purged}" + ("; database marked" if marked else "")
+    )

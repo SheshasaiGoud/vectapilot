@@ -57,7 +57,7 @@ def test_migration_0016_upgrade_and_downgrade_run_their_statements(
 
     assert recorder.executed == [*loaded.UPGRADE, *loaded.DOWNGRADE]
     assert (loaded.revision, loaded.down_revision) == ("0016", "0015")
-    assert SCHEMA_HISTORY[-1] == "0016"
+    assert SCHEMA_HISTORY[SCHEMA_HISTORY.index("0016") - 1] == "0015"  # in the image, in order
     dialect = postgresql.asyncpg.dialect()  # type: ignore[no-untyped-call]
     for statement in (*loaded.UPGRADE, *loaded.DOWNGRADE):  # no ":name" turns into a bind
         compiled = text(statement).compile(dialect=dialect)

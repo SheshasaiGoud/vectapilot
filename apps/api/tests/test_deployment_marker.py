@@ -214,7 +214,13 @@ def test_main_provisions_as_its_own_environment(
     seen: list[str] = []
 
     async def provision(
-        owner: str, app: str, environment: str = "local", *, limits: object = None
+        owner: str,
+        app: str,
+        environment: str = "local",
+        *,
+        limits: object = None,
+        purge_url: object = None,
+        purge_limits: object = None,
     ) -> None:
         seen.append(environment)
 

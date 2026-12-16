@@ -55,8 +55,9 @@ counts it as the business's pending drop.
 
 **Retention (D4 (a)).** Each row carries its business's retention in days (`Retention`): spans 14,
 calls and drops 90 by default. Placeholders, not measurements; the migration's column defaults are
-the same numbers (a test compares them). Per business through `RetentionFor`, which `create_app`
-fills with the defaults for every business until a per-business source is decided (open question).
+the same numbers (a test compares them). Per business through `RetentionFor`: since M10 PR 11
+`create_app` builds one from each business's retention file (`retention.config`), the defaults for
+a business without one, and hands the same function to the writer and the metrics route.
 """
 
 import json

@@ -30,7 +30,7 @@ from tests.test_migrations import (
     privileged_roles_of,
     refused_sqlstate,
 )
-from vectapilot_api.db import APP_ROLE
+from vectapilot_api.db import APP_ROLE, PURGE_ROLE
 
 TABLE: Final = ("trace_drops",)
 APP_ERROR_AS_OWNER: Final = text(
@@ -169,7 +169,7 @@ async def test_migration_0013_lets_the_app_store_a_class_name_and_a_count_for_it
             )
         ).all()
 
-    assert granted == {"trace_drops": {APP_ROLE}}
+    assert granted == {"trace_drops": {APP_ROLE, PURGE_ROLE}}  # M10 PR 11: 0017's DELETE
     assert sorted((tuple(row) for row in seen), key=repr) == sorted(
         [
             (business, "app_error", "RuntimeError", 3),

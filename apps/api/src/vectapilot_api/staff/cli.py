@@ -30,7 +30,9 @@ transaction each (`staff.owner`, `staff.export`, `staff.purge`), each audited in
   (`VECTAPILOT_CORPUS_DIR`, default `data/sample` under the repository root) says
   `"synthetic": true`, the dataset folder exists and git names a commit.
 - **`purge-handoffs`** (PR 3b, S11) NULLs the text columns of the business's expired hand-offs and
-  keeps their metadata and labels (`staff.purge`).
+  keeps their metadata and labels (`staff.purge`). With `VECTAPILOT_RETENTION_CONFIG_DIR` set, a
+  business in an open M11 window is refused before any connection (M10 PR 11, zara Q4;
+  `retention.config.hold_refusal`).
 
 **Where** (M10 PR 8, D11 (a)): `add`, `issue-link` and `disable` run on every environment of
 `OWNER_COMMAND_ENVIRONMENTS`, staging and production included, from shesha's machine with
@@ -114,6 +116,7 @@ from vectapilot_api.owner.audit import (
     record_refusal_now,
     transactions,
 )
+from vectapilot_api.retention.config import hold_refusal
 from vectapilot_api.staff.export import (
     DATASET_DIR,
     Candidates,
@@ -162,6 +165,9 @@ class StaffCliSettings(OwnerActorSettings):
     staff_link_lifetime_seconds: int = Field(default=900, gt=0, le=MAX_LINK_LIFETIME_S)
     corpus_dir: Path | None = None
     """`export-candidates`: where each business's corpus manifest is (default: `data/sample`)."""
+    retention_config_dir: Path | None = None
+    """`purge-handoffs` (M10 PR 11, zara Q4): when set, a business in an open M11 window is refused
+    (`retention.config.hold_refusal`, with `corpus_dir`)."""
 
 
 @dataclass(frozen=True)
@@ -375,6 +381,9 @@ def main(
         return _export(business_id, cli_settings, actor, url, run, git, clock, stdout, refuse)
     command: Command
     if action == "purge-handoffs":
+        held = hold_refusal(cli_settings.retention_config_dir, cli_settings.corpus_dir, business_id)
+        if held is not None:
+            return refuse(held)
         command = PurgeHandoffs(business_id)
     elif action == "add":
         try:

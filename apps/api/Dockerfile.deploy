@@ -21,6 +21,7 @@
 #   /app/data/sandbox    VECTAPILOT_TOOLS_CONFIG_DIR       /app/data/safety  VECTAPILOT_GUARD_CONFIG_DIR
 #   /app/data/sample     VECTAPILOT_CORPUS_DIR (manifests) /app/data/widget  VECTAPILOT_WIDGET_CONFIG_DIR
 #   /app/data/extraction VECTAPILOT_EXTRACTION_CONFIG_DIR  /app/ui           VECTAPILOT_UI_DIR
+#   /app/data/retention  VECTAPILOT_RETENTION_CONFIG_DIR (M10 PR 11)
 # Health checks live in the platform spec, not here: Docker's HEALTHCHECK matters only for compose.
 
 # ── Build stage 1: the API and its dependencies in a virtualenv, with uv ──────────────────────
@@ -81,6 +82,7 @@ COPY data/sandbox ./data/sandbox
 COPY data/extraction ./data/extraction
 COPY data/safety ./data/safety
 COPY data/widget ./data/widget
+COPY data/retention ./data/retention
 # Only <business_id>/manifest.json files are in the build context (.dockerignore): each
 # business's type and languages, never a document.
 COPY data/sample ./data/sample

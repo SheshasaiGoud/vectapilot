@@ -15,7 +15,13 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_settings
-from tests.deployed import PRODUCTION_SPEND, TLS_DATABASE_URL, TLS_REDIS_URL, tools_off
+from tests.deployed import (
+    PRODUCTION_SPEND,
+    RETENTION_DIR,
+    TLS_DATABASE_URL,
+    TLS_REDIS_URL,
+    tools_off,
+)
 from tests.guards.helpers import (
     BUSINESSES,
     CORPUS_DIR,
@@ -54,6 +60,8 @@ PRODUCTION: Final[dict[str, Any]] = {
     "trace_store": "on",  # a deployed environment needs it (M10 PR 5, P1)
     "surface": "widget",  # a deployed app names its one surface (M10 PR 9, D7 (a))
     **PRODUCTION_SPEND,  # per-business budgets, no synthetic file (M10 PR 10, S3, Q7)
+    "retention_config_dir": RETENTION_DIR,  # required when deployed (M10 PR 11)
+    "corpus_dir": SAMPLE_CORPUS,  # the retention files name the manifests' businesses
 }
 GUARD_ENV: Final = (
     "VECTAPILOT_GUARD_ROUTES",
@@ -173,7 +181,7 @@ def test_when_a_guarded_route_serves_businesses(
 def test_production_refuses_to_start_guarded_routes_without_the_guard_folder(
     serving: dict[str, Any],
 ) -> None:
-    settings = make_settings(**PRODUCTION, **serving)
+    settings = make_settings(**(PRODUCTION | serving))
 
     with pytest.raises(ValidationError) as error:
         create_app(settings)
@@ -297,7 +305,6 @@ def test_the_sample_businesses_guard_folder_lets_production_start(
         health_handoff_only_acknowledged=True,
         tools_config_dir=tools_off(tmp_path / "tools"),
         extraction_config_dir=EXTRACTION_DIR,
-        corpus_dir=SAMPLE_CORPUS,
         guard_config_dir=sample_guard_dir(tmp_path / "guard"),
     )
 

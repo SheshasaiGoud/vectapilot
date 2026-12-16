@@ -48,6 +48,10 @@ logger = logging.getLogger("vectapilot_api.db")
 APP_ROLE: Final = "vectapilot_app"
 """The role the API logs in as; created by migration 0002, given its password by
 `vectapilot-db-provision`."""
+PURGE_ROLE: Final = "vectapilot_purge"
+"""The role the scheduled purge logs in as (M10 PR 11, D13 (a)): created NOLOGIN by migration 0017
+with DELETE on the closed purge list only and a policy that shows it expired rows only; given its
+login and password by `vectapilot-db-provision` from `VECTAPILOT_PURGE_DATABASE_URL`."""
 
 _SET_BUSINESS: Final = text("SELECT set_config('app.business_id', :business_id, true)")
 

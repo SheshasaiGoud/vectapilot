@@ -26,7 +26,7 @@ from vectapilot_api.agent.responses import HandoffReason
 from vectapilot_api.auth import store as auth_store
 from vectapilot_api.auth import tokens as auth_tokens
 from vectapilot_api.config import MigrationSettings, Settings
-from vectapilot_api.db import APP_ROLE
+from vectapilot_api.db import APP_ROLE, PURGE_ROLE
 from vectapilot_api.extraction import config as extraction_config
 from vectapilot_api.extraction import routing as extraction_routing
 from vectapilot_api.extraction import text as extraction_text
@@ -46,6 +46,10 @@ VERSIONS = API_ROOT / "migrations" / "versions"
 MIGRATION_0002 = VERSIONS / "0002_app_role_and_business_tables.py"
 MIGRATION_0004 = VERSIONS / "0004_one_approved_version_per_source.py"
 MIGRATION_0005 = VERSIONS / "0005_chunk_full_text_columns.py"
+MIGRATION_0017 = VERSIONS / "0017_purge_role.py"
+"""M10 PR 11: the purge role's policies name `expires_at` on the trace tables, the turns, the
+ratings and `extractions`, so a round trip through 0007, 0009 or 0012 steps down through 0017 first
+and back up through it last, as alembic would."""
 
 
 def load_migration(path: Path) -> ModuleType:
@@ -62,6 +66,17 @@ def migration_0002() -> ModuleType:
 
 def migration_0004() -> ModuleType:
     return load_migration(MIGRATION_0004)
+
+
+def migration_0017() -> ModuleType:
+    return load_migration(MIGRATION_0017)
+
+
+def policies_added_0017() -> frozenset[tuple[str, str]]:
+    """M10 PR 11: 0017's restrictive policy on each listed table (earlier migrations' tests leave
+    it out of their own policy lists)."""
+    module = migration_0017()
+    return frozenset((table, module.POLICY) for table in module.PURGED_TABLES)
 
 
 def migration_0005() -> ModuleType:
@@ -623,14 +638,15 @@ async def test_migration_0006_downgrades_and_upgrades_to_the_same_schema() -> No
     # one transaction that is rolled back; the catalog afterwards equals the one before, so the
     # database at head is exactly this file (grants and policies included). M9 PR 2: 0012 indexes
     # `tool_audit` and `pending_actions` by confirm trace id (PR 4's report), so it goes first and
-    # comes back last, as alembic would step down and up through both.
-    module, latest = migration_0006(), migration_0012()
+    # comes back last, as alembic would step down and up through both. M10 PR 11: so does 0017
+    # (its policies name 0012's expiry columns).
+    module, latest, purge = migration_0006(), migration_0012(), migration_0017()
     async with owner_rolled_back() as connection:
         before = await schema_0006(connection)
-        for statement in (*latest.DOWNGRADE, *module.DOWNGRADE):
+        for statement in (*purge.DOWNGRADE, *latest.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await schema_0006(connection)
-        for statement in (*module.UPGRADE, *latest.UPGRADE):
+        for statement in (*module.UPGRADE, *latest.UPGRADE, *purge.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await schema_0006(connection)
 
@@ -792,14 +808,15 @@ async def test_migration_0007_downgrades_and_upgrades_to_the_same_schema() -> No
     # As 0006: its own downgrade and upgrade SQL in one rolled-back transaction; the catalog
     # afterwards equals the one before, so the database at head is exactly this file.
     # M8 PR 3b: 0011's `extraction_reviews` references `extraction_fields`, so it goes first and
-    # comes back last, as alembic would step down and up through both.
-    module, later = migration_0007(), migration_0011()
+    # comes back last, as alembic would step down and up through both. M10 PR 11: so does 0017
+    # (a policy and grants on `extractions`).
+    module, later, purge = migration_0007(), migration_0011(), migration_0017()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0007)
-        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
+        for statement in (*purge.DOWNGRADE, *later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0007)
-        for statement in (*module.UPGRADE, *later.UPGRADE):
+        for statement in (*module.UPGRADE, *later.UPGRADE, *purge.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0007)
 
@@ -853,20 +870,22 @@ async def privileged_roles(connection: AsyncConnection) -> dict[str, set[str]]:
 async def test_migration_0007_grants_only_roles_its_expiry_policy_covers() -> None:
     # `hidden_at_expiry` is TO the app role only: any other role granted a privilege (a reader
     # role in M8 or M9, a GRANT TO PUBLIC) would see expired rows. The red-proof grants one.
+    # M10 PR 11: the purge role holds DELETE on `extractions` under its own restrictive policy,
+    # which shows it expired rows only; every granted role is still one a restrictive policy names.
     async with owner_rolled_back() as connection:
         policies = await catalog_rows(connection, TABLES_0007)
-        covered = {
-            str(p[0]): set(cast("list[str]", p[3]))  # pg_policies.roles, a name[]
-            for p in policies["policies"]
-            if p[2] == "RESTRICTIVE"
-        }
+        covered: dict[str, set[str]] = {}
+        for p in policies["policies"]:
+            if p[2] == "RESTRICTIVE":
+                roles = cast("list[str]", p[3])  # pg_policies.roles, a name[]
+                covered.setdefault(str(p[0]), set()).update(roles)
         granted = await privileged_roles(connection)
         await connection.execute(text("GRANT SELECT ON extractions TO PUBLIC"))
         widened = await privileged_roles(connection)
 
-    assert covered == {table: {APP_ROLE} for table in TABLES_0007}
+    assert covered == {"extractions": {APP_ROLE, PURGE_ROLE}, "extraction_fields": {APP_ROLE}}
     assert granted == covered
-    assert widened["extractions"] == {APP_ROLE, "PUBLIC"} != covered["extractions"]
+    assert widened["extractions"] == {APP_ROLE, PURGE_ROLE, "PUBLIC"} != covered["extractions"]
 
 
 @integration
@@ -887,7 +906,11 @@ async def test_migration_0007s_app_grants_and_policies_are_the_decided_ones() ->
     # The database draws the id and sets both times; the app never chooses them.
     inserted = {c for t, c, _ in schema["column_grants"] if t == "extractions"}
     assert not inserted & {"id", "created_at", "expires_at"}
-    restrictive = {p[0]: p[1:] for p in schema["policies"] if p[2] == "RESTRICTIVE"}
+    restrictive = {
+        p[0]: p[1:]
+        for p in schema["policies"]
+        if p[2] == "RESTRICTIVE" and (p[0], p[1]) not in policies_added_0017()  # M10 PR 11's
+    }
     assert set(restrictive) == set(TABLES_0007)
     for name, _, roles, command, _, check in restrictive.values():
         assert (name, roles, command, check) == ("hidden_at_expiry", [APP_ROLE], "SELECT", None)
@@ -1293,9 +1316,16 @@ async def test_migration_0008_downgrades_and_upgrades_to_the_same_schema() -> No
     # M8 PR 2: 0009's tables reference 0008's, so they go first and come back last, as alembic
     # would step down and up through both. M8 PR 3: so do 0010's CHECK on `handoffs` and 0011's
     # `extraction_reviews` (its `decided_by` references `staff_users`). M9 PR 2: and 0012's
-    # `trace_spans` (its session references `sessions`).
+    # `trace_spans` (its session references `sessions`). M10 PR 11: and 0017 (its policies name
+    # 0012's expiry columns).
     module = migration_0008()
-    later = (migration_0009(), migration_0010(), migration_0011(), migration_0012())
+    later = (
+        migration_0009(),
+        migration_0010(),
+        migration_0011(),
+        migration_0012(),
+        migration_0017(),
+    )
     down = tuple(statement for step in reversed(later) for statement in step.DOWNGRADE)
     up = tuple(statement for step in later for statement in step.UPGRADE)
     async with owner_rolled_back() as connection:
@@ -1836,14 +1866,20 @@ def test_migration_0009s_checks_mirror_the_code() -> None:
 async def test_migration_0009_downgrades_and_upgrades_to_the_same_schema() -> None:
     # M8 PR 3: 0010 adds a CHECK to `handoffs`, so it goes first and comes back last, as alembic
     # would step down and up through both. M9 PR 2: so does 0012 (an expiry on the turns and the
-    # ratings).
+    # ratings). M10 PR 11: so does 0017 (a policy and grants on the turns and the ratings).
     module, later, latest = migration_0009(), migration_0010(), migration_0012()
+    purge = migration_0017()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0009)
-        for statement in (*latest.DOWNGRADE, *later.DOWNGRADE, *module.DOWNGRADE):
+        for statement in (
+            *purge.DOWNGRADE,
+            *latest.DOWNGRADE,
+            *later.DOWNGRADE,
+            *module.DOWNGRADE,
+        ):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0009)
-        for statement in (*module.UPGRADE, *later.UPGRADE, *latest.UPGRADE):
+        for statement in (*module.UPGRADE, *later.UPGRADE, *latest.UPGRADE, *purge.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0009)
 
@@ -1898,7 +1934,9 @@ async def test_migration_0009s_app_grants_and_policies_are_the_decided_ones() ->
     restrictive = [
         p
         for p in schema["policies"]
-        if p[2] == "RESTRICTIVE" and (p[0], p[1]) not in POLICIES_ADDED_0012  # M9 PR 2's
+        if p[2] == "RESTRICTIVE"
+        and (p[0], p[1]) not in POLICIES_ADDED_0012  # M9 PR 2's
+        and (p[0], p[1]) not in policies_added_0017()  # M10 PR 11's
     ]
     assert restrictive == [
         (
@@ -1922,7 +1960,12 @@ async def test_migration_0009s_app_grants_and_policies_are_the_decided_ones() ->
     ]
     permissive = sorted((p[0], p[1]) for p in schema["policies"] if p[2] == "PERMISSIVE")
     assert permissive == sorted((table, "business_isolation") for table in TABLES_0009)
-    assert granted == {table: {APP_ROLE} for table in TABLES_0009}
+    # M10 PR 11: the purge role deletes expired turns and ratings (0017), never hand-offs.
+    assert granted == {
+        "handoffs": {APP_ROLE},
+        "widget_turns": {APP_ROLE, PURGE_ROLE},
+        "turn_feedback": {APP_ROLE, PURGE_ROLE},
+    }
 
 
 SESSION_FOR: Final = text(
@@ -3226,13 +3269,14 @@ async def test_migration_0012_downgrades_and_upgrades_to_the_same_schema() -> No
     # CI ran `alembic upgrade head`: everything 0012 made is there. Its own downgrade and upgrade
     # SQL in one rolled-back transaction; the catalog afterwards equals the one before. M10 PR 12:
     # 0013 changes `trace_drops`, so it goes first and comes back last, as alembic would step.
-    module, later = migration_0012(), migration_0013()
+    # M10 PR 11: so does 0017 (its policies name 0012's expiry columns), before 0013.
+    module, later, purge = migration_0012(), migration_0013(), migration_0017()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0012)
-        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
+        for statement in (*purge.DOWNGRADE, *later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await catalog_rows(connection, TABLES_0012)
-        for statement in (*module.UPGRADE, *later.UPGRADE):
+        for statement in (*module.UPGRADE, *later.UPGRADE, *purge.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await catalog_rows(connection, TABLES_0012)
 
@@ -3355,8 +3399,12 @@ async def test_migration_0012s_app_grants_and_policies_are_the_decided_ones() ->
     permissive = sorted((p[0], p[1]) for p in schema["policies"] if p[2] == "PERMISSIVE")
     assert permissive == sorted((table, "business_isolation") for table in TABLES_0012)
     # Only the app role holds a privilege on any of the five: the one the expiry policy hides
-    # rows from (leo 3: a grant to another role, or PUBLIC, would show it expired rows).
-    assert granted == {table: {APP_ROLE} for table in TABLES_0012}
+    # rows from (leo 3: a grant to another role, or PUBLIC, would show it expired rows). M10 PR 11:
+    # and the purge role, under its own restrictive policy that shows it expired rows only.
+    assert granted == {table: {APP_ROLE, PURGE_ROLE} for table in TABLES_0012}
+    purge = {key: p for key, p in restrictive.items() if key in policies_added_0017()}
+    assert set(purge) == {(table, "purge_sees_expired") for table in TABLES_0012}
+    assert all(p[3] == [PURGE_ROLE] and p[4] == "ALL" for p in purge.values())
 
 
 SPAN_AS_OWNER: Final = text(

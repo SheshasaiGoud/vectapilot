@@ -110,6 +110,7 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     "public_origin": None,
     # M10 PR 9 (D7 (a)): both surfaces, as `make up`; a deployed app names one.
     "surface": None,
+    "retention_config_dir": None,  # M10 PR 11: D4 (a)'s defaults for every business
     "widget_config_dir": None,
     "ui_dir": None,
     "customer_session_lifetime_seconds": 43_200,
@@ -259,7 +260,7 @@ def no_trace_writer(monkeypatch: pytest.MonkeyPatch) -> None:
     from vectapilot_api import main
     from vectapilot_api.trace.types import discard
 
-    monkeypatch.setattr(main, "trace_sink", lambda settings, counts: discard)
+    monkeypatch.setattr(main, "trace_sink", lambda settings, counts, retention: discard)
 
 
 TEST_PROXY_TRUST: Final = "10.0.0.0/8"

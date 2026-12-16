@@ -93,7 +93,13 @@ from vectapilot_api.actions.router import ACTION_NOT_FOUND
 from vectapilot_api.actions.types import ActionNotFound, ActionStatus, ConfirmRequest
 from vectapilot_api.auth import store as auth_store
 from vectapilot_api.config import MigrationSettings, Settings
-from vectapilot_api.db import APP_ROLE, Database, business_transaction, create_api_engine
+from vectapilot_api.db import (
+    APP_ROLE,
+    PURGE_ROLE,
+    Database,
+    business_transaction,
+    create_api_engine,
+)
 from vectapilot_api.embeddings.base import EmbeddingSpec
 from vectapilot_api.embeddings.catalog import load_embedding_catalog
 from vectapilot_api.embeddings.fake import fake_vector
@@ -107,6 +113,7 @@ from vectapilot_api.kb.store import ONE_APPROVED_INDEX, PostgresKbStore, vector_
 from vectapilot_api.kb.types import ContentKind, NewChunk, NewDocument
 from vectapilot_api.main import create_app
 from vectapilot_api.opsreport import reader as ops_reader
+from vectapilot_api.retention import purge as retention_purge
 from vectapilot_api.retrieval import vector as retrieval_vector
 from vectapilot_api.retrieval.types import MAX_K, SearchHit, TextQuery, VectorQuery
 from vectapilot_api.staff import actions as staff_actions
@@ -1947,6 +1954,201 @@ async def test_red_proof_a_trace_purge_statement_without_its_clause_is_caught_as
         after = await rows_as_the_owner(connection, b)
 
     assert after != before  # b's expired row went too, and the owner-connection check sees it
+
+
+# ── M10 PR 11: the scheduled purge, under the narrow purge role (D13 (a), migration 0017) ───
+# The scheduled purge connects as `vectapilot_purge`, which RLS binds: the business policy and its
+# own restrictive policy show it only the current business's expired rows. Here it runs through
+# `retention.purge.purge_businesses` (the command's own loop) on the owner's engine with the role
+# entered by `SET LOCAL ROLE` (no login: local and CI never provision its password), committed as
+# the scheduled purge commits. Both businesses carry expired rows in every listed table; b is held
+# by an M11 window, so the run must purge a and leave b, every table, exactly as it was.
+
+
+@asynccontextmanager
+async def as_the_purge_role(owner: AsyncEngine, business_id: str) -> AsyncIterator[AsyncConnection]:
+    """`business_transaction` for `business_id`, then the purge role for the rest of it."""
+    async with business_transaction(owner, business_id) as connection:
+        await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
+        yield connection
+
+
+def purge_role_transactions(owner: AsyncEngine) -> retention_purge.Transactions:
+    return lambda business_id: as_the_purge_role(owner, business_id)
+
+
+SCHEDULED: Final = (*TRACE_PURGED, "extractions")
+LIVE_IN: Final = {
+    table: text(
+        f"SELECT count(*) FROM {table} WHERE business_id = :b AND expires_at >= now()"  # noqa: S608
+    )
+    for table in SCHEDULED
+}
+EXPIRED_FIELDS: Final = text(
+    "SELECT count(*) FROM extraction_fields f JOIN extractions e"
+    " ON e.business_id = f.business_id AND e.id = f.extraction_id"
+    " WHERE f.business_id = :b AND e.expires_at < now()"
+)
+CANARY_FIELDS: Final = text(
+    "SELECT count(*) FROM extraction_fields WHERE business_id = :b AND field = 'canary'"
+)
+
+
+async def scheduled_counts(connection: AsyncConnection, me: Planted) -> dict[str, int]:
+    """Per listed table, `me`'s expired and live rows (as the owner, every row)."""
+    counts: dict[str, int] = {}
+    for table in SCHEDULED:
+        params = {"b": me.business_id}
+        expired = EXPIRED_OF if table == "extractions" else EXPIRED_IN[table]
+        counts[f"{table} expired"] = int(await connection.scalar(expired, params) or 0)
+        counts[f"{table} live"] = int(await connection.scalar(LIVE_IN[table], params) or 0)
+    return counts
+
+
+async def plant_expired_everywhere(owner: AsyncEngine, planted: tuple[Planted, Planted]) -> None:
+    for business in planted:
+        await plant_expired(owner, business)  # an expired extraction with its canary field
+        await plant_expired_traces(owner, business)
+
+
+async def test_the_scheduled_purge_deletes_only_the_businesss_expired_rows_under_its_role(
+    owner_engine: AsyncEngine, fresh_engine: AsyncEngine, planted: tuple[Planted, Planted]
+) -> None:
+    a, b = planted
+    await plant_expired_everywhere(owner_engine, planted)
+    async with owner_engine.connect() as connection:
+        b_before = await rows_as_the_owner(connection, b)
+        a_before = await rows_as_the_owner(connection, a)
+        a_counts = await scheduled_counts(connection, a)
+        a_audit_before = await connection.scalar(AUDIT_COUNT, {"b": a.business_id})
+        # The planted (live) extractions hold canary fields too: the expired one's field must go,
+        # every live one must stay.
+        expired_fields_before = await connection.scalar(EXPIRED_FIELDS, {"b": a.business_id})
+        canary_fields_before = await connection.scalar(CANARY_FIELDS, {"b": a.business_id})
+    assert expired_fields_before == 1 and canary_fields_before > expired_fields_before
+    assert all(a_counts[f"{table} expired"] >= 1 for table in SCHEDULED), a_counts
+    a_visible = await sql_on_every_business_table(fresh_engine, a)
+    targets = (
+        retention_purge.PurgeTarget(a.business_id),
+        retention_purge.PurgeTarget(b.business_id, held=True),  # an M11 window is open for b
+    )
+    transactions = purge_role_transactions(owner_engine)
+
+    dry = await retention_purge.purge_businesses(
+        transactions, targets, dry_run=True, timeouts=False
+    )
+    async with owner_engine.connect() as connection:
+        assert await rows_as_the_owner(connection, a) == a_before  # the dry run rolled back
+    done = await retention_purge.purge_businesses(
+        transactions, targets, dry_run=False, timeouts=False
+    )
+
+    async with owner_engine.connect() as connection:
+        b_after = await rows_as_the_owner(connection, b)
+        a_after = await scheduled_counts(connection, a)
+        a_audit = await connection.scalar(AUDIT_COUNT, {"b": a.business_id})
+        expired_fields = await connection.scalar(EXPIRED_FIELDS, {"b": a.business_id})
+        canary_fields = await connection.scalar(CANARY_FIELDS, {"b": a.business_id})
+    outcomes = [(r.business_id, r.outcome) for r in done]
+    assert outcomes == [
+        (a.business_id, retention_purge.Outcome.PURGED),
+        (b.business_id, retention_purge.Outcome.HELD),
+    ]
+    assert dry[0].outcome is retention_purge.Outcome.DRY_RUN
+    expected = {table: a_counts[f"{table} expired"] for table in SCHEDULED}
+    assert dict(done[0].counts or {}) == dict(dry[0].counts or {}) == expected  # the control
+    for table in SCHEDULED:
+        assert a_after[f"{table} expired"] == 0, table  # every expired row of a went...
+        assert a_after[f"{table} live"] == a_counts[f"{table} live"], table  # ...no live one
+    # the cascade: the expired one's field went, and only it
+    assert (expired_fields, canary_fields) == (0, canary_fields_before - expired_fields_before)
+    assert b_after == b_before  # held, and another business: every table, as it was
+    assert a_audit_before and a_audit == a_audit_before  # `tool_audit` never touched (leo 9)
+    assert await sql_on_every_business_table(fresh_engine, a) == a_visible  # a's live rows stay
+
+
+async def test_under_the_purge_role_a_statement_without_clauses_still_deletes_only_expired_rows(
+    owner_engine: AsyncEngine, planted: tuple[Planted, Planted]
+) -> None:
+    # The role's own fences, without the statements' clauses: a bare `DELETE FROM <table>` for
+    # each listed table, as the purge role set to a, reaches a's expired rows and nothing else.
+    a, b = planted
+    await plant_expired_everywhere(owner_engine, planted)
+    async with rolled_back(owner_engine) as connection:
+        b_before = await rows_as_the_owner(connection, b)
+        a_counts = await scheduled_counts(connection, a)
+        await connection.execute(
+            text("SELECT set_config('app.business_id', :b, true)"), {"b": a.business_id}
+        )
+        await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
+        deleted = {}
+        for table in retention_purge.PURGE_ROLE_TABLES:
+            result = await connection.execute(text(f"DELETE FROM {table}"))  # noqa: S608
+            deleted[table] = result.rowcount
+        await connection.exec_driver_sql("RESET ROLE")
+        b_after = await rows_as_the_owner(connection, b)
+        a_after = await scheduled_counts(connection, a)
+
+    assert deleted == {table: a_counts[f"{table} expired"] for table in SCHEDULED}
+    for table in SCHEDULED:
+        assert a_counts[f"{table} live"] >= 1, table  # zara N6: a live row was there to keep
+        assert (a_after[f"{table} expired"], a_after[f"{table} live"]) == (
+            0,
+            a_counts[f"{table} live"],
+        ), table
+    assert b_after == b_before
+
+
+async def test_with_no_business_set_the_purge_role_deletes_nothing_anywhere(
+    owner_engine: AsyncEngine, planted: tuple[Planted, Planted]
+) -> None:
+    # zara S4 (a): `app.business_id` unset, a bare DELETE on each listed table as the purge role
+    # deletes 0 rows (the business policy compares with NULL), and every business's rows, expired
+    # ones included, stay exactly as they were.
+    a, b = planted
+    await plant_expired_everywhere(owner_engine, planted)
+    async with rolled_back(owner_engine) as connection:
+        before = {me.business_id: await rows_as_the_owner(connection, me) for me in planted}
+        expired = {me.business_id: await scheduled_counts(connection, me) for me in planted}
+        setting = await connection.scalar(text("SELECT current_setting('app.business_id', true)"))
+        await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
+        deleted = {}
+        for table in retention_purge.PURGE_ROLE_TABLES:
+            result = await connection.execute(text(f"DELETE FROM {table}"))  # noqa: S608
+            deleted[table] = result.rowcount
+        await connection.exec_driver_sql("RESET ROLE")
+        after = {me.business_id: await rows_as_the_owner(connection, me) for me in planted}
+
+    assert setting in (None, "")  # positive control: really unset
+    for me in (a, b):  # positive control: expired rows were there to lose
+        assert all(expired[me.business_id][f"{t} expired"] >= 1 for t in SCHEDULED), me
+    assert deleted == dict.fromkeys(retention_purge.PURGE_ROLE_TABLES, 0)
+    assert after == before
+
+
+async def test_red_proof_a_purge_role_that_skips_rls_is_refused_and_would_be_caught(
+    owner_engine: AsyncEngine, planted: tuple[Planted, Planted]
+) -> None:
+    # Break the role (BYPASSRLS, inside a rolled-back transaction: role changes are
+    # transactional): the purge's own role check refuses it before any DELETE, and the bare
+    # statement it would otherwise allow reaches b's expired rows, which the comparison sees.
+    a, b = planted
+    await plant_expired_everywhere(owner_engine, planted)
+    async with rolled_back(owner_engine) as connection:
+        assert await owner_is_superuser(connection), "needs an owner that may alter roles"
+        before = await rows_as_the_owner(connection, b)
+        await connection.exec_driver_sql(f"ALTER ROLE {PURGE_ROLE} BYPASSRLS")
+        await connection.execute(
+            text("SELECT set_config('app.business_id', :b, true)"), {"b": a.business_id}
+        )
+        await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
+        with pytest.raises(retention_purge.PurgeRoleRefused):
+            await retention_purge.purge_business(connection, a.business_id, timeouts=False)
+        await connection.execute(text("DELETE FROM extractions WHERE expires_at < now()"))
+        await connection.exec_driver_sql("RESET ROLE")
+        after = await rows_as_the_owner(connection, b)
+
+    assert after != before  # b's expired extraction (and its field) went too, and it shows
 
 
 # ── Writes through the API: never another business's rows, never without a business ────────

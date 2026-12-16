@@ -1,0 +1,6 @@
+{
+  "business_id": "sunrise-clinic",
+  "span_retention_days": 14,
+  "call_retention_days": 90,
+  "m11_window_open": false
+}
