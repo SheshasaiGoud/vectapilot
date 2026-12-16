@@ -53,7 +53,7 @@ def alembic_chain() -> list[str]:
 def test_the_history_is_alembics_chain_oldest_first() -> None:
     # A new migration fails here until it is appended to SCHEMA_HISTORY.
     assert list(SCHEMA_HISTORY) == alembic_chain()
-    assert SCHEMA_HEAD == SCHEMA_HISTORY[-1] == "0014"
+    assert SCHEMA_HEAD == SCHEMA_HISTORY[-1] == "0015"
 
 
 HISTORY = ("0001", "0002", "0003")
@@ -243,7 +243,7 @@ async def test_the_api_database_verifies_at_head(app_engine: AsyncEngine) -> Non
 @pytest.mark.parametrize(
     "setup",
     [
-        "UPDATE alembic_version SET version_num = '0013'",  # SCHEMA_HISTORY[-2], written out
+        "UPDATE alembic_version SET version_num = '0014'",  # SCHEMA_HISTORY[-2], written out
         "REVOKE SELECT ON alembic_version FROM vectapilot_app",  # as before 0014
         "DELETE FROM alembic_version",
     ],

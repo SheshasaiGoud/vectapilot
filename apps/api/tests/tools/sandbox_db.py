@@ -16,7 +16,8 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from tests.canary.catalog import business_tables
+from tests.canary.catalog import all_business_tables
+from tests.owner.audit_db import forget_audit
 from tests.tools.helpers import SANDBOX_DIR
 from vectapilot_api.config import MigrationSettings, Settings
 from vectapilot_api.db import business_transaction
@@ -70,6 +71,7 @@ async def uproot(owner: AsyncEngine, business_id: str) -> None:
                 text(f"DELETE FROM {table} WHERE business_id = :b"),  # noqa: S608 (constants)
                 {"b": business_id},
             )
+    await forget_audit(owner, business_id)  # M10 PR 8: its owner_audit rows (a reset writes one)
 
 
 @asynccontextmanager
@@ -97,10 +99,13 @@ async def fingerprint(
     """Every business table (from the catalog, so a new one counts the day it exists), as a row
     count and an MD5 of all its rows' JSON, in a fixed order: every row of every business, except
     `except_reset_rows_of`'s rows in the tables a reset empties. Read on the owner's connection,
-    which skips RLS, so it sees every business at once."""
+    which skips RLS, so it sees every business at once. Owner-only tables count too (M10 PR 8,
+    zara's review N5); `owner_audit` skips `except_reset_rows_of`'s rows, since the reset writes
+    one there (its own test checks that row)."""
     prints: dict[str, tuple[int, str]] = {}
-    for table in await business_tables(connection):
-        where = "business_id IS DISTINCT FROM :skip" if table in RESET_TABLES else "true"
+    for table in await all_business_tables(connection):
+        skipped = table in RESET_TABLES or table == "owner_audit"
+        where = "business_id IS DISTINCT FROM :skip" if skipped else "true"
         row = (
             await connection.execute(
                 text(_FINGERPRINT.format(table=table, where=where)),

@@ -38,6 +38,7 @@ from sqlalchemy.pool import NullPool
 
 from tests.canary.sessions import SESSION_UPROOT
 from tests.conftest import integration
+from tests.owner.audit_db import AuditRow, audit_rows, forget_audit
 from vectapilot_api.config import MigrationSettings
 from vectapilot_api.db import business_transaction
 from vectapilot_api.staff import purge as staff_purge
@@ -213,6 +214,7 @@ async def planted(owner: AsyncEngine) -> AsyncIterator[tuple[Planted, Planted]]:
                     text("DELETE FROM businesses WHERE business_id = :b"),
                 ):
                     await connection.execute(statement, {"b": business.business_id})
+        await forget_audit(owner, *(business.business_id for business in seeded))
 
 
 async def rows(owner: AsyncEngine, business_id: str) -> list[dict[str, Any]]:
@@ -224,7 +226,7 @@ async def rows(owner: AsyncEngine, business_id: str) -> list[dict[str, Any]]:
 
 
 async def test_the_export_reads_one_businesss_labels_and_latest_decisions_inside_retention(
-    planted: tuple[Planted, Planted], tmp_path: Path
+    planted: tuple[Planted, Planted], owner: AsyncEngine, tmp_path: Path
 ) -> None:
     a, b = planted
     dataset = tmp_path / DATASET_DIR / "v9.9" / "documents"
@@ -232,7 +234,9 @@ async def test_the_export_reads_one_businesss_labels_and_latest_decisions_inside
     (dataset / "fixture.pdf").write_bytes(DOCUMENT)
     hashed = dataset_hashes(tmp_path / DATASET_DIR)
 
-    found = await run_with_owner(owner_url(), ExportCandidates(a.business_id), "test")
+    found = await run_with_owner(
+        owner_url(), ExportCandidates(a.business_id), "test", actor="test-suite"
+    )
     assert isinstance(found, Candidates)
     export = build_export(
         a.business_id,
@@ -263,6 +267,15 @@ async def test_the_export_reads_one_businesss_labels_and_latest_decisions_inside
     assert (export.decision_lines, export.excluded_extractions) == (1, 1)
     shown = repr(export.lines)
     assert b.canary not in shown and b.business_id not in shown
+    # M10 PR 8: the read is audited with counts of the rows it read (local only: R11).
+    assert await audit_rows(owner, a.business_id) == [
+        AuditRow(
+            "staff-export-candidates",
+            "ok",
+            "test-suite",
+            {"handoffs": len(found.handoffs), "decisions": len(found.decisions)},
+        )
+    ]
 
 
 # ── The purge ────────────────────────────────────────────────────────────────────────────────
@@ -302,8 +315,8 @@ async def test_the_purge_nulls_expired_text_keeps_labels_and_touches_nothing_els
     before_a = {row["id"]: row for row in await rows(owner, a.business_id)}
     before_b = await rows(owner, b.business_id)
 
-    purged = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id), "test")
-    again = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id), "test")
+    purged = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id), "test", actor="ci")
+    again = await run_with_owner(owner_url(), PurgeHandoffs(a.business_id), "test", actor="ci")
 
     after_a = {row["id"]: row for row in await rows(owner, a.business_id)}
     assert (purged, again) == (1, 0)
@@ -325,6 +338,10 @@ async def test_the_purge_nulls_expired_text_keeps_labels_and_touches_nothing_els
     for live in (a.live_labelled, a.live_unlabelled):
         assert after_a[live] == before_a[live]
     assert await rows(owner, b.business_id) == before_b  # B byte for byte
+    assert [r.counts for r in await audit_rows(owner, a.business_id)] == [
+        {"handoffs": 1},
+        {"handoffs": 0},
+    ]
 
 
 async def test_red_proof_the_purge_without_its_business_clause_reaches_the_other_business(

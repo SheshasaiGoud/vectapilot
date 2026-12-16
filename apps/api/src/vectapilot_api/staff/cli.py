@@ -1,9 +1,10 @@
 """`uv run python -m vectapilot_api.staff add|issue-link|disable|export-candidates|purge-handoffs`
-(M8 PR 1 and PR 3; S5, S11, D4 (a)).
+(M8 PR 1 and PR 3; S5, S11, D4 (a); M10 PR 8, D11 (a)).
 
 The owner's commands for staff access and staff data, as the owner
 (`VECTAPILOT_MIGRATION_DATABASE_URL`, as Alembic and `python -m vectapilot_api.tools`), one
-transaction each (`staff.owner`, `staff.export`, `staff.purge`):
+transaction each (`staff.owner`, `staff.export`, `staff.purge`), each audited in `owner_audit`
+(`owner.audit`, migration 0015):
 
     add --business <id> --name "<synthetic display name>" --role reviewer|admin
     issue-link --business <id> --staff <staff id>
@@ -31,15 +32,33 @@ transaction each (`staff.owner`, `staff.export`, `staff.purge`):
 - **`purge-handoffs`** (PR 3b, S11) NULLs the text columns of the business's expired hand-offs and
   keeps their metadata and labels (`staff.purge`).
 
-**Refused** (exit 1, before any connection): an environment outside local, test and ci, or none
-(`VECTAPILOT_ENVIRONMENT` has no default here: this command holds the owner's credential, as the
-sandbox reset); no owner URL; a business id, staff id or name that is not valid; `issue-link`
-without `VECTAPILOT_PUBLIC_ORIGIN`; and, after the database answered, a member that is missing,
-disabled (for `issue-link`) or already disabled. A database error prints its type and SQLSTATE
-only, never its text. Exit codes: 0 done · 1 refused or failed · 2 invalid arguments.
+**Where** (M10 PR 8, D11 (a)): `add`, `issue-link` and `disable` run on every environment of
+`OWNER_COMMAND_ENVIRONMENTS`, staging and production included, from shesha's machine with
+`VECTAPILOT_ENVIRONMENT=<target>` and the owner URL typed in (`read -s`, a terminal without an
+agent). The link is created on that machine and never leaves its terminal: the database stores only
+the token's SHA-256 and the audit row only `{"links": 1}`. `export-candidates` and `purge-handoffs`
+run only in local, test and ci (`STAFF_DATA_ENVIRONMENTS`): a deployed stack's texts may hold real
+personal data (R11), and its purge is PR 11's (D13). On a deployed environment they are refused,
+and the refusal is audited when the owner URL can name the database.
 
-**The database names its environment** (M10 PR 5): the owner engine reads the database's marker
-on connect and refuses, before any statement, a database marked for another environment than
+**The audit** (`owner.audit`): a success row in the command's transaction (`{"members": 1}`,
+`{"links": 1}`, `{"handoffs": n, "decisions": m}`, `{"handoffs": n}`); a refused row in its own
+transaction after the rollback when the database answered no; a failed row after any other error.
+If that row cannot be written, the command says so and fails (exit 1). The actor is
+`VECTAPILOT_OWNER_ACTOR`, self-asserted, required on a deployed environment (`local` otherwise).
+
+**Refused** (exit 1, before any connection): an environment outside `OWNER_COMMAND_ENVIRONMENTS`,
+or none (`VECTAPILOT_ENVIRONMENT` has no default here: this command holds the owner's credential,
+as the sandbox reset); no actor on a deployed environment; no owner URL; a business id, staff id or
+name that is not valid; `issue-link` without `VECTAPILOT_PUBLIC_ORIGIN`, or, on a deployed
+environment, with one that is not the committed `deploy/env/<environment>.env`'s
+`VECTAPILOT_STAFF_PUBLIC_ORIGIN` (none is committed yet: refused until PR 14 writes it); and, after
+the database answered, a member that is missing, disabled (for `issue-link`) or already disabled. A
+database error prints its type and SQLSTATE only, never its text. Exit codes: 0 done · 1 refused or
+failed · 2 invalid arguments.
+
+**The database names its environment** (M10 PR 5): the owner engine reads the database's marker on
+connect and refuses, before any statement, a database marked for another environment than
 `VECTAPILOT_ENVIRONMENT` (`db.create_command_engine`).
 """
 
@@ -55,19 +74,46 @@ from uuid import UUID
 
 from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection
 
 from vectapilot_api.auth.origins import Origin
 from vectapilot_api.auth.store import DISPLAY_NAME_MAX, MAX_LINK_LIFETIME_S, StaffRole
-from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
+from vectapilot_api.config import (
+    LOCAL_ENVIRONMENTS,
+    OWNER_COMMAND_ENVIRONMENTS,
+    Environment,
+    MigrationSettings,
+)
 from vectapilot_api.db import (
     DeploymentMismatch,
     InvalidBusinessId,
-    business_transaction,
     create_command_engine,
     parse_business_id,
 )
+from vectapilot_api.deploy.envtemplate import (
+    STAFF_PUBLIC_ORIGIN,
+    TemplateError,
+    committed_template,
+    parse_template,
+    template_path,
+)
 from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.llm_cli import GitError, GitInfo, read_git
+from vectapilot_api.owner.audit import (
+    ACTOR_INVALID,
+    ACTOR_REQUIRED,
+    AuditCommand,
+    AuditUnwritten,
+    Done,
+    OwnerActorSettings,
+    RecordRefusal,
+    Refused,
+    audited,
+    error_name,
+    invalid_fields,
+    record_refusal_now,
+    transactions,
+)
 from vectapilot_api.staff.export import (
     DATASET_DIR,
     Candidates,
@@ -84,8 +130,22 @@ from vectapilot_api.staff.owner import IssuedLink, add_member, disable_member, i
 from vectapilot_api.staff.purge import PurgeRefused, purge_expired_handoffs
 from vectapilot_api.tools.config import SingleLine
 
-STAFF_CLI_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
-"""Where the command runs until M10 decides production staff onboarding (D4 (a))."""
+STAFF_DATA_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""Where `export-candidates` and `purge-handoffs` run (M10 PR 8, D11 (a), R11; the purge on a
+deployed stack is PR 11's, D13). `add`, `issue-link` and `disable` run on every environment of
+`config.OWNER_COMMAND_ENVIRONMENTS`."""
+DATA_COMMANDS: Final[dict[str, str]] = {
+    "export-candidates": (
+        "export-candidates runs only in local, test and ci: a deployed stack's texts may hold"
+        " real personal data (R11), which the export would pull toward the repository"
+    ),
+    "purge-handoffs": (
+        "purge-handoffs runs only in local, test and ci until the scheduled purge (M10 PR 11, D13)"
+    ),
+}
+"""The two data commands and their refusal on a deployed environment (fixed text)."""
+ENVIRONMENT_REFUSED: Final = "set VECTAPILOT_ENVIRONMENT to local, test, ci, staging or production"
+HTTPS: Final = "https://"
 LOGIN_PATH: Final = "/staff/login"
 """The dashboard's login page (PR 5), served by the API under D2 (a)."""
 SAMPLE_CORPUS: Final = Path("data", "sample")
@@ -94,11 +154,10 @@ SAMPLE_CORPUS: Final = Path("data", "sample")
 _DISPLAY_NAME: Final = TypeAdapter(Annotated[SingleLine, Field(max_length=DISPLAY_NAME_MAX)])
 
 
-class StaffCliSettings(VectaPilotSettings):
-    """What the command reads besides the owner URL: the environment (required), the API's public
-    origin (for the link) and the link's lifetime."""
+class StaffCliSettings(OwnerActorSettings):
+    """What the command reads besides the owner URL: the environment (required), the actor, the
+    API's public origin (for the link) and the link's lifetime."""
 
-    environment: Environment
     public_origin: Origin | None = None
     staff_link_lifetime_seconds: int = Field(default=900, gt=0, le=MAX_LINK_LIFETIME_S)
     corpus_dir: Path | None = None
@@ -141,37 +200,82 @@ Command = Add | IssueLink | Disable | ExportCandidates | PurgeHandoffs
 Outcome = UUID | IssuedLink | bool | Candidates | int | None
 """`add`: the new id · `issue-link`: the link, or None (no enabled member) · `disable`: whether
 one was disabled now · `export-candidates`: the rows read · `purge-handoffs`: how many changed."""
+AUDIT_COMMANDS: Final[dict[str, AuditCommand]] = {
+    "add": "staff-add",
+    "issue-link": "staff-issue-link",
+    "disable": "staff-disable",
+    "export-candidates": "staff-export-candidates",
+    "purge-handoffs": "staff-purge-handoffs",
+}
+"""Each subcommand's `owner_audit.command`."""
 
 
-async def run_with_owner(url: str, command: Command, environment: Environment) -> Outcome:
-    """`command` in one owner transaction of its business (committed on success), on an engine
-    that refuses a database marked for another environment (M10 PR 5)."""
+def audit_command(command: Command) -> AuditCommand:
+    if isinstance(command, Add):
+        return AUDIT_COMMANDS["add"]
+    if isinstance(command, IssueLink):
+        return AUDIT_COMMANDS["issue-link"]
+    if isinstance(command, ExportCandidates):
+        return AUDIT_COMMANDS["export-candidates"]
+    if isinstance(command, PurgeHandoffs):
+        return AUDIT_COMMANDS["purge-handoffs"]
+    return AUDIT_COMMANDS["disable"]
+
+
+async def run_command(
+    connection: AsyncConnection, command: Command
+) -> Done[Outcome] | Refused[Outcome]:
+    """`command`'s statements on `connection`, inside its business's transaction: `Done` with
+    what to count (never a name, id, token or hash), or `Refused` when the database said no."""
+    business_id = command.business_id
+    if isinstance(command, Add):
+        staff_id = await add_member(connection, business_id, command.display_name, command.role)
+        return Done(staff_id, {"members": 1})
+    if isinstance(command, IssueLink):
+        link = await issue_link(
+            connection, business_id, command.staff_id, lifetime_s=command.lifetime_s
+        )
+        return Refused(None) if link is None else Done(link, {"links": 1})
+    if isinstance(command, ExportCandidates):
+        found = await read_candidates(connection, business_id)
+        return Done(found, {"handoffs": len(found.handoffs), "decisions": len(found.decisions)})
+    if isinstance(command, PurgeHandoffs):
+        purged = await purge_expired_handoffs(connection, business_id)
+        return Done(purged, {"handoffs": purged})
+    disabled = await disable_member(connection, business_id, command.staff_id)
+    return Done(True, {"members": 1}) if disabled else Refused(False)
+
+
+async def run_with_owner(
+    url: str, command: Command, environment: Environment, *, actor: str
+) -> Outcome:
+    """`command` in one owner transaction of its business (committed on success), audited
+    (`owner.audit.audited`), on an engine that checks the URL's transport and refuses a database
+    marked for another environment (M10 PR 5, PR 6)."""
     engine = create_command_engine(url, environment=environment)
+
+    async def body(connection: AsyncConnection) -> Done[Outcome] | Refused[Outcome]:
+        return await run_command(connection, command)
+
     try:
-        async with business_transaction(engine, command.business_id) as connection:
-            if isinstance(command, Add):
-                return await add_member(
-                    connection, command.business_id, command.display_name, command.role
-                )
-            if isinstance(command, IssueLink):
-                return await issue_link(
-                    connection, command.business_id, command.staff_id, lifetime_s=command.lifetime_s
-                )
-            if isinstance(command, ExportCandidates):
-                return await read_candidates(connection, command.business_id)
-            if isinstance(command, PurgeHandoffs):
-                return await purge_expired_handoffs(connection, command.business_id)
-            return await disable_member(connection, command.business_id, command.staff_id)
+        return await audited(
+            transactions(engine),
+            business_id=command.business_id,
+            command=audit_command(command),
+            actor=actor,
+            body=body,
+            refusals=(PurgeRefused,),  # its own guard: audited as refused
+        )
     finally:
         await engine.dispose()
 
 
-Run = Callable[[str, Command, Environment], Outcome]
-"""(the owner's URL, the command, the command's own environment) -> its outcome."""
+Run = Callable[[str, Command, Environment, str], Outcome]
+"""(the owner's URL, the command, the command's own environment, the actor) -> its outcome."""
 
 
-def run_owner(url: str, command: Command, environment: Environment) -> Outcome:
-    return asyncio.run(run_with_owner(url, command, environment))
+def run_owner(url: str, command: Command, environment: Environment, actor: str) -> Outcome:
+    return asyncio.run(run_with_owner(url, command, environment, actor=actor))
 
 
 def owner_url() -> str | None:
@@ -191,7 +295,7 @@ def build_parser() -> argparse.ArgumentParser:
         prog="python -m vectapilot_api.staff",
         description=(
             "Staff members, one-time login links, eval candidates and the hand-off purge"
-            " (M8; owner; local, test and ci)."
+            " (M8, M10; owner; audited; export and purge in local, test and ci only)."
         ),
     )
     commands = parser.add_subparsers(dest="command", required=True)
@@ -228,7 +332,9 @@ def main(
     settings: Callable[[], StaffCliSettings] = StaffCliSettings,
     url: Callable[[], str | None] = owner_url,
     run: Run = run_owner,
+    refusal: RecordRefusal = record_refusal_now,
     git: Callable[[], GitInfo] = read_git,
+    template: Callable[[str], bytes | None] = committed_template,
     clock: Callable[[], datetime] = _now,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -245,19 +351,28 @@ def main(
     try:
         cli_settings = settings()
     except ValidationError as error:
-        if any(e["loc"][:1] == ("environment",) for e in error.errors()):
-            return refuse("set VECTAPILOT_ENVIRONMENT to local, test or ci")
+        fields = invalid_fields(error)
+        if "environment" in fields:
+            return refuse(ENVIRONMENT_REFUSED)
+        if "owner_actor" in fields:
+            return refuse(ACTOR_INVALID)
         return refuse(
             "VECTAPILOT_PUBLIC_ORIGIN or VECTAPILOT_STAFF_LINK_LIFETIME_SECONDS is not valid"
         )
-    if cli_settings.environment not in STAFF_CLI_ENVIRONMENTS:
-        return refuse("staff commands run only in local, test and ci (production login is M10's)")
+    environment = cli_settings.environment
+    if environment not in OWNER_COMMAND_ENVIRONMENTS:  # pragma: no cover (Environment's values)
+        return refuse(ENVIRONMENT_REFUSED)
     try:
         business_id = parse_business_id(arguments.business)
     except InvalidBusinessId:
         return refuse("--business is not a valid business id")
+    actor = cli_settings.actor()
+    if actor is None:
+        return refuse(ACTOR_REQUIRED)
+    if action in DATA_COMMANDS and environment not in STAFF_DATA_ENVIRONMENTS:
+        return _refused_here(action, business_id, environment, actor, url, refusal, refuse)
     if action == "export-candidates":
-        return _export(business_id, cli_settings, url, run, git, clock, stdout, refuse)
+        return _export(business_id, cli_settings, actor, url, run, git, clock, stdout, refuse)
     command: Command
     if action == "purge-handoffs":
         command = PurgeHandoffs(business_id)
@@ -276,6 +391,10 @@ def main(
             command = Disable(business_id, staff_id)
         elif cli_settings.public_origin is None:
             return refuse("VECTAPILOT_PUBLIC_ORIGIN is not set: the link names the API's origin")
+        elif environment not in LOCAL_ENVIRONMENTS and (
+            problem := origin_refusal(environment, cli_settings.public_origin, template)
+        ):
+            return refuse(problem)
         else:
             command = IssueLink(
                 business_id,
@@ -287,26 +406,76 @@ def main(
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     try:
-        outcome = run(owner, command, cli_settings.environment)
+        outcome = run(owner, command, environment, actor)
     except PurgeRefused:
         return refuse("the purge ran outside its business's transaction")
     except DeploymentMismatch as mismatch:
         return refuse(str(mismatch))
+    except AuditUnwritten as unwritten:
+        print(f"staff {action} failed, nothing changed: {unwritten}", file=stderr)
+        return 1
     except (SQLAlchemyError, OSError) as error:
-        print(f"staff {action} failed, nothing changed: {failed(error)}", file=stderr)
+        print(f"staff {action} failed, nothing changed: {error_name(error)}", file=stderr)
         return 1
     return _report(command, outcome, stdout, refuse)
 
 
-def failed(error: Exception) -> str:
-    """A database error's type and SQLSTATE only, never its text (a row's values could be in it)."""
-    state = getattr(getattr(error, "orig", None), "sqlstate", None)
-    return type(error).__name__ + (f" (SQLSTATE {state})" if state else "")
+def origin_refusal(
+    environment: Environment, origin: str, template: Callable[[str], bytes | None]
+) -> str | None:
+    """Why `issue-link` may not name `origin` on a deployed environment, or None (zara's PR 8
+    review, S6): the environment's committed template must set `VECTAPILOT_STAFF_PUBLIC_ORIGIN`
+    to an https origin, and the shell's `VECTAPILOT_PUBLIC_ORIGIN` must equal it, so a typo or a
+    stale shell can never send a member a link to another host. No template sets it yet (PR 14
+    writes it), so this refuses on every deployed environment until then."""
+    where = str(template_path(environment))
+    data = template(environment)
+    if data is None:
+        return f"no committed {where} at HEAD: a deployed link's origin comes from its template"
+    try:
+        committed = parse_template(data, environment=environment).values.get(STAFF_PUBLIC_ORIGIN)
+    except TemplateError as error:
+        return str(error)
+    if committed is None:
+        return (
+            f"{where} sets no {STAFF_PUBLIC_ORIGIN} yet (PR 14 writes it): no login link on this"
+            " environment until then"
+        )
+    if not committed.startswith(HTTPS):
+        return f"{where}'s {STAFF_PUBLIC_ORIGIN} must be an https origin"
+    if origin != committed:
+        return f"VECTAPILOT_PUBLIC_ORIGIN differs from {where}'s {STAFF_PUBLIC_ORIGIN}"
+    return None
+
+
+def _refused_here(
+    action: str,
+    business_id: BusinessId,
+    environment: Environment,
+    actor: str,
+    url: Callable[[], str | None],
+    refusal: RecordRefusal,
+    refuse: Callable[[str], int],
+) -> int:
+    """A data command on a deployed environment: refused, and audited as refused when the owner
+    URL names a database this environment may write (its transport and marker checked first)."""
+    message = DATA_COMMANDS[action]
+    owner = url()
+    if owner is None:
+        return refuse(f"{message}; not audited: VECTAPILOT_MIGRATION_DATABASE_URL is not set")
+    try:
+        refusal(owner, environment, business_id, AUDIT_COMMANDS[action], actor)
+    except DeploymentMismatch as mismatch:
+        return refuse(f"{message}; not audited: {mismatch}")
+    except AuditUnwritten as unwritten:
+        return refuse(f"{message}; and {unwritten}")
+    return refuse(f"{message} (owner_audit row written)")
 
 
 def _export(
     business_id: BusinessId,
     cli_settings: StaffCliSettings,
+    actor: str,
     url: Callable[[], str | None],
     run: Run,
     git: Callable[[], GitInfo],
@@ -334,11 +503,13 @@ def _export(
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     try:
-        candidates = run(owner, ExportCandidates(business_id), cli_settings.environment)
+        candidates = run(owner, ExportCandidates(business_id), cli_settings.environment, actor)
     except DeploymentMismatch as mismatch:
         return refuse(str(mismatch))
+    except AuditUnwritten as unwritten:
+        return refuse(f"the database could not be read, nothing written: {unwritten}")
     except (SQLAlchemyError, OSError) as error:
-        return refuse(f"the database could not be read, nothing written: {failed(error)}")
+        return refuse(f"the database could not be read, nothing written: {error_name(error)}")
     if not isinstance(candidates, Candidates):  # pragma: no cover (run's contract)
         raise TypeError("the export read returned no candidates")
     exported_at = clock()

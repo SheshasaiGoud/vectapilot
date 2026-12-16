@@ -38,6 +38,7 @@ from sqlalchemy.pool import ConnectionPoolEntry, NullPool, PoolResetState
 
 from tests.canary import checks
 from tests.canary.catalog import (
+    all_business_tables,
     business_tables,
     load_foreign_keys,
     load_key_indexes,
@@ -1160,7 +1161,7 @@ async def test_red_proof_a_foreign_key_on_the_action_id_alone_is_caught(
             " FOREIGN KEY (action_id) REFERENCES pending_actions (id)"
         )
         problems = checks.foreign_key_problems(
-            await load_foreign_keys(connection), await business_tables(connection)
+            await load_foreign_keys(connection), await all_business_tables(connection)
         )
 
     assert len(problems) == 1 and "canary_probe_fk" in problems[0], problems
@@ -1173,7 +1174,7 @@ async def test_every_business_table_has_rls_enabled_and_forced(owner_engine: Asy
 
 async def test_every_policy_is_exactly_the_business_policy(owner_engine: AsyncEngine) -> None:
     async with owner_engine.connect() as connection:
-        tables = await business_tables(connection)
+        tables = await all_business_tables(connection)  # owner-only tables too (M10 PR 8)
         assert checks.policy_problems(tables, await load_policies(connection)) == []
 
 
@@ -1204,7 +1205,7 @@ async def test_foreign_keys_into_business_tables_keep_the_business(
 ) -> None:
     async with owner_engine.connect() as connection:
         keys = await load_foreign_keys(connection)
-        assert checks.foreign_key_problems(keys, await business_tables(connection)) == []
+        assert checks.foreign_key_problems(keys, await all_business_tables(connection)) == []
 
 
 async def test_the_suite_runs_as_an_app_role_that_cannot_skip_rls(
@@ -1724,9 +1725,10 @@ async def plant_expired(owner: AsyncEngine, me: Planted) -> None:
 
 async def rows_as_the_owner(connection: AsyncConnection, me: Planted) -> dict[str, str]:
     """Each business table's rows of `me`, read with the business clause on a connection that
-    skips RLS and the expiry policy (the owner's), every row as JSON, sorted."""
+    skips RLS and the expiry policy (the owner's), every row as JSON, sorted. Every business
+    table, owner-only ones included (M10 PR 8, zara's review N5)."""
     outputs: dict[str, str] = {}
-    for table in await business_tables(connection):
+    for table in await all_business_tables(connection):
         result = await connection.execute(
             text(f"SELECT row_to_json(t)::text FROM {table} AS t WHERE business_id = :b"),  # noqa: S608
             {"b": me.business_id},
@@ -2333,7 +2335,7 @@ async def test_red_proof_an_open_extra_policy(owner_engine: AsyncEngine) -> None
     async with rolled_back(owner_engine) as connection:
         await connection.exec_driver_sql("CREATE POLICY canary_probe_open ON chunks USING (true)")
         problems = checks.policy_problems(
-            await business_tables(connection), await load_policies(connection)
+            await all_business_tables(connection), await load_policies(connection)
         )
 
     assert len(problems) == 1 and "canary_probe_open" in problems[0], problems
