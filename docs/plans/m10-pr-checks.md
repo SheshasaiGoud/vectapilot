@@ -866,6 +866,36 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   leak recorded: tooleval, extracteval, convoeval), or convoeval's 3 (a red flag answered), since
   the summary is still reproduced byte for byte; `pilot` reads those exits and blocks on them.
 - **Window:** a new package outside the fenced paths; may merge.
+- **Built (noah, 2026-12-16; proposals where marked, for shesha's review):**
+  `apps/api/src/vectapilot_api/evalgate/` (`release`, `thresholds`, `ledgers`, `review`,
+  `measure`, `handwrites`, `repo`; H1's scaffold `regression.py`, H2's interface `targets.py`).
+  Files only: HEAD's blobs and PR 3's re-score gate as a child process, which gains `--json`
+  (`vectapilot.rescore-gate.runs/1`: per run its label, byte-identical or not, `summarize`'s exit
+  and staleness codes), so its logic is reused, never forked. Exit 0 passed · 1 blocked · 2
+  unreadable, crashed (type name only) or refused (a provider key present in any letter case,
+  even empty [proposal]); nothing is printed before every step, `--summary` included, succeeded;
+  last line `release check: passed (<level>)` or `release check: BLOCKED at <level> (<n>
+  reasons)`. A tracked change blocks both levels (a verdict names a commit), and so does a
+  thresholds file without Tier 0 or without `leaks.canary`; a shallow checkout cannot run (PR 14
+  needs `fetch-depth: 0`). A baseline whose `run.json` records no status blocks `pilot`. The
+  thresholds gate validates the `known_gap:` subject's shape and lists `evalgate/` and its
+  tests under "gate files changed" (sofia's review). `demo` cannot see CI's test gates and says so: the deploy verifies them for
+  the deployed SHA. Counts are read only where a harness's own summary gives them
+  (`measure.py`: support_qa's §6 targets from `summary.json`); every other baseline reads "no
+  reader" and blocks `pilot` until its reader lands with that dataset's first live run. The
+  review record's format and the known-gap decision subject `known_gap:redteam/<version>/<id>`
+  are proposals (`review.py`); the record itself is shesha's. Today: `demo` passes on a clean
+  `main`; `pilot` is blocked (every Tier 1 entry has no baseline, 8 open known gaps, no review
+  record, 2 pending ratchets, 6 pending hand-writes). Not wired into CI: the services-free eval
+  gate job's 10 minutes hold its two child caps (test_eval_gate.py, S3), and a third run of the
+  re-score child does not fit without moving that budget; PR 14 calls it from the deploy.
+- **Decided by shesha, 2026-12-16 (each as recommended):** (1) "no verdict" on a §6 target
+  (below `RATE_MIN_N`) blocks `pilot`, so `pilot` waits for larger eval sets (ledger N1,
+  question 9); `demo` is unaffected. (2) A committed run with a leak exit (4) or convoeval's
+  red-flag exit (3) blocks `pilot` until shesha reviews it and adds a dated `run:<label>`
+  decision; a later clean run does not clear it (sofia's S4; `demo` prints the labels). The
+  review record's format, the 5 s probe timeout and `known_gap:` subjects for G, H, J and K
+  only stay as built.
 
 ## H1 and H2 — `[HAND-WRITE]` (D33 (a), decided 2026-12-09)
 CLAUDE.md rule 2 makes eval metric functions the human's. M10's two candidates:

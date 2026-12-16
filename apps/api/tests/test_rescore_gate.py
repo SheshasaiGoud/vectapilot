@@ -28,6 +28,7 @@ import pytest
 from scripts.rescore_gate import (
     HARNESSES,
     HOLDS,
+    JSON_SCHEMA,
     LEDGERS,
     REPORTS,
     RUN_FIELDS,
@@ -1018,6 +1019,45 @@ def test_positive_control_a_committed_live_run_holds_and_nothing_changes(
     assert "::notice" not in done.stdout and done.stderr == ""
     assert status(repo) == before  # no copy left behind, nothing written in the run folder
     assert "| support_qa/v0.1/" in summary.read_text() and "Problems: 0" in summary.read_text()
+
+
+def test_json_holds_each_runs_label_exit_and_staleness(repo: Path, tmp_path: Path) -> None:
+    """M10 PR 4: `--json` for the release check, the same outcome as the lines: labels, codes and
+    counts, never a problem's text."""
+    out = tmp_path / "rescore.json"
+    done = run_gate(repo, "--json", str(out))
+    assert done.returncode == 0, done.stderr
+    assert json.loads(out.read_text()) == {
+        "schema": JSON_SCHEMA,
+        "commit": git(repo, "rev-parse", "HEAD"),
+        "holds": True,
+        "problems": 0,
+        "runs": [
+            {
+                "label": f"support_qa/v0.1/{STAMP}-live-dev",
+                "identical": True,
+                "summarize_exit": 0,
+                "stale": [],
+            }
+        ],
+        "not_rescored": [],
+        "ledgers": [],
+    }
+    first_line_replace(repo / RUN_DIR / "summary.md", "|", "!")  # a changed committed summary
+    commit_all(repo, "edit the summary")
+    done = run_gate(repo, "--json", str(out))
+    refused = json.loads(out.read_text())
+    assert done.returncode == 1 and refused["holds"] is False and refused["problems"] == 1
+    assert refused["runs"][0]["identical"] is False and refused["runs"][0]["summarize_exit"] == 0
+
+
+def test_json_is_removed_first_and_not_written_when_the_gate_cannot_run(
+    repo: Path, tmp_path: Path
+) -> None:
+    out = tmp_path / "rescore.json"
+    out.write_text('{"holds": true}')  # an older pass must never survive
+    done = run_gate(repo, "--json", str(out), base="no-such-commit")
+    assert done.returncode == 2 and not out.exists()
 
 
 def test_the_output_names_no_text_from_the_run(repo: Path, tmp_path: Path) -> None:
