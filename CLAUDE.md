@@ -64,12 +64,10 @@ Feature branch → pull request → CI (`api (lint, types, tests)`, `api image (
 `web (lint, build)` and `mcp (lint, types, tests)`, required since 2026-11-11) must pass → the human reviews and merges. `main` is branch-protected; never push to it directly.
 `[HAND-WRITE]` work happens on the human's own branch and PR.
 Since 2026-12-09 `api (lint, types, tests)` is a final job over `api (lint, types)`, 4 test
-shards (`api tests (shard k)`, ADR 0022) and, since M10 PR 2, `api eval gate (thresholds,
-datasets)`: it fails unless all succeeded and the eval gate's verdict is its own commit's and
-holds (since M10 PR 3 the eval gate also re-scores every committed live run byte for byte and
-posts a non-blocking "live eval needed (shesha)" notice for stale baselines), then runs the
-shard gate, the canary, red-team and parity gates, the thresholds ratchets and the coverage gate
-on their combined reports.
+shards (`api tests (shard k)`, ADR 0022) and `api eval gate (thresholds, datasets)` (M10 PR 2–3;
+its "live eval needed (shesha)" notice for stale baselines never blocks): it fails unless all
+succeeded and the eval gate's verdict is its own commit's and holds, then runs the shard gate,
+the canary, red-team and parity gates, the thresholds ratchets and coverage on combined reports.
 Automatic CI fixes are **disabled** (the human's choice): when CI fails, read the log, explain the
 cause, and propose the fix.
 
@@ -82,24 +80,16 @@ From the repository root (`make` lists everything):
 - `make check` — lint + types + thresholds-check + tests under coverage, as CI · `make test-integration` — tests against the real stack
 - `VECTAPILOT_TEST_SHARD=k/N uv run pytest` (in `apps/api/`) runs one of N shards, as CI's 4
   `api tests` jobs do (`tests/sharding.py`; unset runs every test)
-- `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1: validate `evals/thresholds.json`
-  (fractions and counts only, a source on every entry, tier 1 `no_baseline` until a ledgered,
-  frozen live test run; §6's hard values fixed in the script) and refuse a loosening of it or of
-  the gate constants (read as literals, never imported), or a re-freeze, un-freeze or removal of a
-  dataset version frozen at the base (shesha, 2026-12-11), against the base (default `main`) without
-  a dated decision by shesha added in the same change (`scripts/thresholds_gate.py`, run by
-  `scripts/eval_gate.py`, which also checks each dataset version's stage against its
-  `freeze.json`, since M10 PR 3 re-scores every committed live run byte for byte
-  (`scripts/rescore_gate.py`, a second child; a non-blocking "live eval needed (shesha)" notice
-  for stale baselines), and writes its verdict into the git-ignored
-  `evals/reports/tmp/eval-gate/`; exit 0 holds · 1 refused · 2 cannot run). Git only, no services; part of `make check`. In CI the
-  loosening check runs in the services-free `api eval gate (thresholds, datasets)` job beside the
-  shards (M10 PR 2: `scripts/eval_gate.py run`, the thresholds gate as a child process; a PR's
-  base is the merge commit's parent 1 and must be `main`), which also checks each dataset
-  version's stage against its `freeze.json` and uploads a verdict that `api (lint, types, tests)`
-  verifies for its own commit; the ratchets run in `api (lint, types, tests)` on the canary and
-  red-team gates' lines. Each step requires its exact final line (`eval gate: holds`, `eval gate:
-  verdict holds for <sha>`, `thresholds gate: holds`)
+- `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1–3, git only, no services, part of
+  `make check`: `scripts/eval_gate.py` validates `evals/thresholds.json` (fractions and counts, a
+  source on every entry, Tier 1 `no_baseline` until a ledgered, frozen live test run) and refuses,
+  against the base (default `main`), a loosening of it or of the gate constants, or a re-freeze,
+  un-freeze or removal of a frozen dataset version, without a dated decision by shesha in the same
+  change (`scripts/thresholds_gate.py`); it also checks each dataset's stage against its
+  `freeze.json` and re-scores every committed live run byte for byte (`scripts/rescore_gate.py`).
+  Verdict in the git-ignored `evals/reports/tmp/eval-gate/`; exit 0 holds · 1 refused · 2 cannot
+  run. CI runs it as `api eval gate (thresholds, datasets)`; each step requires its exact final
+  line (`eval gate: holds`, `eval gate: verdict holds for <sha>`, `thresholds gate: holds`)
 - `make coverage` — tests under coverage, then the gateway gate (combined and branch-only ≥ 95 %, ADR 0006)
 - `make tool-check` · `make tool-dry-run` — M5 tool-call eval (`python -m vectapilot_api.tooleval
   check|report|freeze|run|summarize|label-sheet`; `run --live` is shesha's alone)
@@ -109,18 +99,19 @@ From the repository root (`make` lists everything):
   `summary.md`: never `documents/`, `gold.jsonl`, `values.jsonl` or the full `report`
 - `python -m vectapilot_api.staff add|issue-link|disable|export-candidates|purge-handoffs` — M8
   owner CLI for staff members, one-time login links, eval candidates (into the git-ignored
-  `evals/reports/tmp/`) and the hand-off purge (owner role; local, test and ci only until M10)
+  `evals/reports/tmp/`) and the hand-off purge (owner role). Since M10 PR 8 `add|issue-link|disable`
+  run on every environment with an `owner_audit` row (`issue-link` is refused on staging until
+  PR 14 commits the staff origin); `export-candidates` and `purge-handoffs` stay local, test and ci
 - `python -m vectapilot_api.trace purge --business <id> [--dry-run]` — M9 owner purge of expired
   spans, calls, drops, turns and ratings (owner role; local, test and ci only; by hand, weekly;
   never `tool_audit`; never across an open M11 window)
 - `python -m vectapilot_api.opsreport report --business <id> --since <ISO 8601 with offset>
-  [--until …] [--join FILE [--tags-out RUN_DIR]]` — M9 latency and cost report for one business,
-  window `[since, until)`, read as the app role under RLS in one snapshot (an owner URL is
-  refused); `summary.md` + `summary.json` into the git-ignored `evals/reports/tmp/opsreport/`;
-  30 s per statement, 300 s per read, 50,000 rows per table (proposals, not measurements);
-  `--join` a convoeval run's `trace-join.jsonl` adds latency per design tag, `--tags-out` its run
-  folder also writes the ids-free `tag-latency.md|json` there (kenji 5: before the weekly span
-  purge; `run`/`summarize` print the command); exit 0 written · 1 refused · 2 bad args
+  [--until …] [--join FILE [--tags-out RUN_DIR]]` — M9 latency and cost report for one business
+  over `[since, until)`, as the app role under RLS in one snapshot (an owner URL is refused), into
+  the git-ignored `evals/reports/tmp/opsreport/` (statement, read and row limits are proposals);
+  `--join` a convoeval run's `trace-join.jsonl` adds latency per design tag, `--tags-out` writes
+  the ids-free `tag-latency.md|json` into that run folder (before the weekly span purge); exit 0
+  written · 1 refused · 2 bad args
 - `make convo-check` · `make convo-dry-run` — M9 conversation scenarios (`python -m
   vectapilot_api.convoeval check|report|freeze|run|summarize`); dataset
   `evals/datasets/conversations/v0.1/` (draft until shesha reviews and freezes it, D23 (a)); the
@@ -152,11 +143,27 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   eval v0 tools (ADR 0012), no model or network; `freeze` writes files, once per dataset version
 - `VECTAPILOT_ENVIRONMENT=local uv run python -m vectapilot_api.tools sandbox reset --business <id>` —
   reseed one business's M5 sandbox (owner role; local, test, ci and staging, never production (M10
-  D11); refuses a database marked for another environment; never touches `tool_audit`)
+  D11); refuses a database marked for another environment; never touches `tool_audit`; an
+  `owner_audit` row each since M10 PR 8)
 - `uv run python -m vectapilot_api.evalrun run|ingest|summarize|label-sheet` — the eval harness
   (ADR 0013; runbook `docs/learning/m2-eval-run.md`). `run --split dev|test` is a dry run unless
   `--live --max-usd X` (≤ $1.00, typed again at a terminal): shesha's alone, agents never pass `--live`.
   Test is live-only, frozen dataset only, once per config (ledger). `ingest` is dry only
+- `uv run python -m vectapilot_api.evalgate release --level demo|pilot [--summary FILE]` — M10 PR 4
+  release check from HEAD's files only (full history, no tracked change, refuses if a provider key
+  is set); last line `release check: passed (<level>)` or `… BLOCKED at <level> (<n> reasons)`;
+  exit 0 passed · 1 blocked · 2 unreadable or refused. Not in CI; PR 14's deploy calls it
+- `uv run python -m vectapilot_api.owner business register --business <id> [--corpus-dir DIR]` —
+  M10 PR 8: register a configured, `"synthetic": true` business as the owner, insert only and
+  idempotent, one `owner_audit` row (`VECTAPILOT_OWNER_ACTOR` required on staging and production);
+  exit 0 registered or already · 1 refused or failed · 2 bad arguments
+- `uv run python -m vectapilot_api.kb ingest|reindex --business <id> [--max-usd X]` (ingest also
+  `--source`, `--corpus-dir`) — M10 PR 8 knowledge-base commands as the app role under RLS, the
+  embedder from HEAD's `deploy/env/<environment>.env`; on a deployed environment only files
+  byte-identical to HEAD; a paid template needs `--max-usd` (shesha's alone); exit 0 · 1 · 2
+- `uv run python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` —
+  M10 PR 7 read-only owner check of a target database before migrating (the release task, the
+  restore drill); exit 0 no miss · 1 a miss, refused or failed · 2 bad arguments
 
 Team site (run inside `apps/web/`):
 - `npm run dev` — local dev server at http://localhost:3000
@@ -173,7 +180,7 @@ Team site (run inside `apps/web/`):
 apps/api/            FastAPI service (uv project): config, JSON logging, /healthz, /readyz,
                      Alembic migrations, Dockerfile, LLM gateway, measurement CLI,
                      eval tools (`evalset`) and harness (`evalrun`)
-apps/web/            Next.js — team site now; customer widget + staff dashboard later
+apps/web/            Next.js — team site, customer widget and staff dashboard (static builds)
 docs/adr/            architecture decision records
 docs/learning/       guides for [HAND-WRITE] tasks
 docs/plans/          per-PR acceptance checks for the current milestone
@@ -185,6 +192,7 @@ evals/               datasets (synthetic: gateway_smoke, support_qa = eval v0); 
                      evals/reports/support_qa/test-runs.jsonl); dry runs in git-ignored evals/reports/tmp/
 .github/workflows/   ci.yml (lint, types, tests, image build) · deploy-site.yml (GitHub Pages)
 infra/               compose.yaml — the local stack
+deploy/env/          committed per-environment templates (allowlisted non-secret names; M10 PR 8)
 packages/mcp_server/ M5 MCP server: its own uv project and lock (the `mcp` SDK stays out of the API)
 Makefile             developer commands
 ```
@@ -211,7 +219,7 @@ Planned: `scripts/`.
 - [ADR 0018](docs/adr/0018-guardrails.md) — guardrails (accepted 2026-11-16, reviewed by zara-safety, noah-evals, diego-backend and leo-agents, D1–D8 decided as recommended): a red-flag screen first that needs neither Redis, the budget nor the model; guards that only tighten and fail closed into a hand-off; one shared text fold and term matcher over per-business-type term files that can only tighten; standard-library PII masking before any provider; Redis limits and budgets with business-scoped keys; guards at the routes and `create_app`, never inside a measured service; a frozen synthetic red-team suite gated in CI
 - [ADR 0019](docs/adr/0019-sessions-staff-access-and-ui-hosting.md) — sessions, staff access and UI hosting (accepted 2026-11-24, D1–D15 decided as recommended): server-side sessions in Postgres under RLS replace the client-asserted `X-Business-Id` and `customer_ref` on customer routes (the header routes stay a local/test/ci seam); the widget is an iframe served by the API with the session token alone in `sessionStorage`; staff log in with one-time links from an owner CLI; the API serves the static UI builds (no new server or image); MCP stays flag-scoped with nothing to confirm
 - [ADR 0020](docs/adr/0020-observability-and-cost.md) — observability and cost (accepted 2026-12-01, D1–D23 decided as recommended): our own standard-library recorder with metadata-only spans, `llm_calls` and `embedding_calls` rows in Postgres under RLS, written off the request path by a bounded queue that fails open; wrap, never edit a measured service; per-business retention with a manual owner purge; server-side latency and cost per session (embeddings included) in an owner report CLI and an `admin` page without cost; the Redis response cache built and off; no exporter, `traceresponse` or error tracker until M10 (ADR 0021: no tracker in M10, exporter after Q4b, `traceresponse` declined)
-- [ADR 0021](docs/adr/0021-deploy-and-ci-evals.md) — deploy and CI evals (accepted 2026-12-09, D1–D36 decided as recommended, D31's hosting ceiling left to shesha's billing account): a $0 regression gate on the sharded CI (Tier 0 blocks merges, live runs block only the `pilot` release level, `evals/thresholds.json`, never a provider key in GitHub or CI); a `staging` environment that is $0 by construction and a database-side environment marker; one image built by CI, pushed to GHCR and deployed by digest to one staging stack on DigitalOcean in Bangalore (two apps for separate origins); owner commands from shesha's machine with an audit row; agents kept from deploys by deny rules and `main`-only Environments; no tools in production and no model key on a server before M11 (production's first paid boot is shesha's, after Q4c)
+- [ADR 0021](docs/adr/0021-deploy-and-ci-evals.md) — deploy and CI evals (accepted 2026-12-09, D1–D36 decided as recommended, D31's hosting ceiling left to shesha's billing account): a $0 regression gate on the sharded CI (Tier 0 blocks merges, live runs block only the `pilot` release level, `evals/thresholds.json`, never a provider key in GitHub or CI); a `staging` environment that is $0 by construction and a database-side environment marker; one image built by CI, pushed to GHCR and deployed by digest to one staging stack on DigitalOcean in Bangalore (two apps for separate origins); owner commands from shesha's machine with an audit row; agents kept from deploys by deny rules and `main`-only Environments; no tools in production and no model key on a server before M11 (production's first paid boot is shesha's, after Q4c); amended 2026-12-16 with PR 4's, 8's and 9's decisions
 - [ADR 0022](docs/adr/0022-ci-test-shards.md) — CI's API tests as 4 parallel shards (accepted 2026-12-10; M10 plan's PR A, D24 (a), D25 (a)): split by whole file in a pytest hook, no new package; the required `api (lint, types, tests)` check fails unless every shard succeeded, then a shard gate, the existing gates on the merged report and the combined coverage; no automatic retry; public artifacts kept 1 day, uploaded only after green tests
 
 ## Current status
@@ -392,26 +400,29 @@ Planned: `scripts/`.
   runs when D17 (a) allows (shesha's alone; the paid-stack procedure is still to write); the
   note, explain-backs (H1, H2, O3, O4, O9, O10), study PDF, quiz.
 - **M10 (deploy + CI evals) — planned and decided 2026-12-09** (`docs/plans/m10-pr-checks.md`,
-  ADR 0021 accepted; drafted by maya from a sweep of every M10 deferral and sofia-frontend's,
-  noah-evals' and diego-backend's read-only targets; reviewed read-only by zara-safety,
-  leo-agents, noah-evals, sofia-frontend, ananya-rag and kenji-ml, findings applied). D1–D36
-  decided by shesha as recommended, with D31's hosting number left to shesha's billing account:
-  DigitalOcean App Platform, Managed PostgreSQL 18 and Managed Valkey in BLR1 on the plan's
-  conditions (a [to verify] fact that fails returns D1 to shesha); staging only in M10, $0 by
-  construction, running only while shesha uses it; the image on GHCR as a public package; no
-  model key (Anthropic or Voyage) on a server in M10, production's first paid boot is shesha's
-  step in M11 after Q4c; Tier 0 blocks merges, live runs block only `pilot`; dev regressions
-  pooled with per-business counts and safety, dev re-frozen after 4 comparisons; D35's deny rules
-  now, a separate agent token later. Model spend $0 in M10. Q4b and Q4c wait for M11; questions
-  2–4 and 6–9 stay open, and so does question 1's edge part (with Q4b and Q4c, in M11). H1
-  `paired_regression` is shesha's (time-box 2 h) and H2 `target_verdict` Claude's at shesha's
-  request (D33 (a)), both beside PR 4 (Track 1). PR A (`ci/api-shards`, decided 2026-12-09) is
-  in flight and comes first.
-- **M10 remaining, shesha only:** the settings (D35's deny rules, `main`-only GitHub
-  Environments with reviewers, the GHCR package made public, `web e2e` required after two green
-  runs, the agent token later); the separate billing account with its hosting ceiling and
-  alert, and the DigitalOcean team; reading the [to verify] facts on the day; every deploy,
-  rollback and restore; owner commands on staging; the red-team safety-case review (D21); H1,
+  ADR 0021 accepted, amended 2026-12-16; drafted by maya, reviewed read-only by six teammates).
+  D1–D36 decided by shesha as recommended (D31's hosting number is on shesha's billing account):
+  DigitalOcean App Platform, Managed PostgreSQL 18 and Valkey in BLR1 on the plan's conditions;
+  staging only, $0 by construction, running only while shesha uses it; no model key on a server
+  in M10 (production's first paid boot is shesha's, in M11 after Q4c); Tier 0 blocks merges, live
+  runs block only `pilot`. Q4b, Q4c and question 1's edge part wait for M11; 2–4 and 6–9 stay open.
+  Merged 2026-12-10: PR 0 plan (#111), PR A shards (#112, ADR 0022); 2026-12-11: PR 1 thresholds
+  (#113), PR 2 eval gate (#114), PR 5 environments (#115: `staging`, the database marker), PR 3
+  re-score (#116), PR 12 untraced errors (#117); 2026-12-12: PR 13 deploy image (#118); 2026-12-16: PR 7
+  schema preflight (#119), PR 6 hardening (#120: `verify-full`, the API's URL too), PR 4 release
+  check (#121), PR 8 owner ops (#122: `owner_audit`, migration 0015, head; `deploy/env/`), PR 9
+  split origins (#123: `VECTAPILOT_SURFACE`, staff idle timeout, per-client limiter, proxy trust).
+  shesha decided 2026-12-16 (ADR 0021's amendments): "no verdict" and an unreviewed leak exit
+  block `pilot`; deployed KB ingest reads only HEAD's files; dashboard polls never renew the idle
+  window. Still to build: H2 `target_verdict` (Claude's at shesha's request, D33 (a)), PR 10
+  spend controls, PR 11 retention, PR 14 deploy workflow, PR 15 smoke, PR 16 runbook.
+- **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
+  time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings
+  (D35's deny rules, `main`-only GitHub Environments with reviewers, the GHCR package public,
+  `web e2e` and `deploy image (build, contents)` required after two green runs, the agent token
+  later); the billing account with its ceiling and alert, and the DigitalOcean team; the
+  [to verify] facts on the day (the platform's proxy addresses for `FORWARDED_ALLOW_IPS`
+  included); every deploy, rollback and restore; owner commands on staging; PR 17's close-out:
   the note, explain-backs, study PDF, quiz.
 
 ## Environment
