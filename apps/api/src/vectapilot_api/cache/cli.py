@@ -6,7 +6,9 @@ and `UNLINK` in batches (`RedisResponseCache.purge`) on the cache's own Redis
 never a key (a key is a hash of customer text, zara Z10), and works whether or not the business is
 still allowed (a business switched off is purged too). P4's cadence: by hand, weekly while local.
 
-**Refused** (exit 1, before any connection): no cache URL; a cache URL naming the limiter's server
+**Refused** (exit 1, before any connection): no cache URL; outside local, test and ci a cache URL
+that is not D15 (a')'s `rediss://` with a password (M10 PR 6, N5); a cache URL naming the limiter's
+server
 (`VECTAPILOT_REDIS_URL`, when set: the same rule as `create_app`'s URL check); an invalid business
 id. Without `VECTAPILOT_REDIS_URL` that check cannot run: one stderr line says it was skipped
 (zara, PR 7 review 5), and the purge goes on, since it only ever removes keys in the cache's own
@@ -25,8 +27,9 @@ from pydantic import Field, RedisDsn, Secret, ValidationError
 
 from vectapilot_api.cache.config import connect_cache, redis_server
 from vectapilot_api.cache.store import AllowSet, RedisResponseCache
-from vectapilot_api.config import VectaPilotSettings
+from vectapilot_api.config import PLAIN_TRANSPORT_ENVIRONMENTS, Environment, VectaPilotSettings
 from vectapilot_api.db import InvalidBusinessId, parse_business_id
+from vectapilot_api.transport import redis_tls_problem
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -44,6 +47,9 @@ LIMITER_CHECK_SKIPPED: Final = (
 class CacheCliSettings(VectaPilotSettings):
     """What the purge reads: the cache's URL and, to refuse it, the limiter's."""
 
+    environment: Environment = "local"
+    """M10 PR 6 (zara's N5): outside `PLAIN_TRANSPORT_ENVIRONMENTS` the cache URL must be D15
+    (a')'s transport (`transport.redis_tls_problem`), as `create_app` requires of it."""
     cache_redis_url: Secret[RedisDsn] | None = None
     redis_url: Secret[RedisDsn] | None = None
     cache_namespace_version: int = Field(default=1, ge=1, le=10_000)
@@ -96,6 +102,10 @@ def main(
     if cli_settings.cache_redis_url is None:
         return refuse("set VECTAPILOT_CACHE_REDIS_URL (the cache's own Redis)")
     url = str(cli_settings.cache_redis_url.get_secret_value())
+    if cli_settings.environment not in PLAIN_TRANSPORT_ENVIRONMENTS and (
+        problem := redis_tls_problem(url, "cache_redis_url")
+    ):
+        return refuse(problem)  # D15 (a'): fixed text, never the URL (N5)
     if cli_settings.redis_url is None:
         print(LIMITER_CHECK_SKIPPED, file=stderr)
     elif redis_server(url) == redis_server(str(cli_settings.redis_url.get_secret_value())):

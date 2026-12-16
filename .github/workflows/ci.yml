@@ -201,7 +201,10 @@ jobs:
           --health-cmd "pg_isready -U vectapilot"
           --health-interval 5s --health-timeout 5s --health-retries 10
       redis:
-        image: redis:8-alpine
+        # Pinned by digest to infra/compose.yaml's image (M10 PR 6, Q6; the API's
+        # tests/test_compose_images.py keeps them equal): redis:8-alpine's index digest, Redis
+        # 8.12.2, read 2026-12-11 from Docker Hub's tag API and the registry (they agree).
+        image: redis:8-alpine@sha256:7c001f908c1ff6b7cb87fabf75dce17abea4de0f4a4a1e26d94a43a7c2a4ddb2
         ports: ["6379:6379"]
         options: >-
           --health-cmd "redis-cli ping"

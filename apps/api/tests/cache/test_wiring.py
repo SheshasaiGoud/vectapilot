@@ -516,7 +516,9 @@ def use_limiter_redis(monkeypatch: pytest.MonkeyPatch, fake: FakeRedis) -> FakeR
     """`create_app`'s limiter client (`app.state.redis`) is `fake`: unit tests' limiter URL is
     dead, and the `run_id` check asks it (the limits themselves stay on `FakeLimiter`)."""
     monkeypatch.setattr(
-        "vectapilot_api.main.Redis", SimpleNamespace(from_url=lambda url: as_redis(fake))
+        # M10 PR 6: the pool settings arrive as keyword arguments (test_pools.py checks them).
+        "vectapilot_api.main.Redis",
+        SimpleNamespace(from_url=lambda url, **pool: as_redis(fake)),
     )
     return fake
 

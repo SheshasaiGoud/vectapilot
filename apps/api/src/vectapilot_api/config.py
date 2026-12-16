@@ -2,6 +2,7 @@
 
 import logging
 import os
+from dataclasses import dataclass
 from decimal import Decimal
 from pathlib import Path
 from typing import Final, Literal, Self
@@ -15,6 +16,7 @@ from vectapilot_api.embeddings.catalog import EmbeddingsProvider
 from vectapilot_api.gateway.types import OpaqueId, RetryPolicy, Seconds
 from vectapilot_api.retrieval.fusion import RRF_K
 from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
+from vectapilot_api.transport import postgres_tls_problem, redis_pool_problem, redis_tls_problem
 
 Environment = Literal["local", "test", "ci", "staging", "production"]
 """Where the process runs. `staging` and `production`, and any environment added later, are
@@ -39,6 +41,17 @@ MATCHER_REQUIRED_ENVIRONMENTS: Final = frozenset({"production"})
 TOOLS_OFF_ENVIRONMENTS: Final = frozenset({"production"})
 """D34 (a): every business's `tools.json` says `enabled_tools: []` (no tool backend exists for a
 real business); staging runs the sandbox, labelled synthetic."""
+PLAIN_TRANSPORT_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""M10 PR 6 (D15 (a')): where a Postgres URL without TLS and a `redis://` URL are allowed (the
+local stack, the tests and CI, whose servers have no certificates), as long as the database is on
+this machine or the compose stack (zara's N3). An allowlist: every other environment, deployed or
+added later, needs `ssl=verify-full` on every database URL (S3, shesha 2026-12-11) and D15 (a')'s
+`rediss://` (`transport`, `db.require_tls`)."""
+UNLIMITED_ROLE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""M10 PR 6 (D16 (a)): where provisioning leaves the app role without `statement_timeout`,
+`idle_in_transaction_session_timeout` and a `CONNECTION LIMIT`. An allowlist: everywhere else
+provisioning sets them, and only provisioning (never a migration: M9 D19's reason, the harness's
+connections inside M3's window stay untouched)."""
 
 MIN_CANDIDATE_K: Final = 10
 """`rag_candidate_k`'s floor (M3 plan PR 4): PR 5's headroom count reads hit@10 on the fused list,
@@ -140,6 +153,23 @@ DEPLOYED_LIMITS: Final = (
 """D18 (a): the limits and the budget whose defaults are placeholders (M7 PR 5, M8 PR 1, M8
 PR 2's hand-off polls: zara's PR 5 review, S6). A deployed `create_app` refuses each one the
 platform spec does not set explicitly."""
+DEPLOYED_SIZING: Final = ("db_connection_budget", "db_api_instances")
+"""M10 PR 6 (D16 (a)): the two numbers only the platform knows, the plan's connection budget and
+how many API processes share it. Their defaults describe the local stack, so a deployed
+`create_app` refuses each one the platform spec does not set explicitly. The pool settings need
+no such rule: the budget check (`CONNECTION_BUDGET_RULE`) binds them."""
+SIZING_REFUSED: Final = (
+    "{names} must be set explicitly on a deployed environment (D16 (a)): the defaults describe the"
+    " local stack, not the plan's connection budget"
+)
+CONNECTION_BUDGET_RULE: Final = (
+    "db_api_instances x (db_pool_size + db_max_overflow + 1) must be <= db_connection_budget"
+    " (D16 (a): the 1 is the trace writer's own connection)"
+)
+REDIS_BACKSTOP_RULE: Final = (
+    "redis_socket_timeout_seconds and redis_socket_connect_timeout_seconds must be >="
+    " readiness_timeout_seconds (M10 PR 6): they are backstops behind every call's own bound"
+)
 PROVIDER_KEY_ENV_VARS: Final = ("ANTHROPIC_API_KEY", "VOYAGE_API_KEY")
 """The providers' own SDK variables (zara's PR 5 review, S3): on staging neither may exist."""
 STAGING_KEY_SETTING_REFUSED: Final = (
@@ -323,6 +353,45 @@ class Settings(VectaPilotSettings):
     redis_url: Secret[RedisDsn]
     readiness_timeout_seconds: float = Field(default=2.0, gt=0, le=10)
     log_level: Literal["DEBUG", "INFO", "WARNING", "ERROR"] = "INFO"
+
+    # ── Pools and the connection budget (M10 PR 6; D16 (a)) ──
+    # Configuration, not measurements. The pool defaults are the values SQLAlchemy 2.1.4 and
+    # redis-py 8.1.0 used implicitly before (plan, facts), so local, test and ci behave as before;
+    # a deployed stack sizes them under its plan's budget (the platform spec, PR 14).
+    db_pool_size: int = Field(default=5, ge=1, le=100)
+    """`VECTAPILOT_DB_POOL_SIZE`: app-role connections the API's engine keeps per process
+    (SQLAlchemy's `pool_size`)."""
+    db_max_overflow: int = Field(default=10, ge=0, le=100)
+    """`VECTAPILOT_DB_MAX_OVERFLOW`: connections the engine may open past the pool under load,
+    closed again when returned (SQLAlchemy's `max_overflow`)."""
+    db_pool_timeout_seconds: float = Field(default=30.0, gt=0, le=60, allow_inf_nan=False)
+    """`VECTAPILOT_DB_POOL_TIMEOUT_SECONDS`: the longest a checkout waits for a free connection
+    (SQLAlchemy's `pool_timeout`). A safety bound: a session route's whole lookup is bounded
+    sooner by `session_lookup_timeout_seconds`, whose typed 503 answers a full pool (S14)."""
+    db_api_instances: int = Field(default=1, ge=1, le=100)
+    """`VECTAPILOT_DB_API_INSTANCES`: API processes that share the database, across every app of
+    the stack (D7's two apps on one database count as two). Deployed: set explicitly
+    (`DEPLOYED_SIZING`)."""
+    db_connection_budget: int = Field(default=100, ge=1, le=10_000)
+    """`VECTAPILOT_DB_CONNECTION_BUDGET`: the app-role connections all API processes together may
+    hold (`CONNECTION_BUDGET_RULE`, checked at startup). Default 100, Postgres's default
+    `max_connections` (the local stack). Deployed: set explicitly (`DEPLOYED_SIZING`) from the
+    plan's backend connections (22 on a DigitalOcean 1 GiB node, D16 (a), quote) minus what the
+    release task and the owner commands need at the same time."""
+    redis_max_connections: int = Field(default=100, ge=1, le=10_000)
+    """`VECTAPILOT_REDIS_MAX_CONNECTIONS`: the API's Redis pool per process (redis-py 8.1.0's
+    effective default, `max_connections or 100`). Past it a call fails, and every Redis user
+    fails closed (the limits, budgets and session windows)."""
+    redis_socket_timeout_seconds: float = Field(default=10.0, gt=0, le=60, allow_inf_nan=False)
+    """`VECTAPILOT_REDIS_SOCKET_TIMEOUT_SECONDS` [a backstop, not a measurement]: one Redis
+    socket read's or write's limit (none before M10 PR 6). Every call already has its own, shorter
+    bound (`guard_redis_timeout_seconds`, `readiness_timeout_seconds`); this one only ends a hung
+    socket that no caller bounds (`REDIS_BACKSTOP_RULE`)."""
+    redis_socket_connect_timeout_seconds: float = Field(
+        default=10.0, gt=0, le=60, allow_inf_nan=False
+    )
+    """`VECTAPILOT_REDIS_SOCKET_CONNECT_TIMEOUT_SECONDS` [a backstop]: one connect's limit, TLS
+    handshake included (`REDIS_BACKSTOP_RULE`)."""
 
     # ── LLM gateway (ADR 0006) ──
     # The time limits, retries and backoff below are SAFETY BOUNDS, not latency targets: they stop
@@ -767,6 +836,7 @@ class Settings(VectaPilotSettings):
             )
         problems += self._guard_problems()
         problems += self._session_problems()
+        problems += self._pool_problems()
         if problems:
             raise ValueError("; ".join(problems))
         return self
@@ -814,6 +884,26 @@ class Settings(VectaPilotSettings):
                 "handoff_poll_limit_session_per_minute must be <="
                 " handoff_poll_limit_business_per_minute"
             )
+        return problems
+
+    def _pool_problems(self) -> list[str]:
+        """M10 PR 6's rules for pools (D16 (a)), in every environment: the connection budget, the
+        Redis backstops, and no Redis URL that overrides the pool settings. Fixed text."""
+        problems: list[str] = []
+        per_process = self.db_pool_size + self.db_max_overflow + 1  # + the trace writer's one
+        if self.db_api_instances * per_process > self.db_connection_budget:
+            problems.append(CONNECTION_BUDGET_RULE)
+        backstops = (self.redis_socket_timeout_seconds, self.redis_socket_connect_timeout_seconds)
+        if min(backstops) < self.readiness_timeout_seconds:
+            problems.append(REDIS_BACKSTOP_RULE)
+        for setting, secret in (
+            ("redis_url", self.redis_url),
+            ("cache_redis_url", self.cache_redis_url),
+        ):
+            if secret is not None and (
+                problem := redis_pool_problem(str(secret.get_secret_value()), setting)
+            ):
+                problems.append(problem)
         return problems
 
     def _guard_problems(self) -> list[str]:
@@ -979,7 +1069,8 @@ class Settings(VectaPilotSettings):
         """The API server's startup rules for a deployed environment that Settings alone can
         decide (M10 PR 5; D18 (a), P1, R5). Only `create_app` calls it: an owner command run on
         a deployed stack serves nothing, so none of these applies to it. One error per rule, fixed
-        text naming settings only (R7); nothing outside `DEPLOYED_ENVIRONMENTS`.
+        text naming settings only (R7); nothing outside `DEPLOYED_ENVIRONMENTS`, but for the
+        transport rule, which has its own allowlist (below).
 
         - D18: each of `DEPLOYED_LIMITS` set explicitly (any source but a default: in
           `model_fields_set`), even to its default's value: the platform spec decides it.
@@ -987,14 +1078,34 @@ class Settings(VectaPilotSettings):
         - R5: `VECTAPILOT_MIGRATION_DATABASE_URL` is not in the process environment at all (in
           any letter case, as pydantic-settings would read it): platforms often inject a database
           URL into every service, and only the release task and owner commands may hold it.
+        - D16 (a), M10 PR 6: each of `DEPLOYED_SIZING` set explicitly, as D18's limits.
+        - D15 (a'), M10 PR 6, outside `PLAIN_TRANSPORT_ENVIRONMENTS` (its own allowlist, so an
+          environment added later needs TLS too): the database URL says `ssl=verify-full` and
+          nothing else (S1; S3, decided by shesha 2026-12-11: the API's own URL too, PR 14
+          mounts the CA file), and the Redis URLs are `rediss://` with a password and no query
+          key but `db` (S2), so redis-py's certificate checks stay on (`transport`).
         """
-        if self.environment not in DEPLOYED_ENVIRONMENTS:
+        errors = self._transport_errors()
+        if self.environment in DEPLOYED_ENVIRONMENTS:
+            errors += self._deployed_errors()
+        if not errors:
             return
+        raise ValidationError.from_exception_data(
+            type(self).__name__,
+            [{"type": error, "loc": (loc,), "input": None} for error, loc in errors],
+            hide_input=True,
+        )
+
+    def _deployed_errors(self) -> list[tuple[PydanticCustomError, str]]:
+        """`require_deployed_settings`' rules for `DEPLOYED_ENVIRONMENTS` (its docstring)."""
         errors: list[tuple[PydanticCustomError, str]] = []
         if missing := [name for name in DEPLOYED_LIMITS if name not in self.model_fields_set]:
             names = {"names": ", ".join(missing)}
             refused = PydanticCustomError("placeholder_limits", PLACEHOLDER_LIMITS_REFUSED, names)
             errors.append((refused, missing[0]))
+        if missing := [name for name in DEPLOYED_SIZING if name not in self.model_fields_set]:
+            names = {"names": ", ".join(missing)}
+            errors.append((PydanticCustomError("sizing_unset", SIZING_REFUSED, names), missing[0]))
         if self.trace_store != "on":
             errors.append(
                 (PydanticCustomError("trace_store_off", TRACE_STORE_REFUSED), "trace_store")
@@ -1003,13 +1114,26 @@ class Settings(VectaPilotSettings):
             errors.append(
                 (PydanticCustomError("owner_url_in_api", OWNER_URL_REFUSED), "environment")
             )
-        if not errors:
-            return
-        raise ValidationError.from_exception_data(
-            type(self).__name__,
-            [{"type": error, "loc": (loc,), "input": None} for error, loc in errors],
-            hide_input=True,
-        )
+        return errors
+
+    def _transport_errors(self) -> list[tuple[PydanticCustomError, str]]:
+        """D15 (a') (`transport`): nothing in `PLAIN_TRANSPORT_ENVIRONMENTS`; elsewhere the
+        database URL uses TLS and each Redis URL set is D15 (a')'s. Fixed text, never a URL."""
+        if self.environment in PLAIN_TRANSPORT_ENVIRONMENTS:
+            return []
+        errors: list[tuple[PydanticCustomError, str]] = []
+        database = str(self.database_url.get_secret_value())
+        if problem := postgres_tls_problem(database):
+            errors.append((PydanticCustomError("database_tls", problem), "database_url"))
+        for setting, secret in (
+            ("redis_url", self.redis_url),
+            ("cache_redis_url", self.cache_redis_url),
+        ):
+            if secret is not None and (
+                problem := redis_tls_problem(str(secret.get_secret_value()), setting)
+            ):
+                errors.append((PydanticCustomError("redis_tls", problem), setting))
+        return errors
 
     def llm_retry_policy(self) -> RetryPolicy:
         """The retry settings as H2's `RetryPolicy` (valid by construction: see `_llm_rules`)."""
@@ -1035,3 +1159,40 @@ class MigrationSettings(VectaPilotSettings):
     database_url: Secret[PostgresDsn] | None = None
     """The API's URL (`vectapilot_app` and its password). Only `vectapilot-db-provision` needs it:
     it sets that password on the role, so the password has one source."""
+
+    # ── The app role's server-side limits (M10 PR 6; D16 (a)) ──
+    # Set by provisioning outside `UNLIMITED_ROLE_ENVIRONMENTS` only, on the role in the current
+    # database (`ALTER ROLE ... IN DATABASE ... SET`), never by a migration.
+    app_statement_timeout_ms: int = Field(default=10_000, ge=1, le=600_000)
+    """`VECTAPILOT_APP_STATEMENT_TIMEOUT_MS` [D16 (a): 10 s, a proposal, unmeasured]: the app
+    role's `statement_timeout` on a deployed database. Routes that `SET LOCAL` one keep theirs
+    (the trace writer, the tool executor, the ops report, the staff metrics)."""
+    app_idle_in_transaction_timeout_ms: int = Field(default=30_000, ge=1, le=3_600_000)
+    """`VECTAPILOT_APP_IDLE_IN_TRANSACTION_TIMEOUT_MS` [D16 (a): 30 s, a proposal, unmeasured]:
+    the app role's `idle_in_transaction_session_timeout` on a deployed database."""
+    app_connection_limit: int | None = Field(default=None, ge=1, le=10_000)
+    """`VECTAPILOT_APP_CONNECTION_LIMIT`: the app role's `CONNECTION LIMIT` on a deployed
+    database, where provisioning refuses to run without it (no default: only the platform spec
+    knows it). At least the API's `db_connection_budget` plus the app-role commands that may run
+    at the same time (the guards scan and the ops report, one connection each) [proposal]. A
+    cluster-wide role attribute, unlike the two timeouts."""
+
+    def app_role_limits(self) -> "AppRoleLimits | None":
+        """The three limits, or None while `app_connection_limit` is unset (provisioning then
+        refuses a deployed environment, and needs none elsewhere)."""
+        if self.app_connection_limit is None:
+            return None
+        return AppRoleLimits(
+            statement_timeout_ms=self.app_statement_timeout_ms,
+            idle_in_transaction_timeout_ms=self.app_idle_in_transaction_timeout_ms,
+            connection_limit=self.app_connection_limit,
+        )
+
+
+@dataclass(frozen=True)
+class AppRoleLimits:
+    """What provisioning sets on the app role outside `UNLIMITED_ROLE_ENVIRONMENTS` (D16 (a))."""
+
+    statement_timeout_ms: int
+    idle_in_transaction_timeout_ms: int
+    connection_limit: int

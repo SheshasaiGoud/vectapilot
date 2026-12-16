@@ -16,14 +16,24 @@ from vectapilot_api import main
 from vectapilot_api.config import Settings
 
 ORIGIN: Final = "https://api.vectapilot.example"
+TLS_DATABASE_URL: Final = (
+    "postgresql+asyncpg://vectapilot_app:not-a-real-secret@127.0.0.1:1/vectapilot?ssl=verify-full"
+)
+"""M10 PR 6 (D15 (a')): a deployed API's database URL uses TLS (still unreachable: port 1)."""
+TLS_REDIS_URL: Final = "rediss://:not-a-real-secret@127.0.0.1:1/0"
+"""M10 PR 6 (D15 (a')): rediss:// with the default user's password (still unreachable)."""
 STAGING: Final[dict[str, Any]] = {
     "environment": "staging",
+    "database_url": TLS_DATABASE_URL,
+    "redis_url": TLS_REDIS_URL,
     "public_origin": ORIGIN,  # a deployed environment needs one, https (M8 PR 1, M10 PR 5)
     "trace_store": "on",  # P1
 }
 """Staging as D3 (a) requires it: the fakes (the test default) and no paid opt-in."""
 PRODUCTION: Final[dict[str, Any]] = {
     "environment": "production",
+    "database_url": TLS_DATABASE_URL,
+    "redis_url": TLS_REDIS_URL,
     "llm_provider": "anthropic",
     "anthropic_api_key": "not-a-real-key",
     "api_allow_paid_llm": True,  # production is never fake, so the API needs the opt-in

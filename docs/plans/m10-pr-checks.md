@@ -1069,6 +1069,41 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   gives the typed 503 within `session_lookup_timeout_seconds`; local and CI roles carry no
   `statement_timeout` (integration, shesha's `RUN_INTEGRATION=1` run before push).
 - **Window:** no fenced path; may merge.
+- **Decided 2026-12-11 (shesha, S3 of zara's review):** the API's own Postgres URL says
+  `ssl=verify-full` too on every deployed environment (staging and production), not only the
+  commands' URLs: one rule for every database URL outside local, test and ci (ADR 0021, D15,
+  amended 2026-12-11). PR 14 mounts the provider's CA file for the API as well as for the
+  release task.
+- **Applied from zara's review** (no blockers): outside local, test and ci the Postgres URL's
+  query is an allowlist of `ssl` alone (S1: `dsn=`, `host=`, `sslmode=`, `SSLMODE=`, `ssl+=` and
+  every other key refused, fixed text), and the Redis URL's of `db` alone (S2: no `ssl_ca_*`,
+  `ssl_ciphers`, `ssl_min_version` or any key that could change redis-py's verification; a CA-file
+  setting for Valkey is PR 14's, only if DigitalOcean's certificate does not chain to a public
+  CA [to verify]); a deployed API's role check refuses a role whose `statement_timeout` or
+  `idle_in_transaction_session_timeout` is `0` (S4: migrated but not provisioned); a deployed
+  provision refuses an app password under 32 characters (S5); the cache purge CLI applies the
+  Redis rule too (N5); every compose service has exactly one `image:` or a `build:`, no `<<:`,
+  `extends:` or top-level `include:`, and no other YAML file under `infra/` (N4); CI's Redis
+  service is pinned to the compose digest, with a test keeping them equal (Q6).
+- **Local hosts (N3):** in local, test and ci a database URL must name `127.0.0.1`, `::1`,
+  `localhost` or `postgres` (the compose service), or no host (a socket), with no `host` or `dsn`
+  in its query: a shell that says `local` cannot open a plain-text connection to a remote server.
+  Applied in `db.require_tls`, so in every engine built with an environment, every owner CLI,
+  `migrations/env.py` and provisioning; it caused no test churn. The API's `Settings` keep any
+  host on those environments (no engine is built there).
+- **Rolling deploys (N6):** `app_connection_limit` is at least `db_connection_budget` + 2 (room
+  for the release task and one owner command). During a rolling deploy old and new instances
+  overlap and could together open more than the budget; the role's limit then refuses the excess
+  connection (a pool checkout error, the typed 503 on session routes) before the server's
+  `max_connections` is reached. Pools open connections on demand, so the overlap rarely reaches
+  it; PR 14 says how many instances the platform replaces at a time.
+- **Proposals for PR 14's spec** (not measurements): the URL forms
+  `VECTAPILOT_DATABASE_URL=postgresql+asyncpg://vectapilot_app:<password>@<host>:25060/<db>?ssl=verify-full`
+  and `VECTAPILOT_REDIS_URL` / `VECTAPILOT_CACHE_REDIS_URL=rediss://default:<password>@<host>:25061/0`,
+  with `PGSSLROOTCERT` naming the provider's CA file in the API's and the release task's
+  containers; sizing for two instances of `db_pool_size` 4 and `db_max_overflow` 2,
+  `db_api_instances` 2, `db_connection_budget` 14 (2 × (4 + 2 + 1)), `app_connection_limit` 16
+  (the budget plus 2), under a 1 GiB node's 22 backend connections [quote, facts (C)].
 
 ## PR 7 — `m10/schema-preflight` (diego; ananya reviews the locale and text-search checks) · M · after PR 5 · [D9, D10]
 - Migration (next free number): `SELECT` on `alembic_version` for the app role.

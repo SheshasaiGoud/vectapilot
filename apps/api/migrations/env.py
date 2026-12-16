@@ -9,6 +9,8 @@ The database's deployment marker (M10 PR 5, zara's review S5) is checked online 
 step: a database marked for another environment than `VECTAPILOT_ENVIRONMENT` is refused, an
 unmarked one is accepted (a first deploy upgrades before provisioning marks it), and a marked
 one is never downgraded (`db_provision.migration_guard`). Offline (`--sql`) touches no database.
+
+Outside local, test and ci the owner's URL must say `ssl=verify-full` (M10 PR 6, `db.require_tls`).
 """
 
 import asyncio
@@ -20,6 +22,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.ext.asyncio import create_async_engine
 
 from vectapilot_api.config import MigrationSettings
+from vectapilot_api.db import require_tls
 from vectapilot_api.db_provision import migration_guard
 
 config = context.config
@@ -62,7 +65,11 @@ def do_run_migrations(connection: Connection) -> None:
 
 
 async def run_migrations_online() -> None:
-    engine = create_async_engine(database_url(), poolclass=pool.NullPool)
+    url = database_url()
+    # M10 PR 6 (D15 (a'), ananya m6): outside local, test and ci the owner's URL must say
+    # ssl=verify-full, checked before any connection (`db.InsecureTransport`, fixed text).
+    require_tls(url, environment())
+    engine = create_async_engine(url, poolclass=pool.NullPool)
     async with engine.connect() as connection:
         await connection.run_sync(do_run_migrations)
     await engine.dispose()

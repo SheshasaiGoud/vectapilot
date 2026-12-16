@@ -1,0 +1,133 @@
+"""Transport rules for database and Redis URLs (M10 PR 6; ADR 0021 D15 (a'), ananya m6).
+
+Pure functions over a URL's text: each returns None or a fixed refusal that names settings and
+rules, never the URL, a host or a password (R7). Which environments they bind is decided by the
+callers through `config.PLAIN_TRANSPORT_ENVIRONMENTS`, an allowlist: local, test and ci keep their
+plain URLs (their servers have no certificates) but must name a host of this machine or of the
+compose stack; every other environment, deployed or added later, needs verified TLS.
+
+**Postgres** (asyncpg through SQLAlchemy 2.1.4): SQLAlchemy hands the URL's query to
+`asyncpg.connect` as keyword arguments (`create_connect_args`), so a query key can change where
+and how asyncpg connects (`host=`, `dsn=`, `direct_tls=`...). Outside the plain environments:
+- the query is an allowlist, `ssl` alone (zara's PR 6 review, S1): any other key (`sslmode`,
+  `SSLMODE`, `host`, `dsn`, `ssl+`...) is refused;
+- `ssl` appears once (a repeated key reaches asyncpg as a tuple, which asyncpg 0.32.0 reads as
+  `disable`) and says `verify-full`: the server's certificate chains to a trusted CA and names the
+  host. Every deployed URL needs it, the API's own included (shesha, 2026-12-11, S3): asyncpg
+  reads the provider's CA certificate (public, not a secret) from `PGSSLROOTCERT` or
+  `~/.postgresql/root.crt`, and without one refuses to connect, so the rule fails closed.
+
+In the plain environments (zara's N3): the URL's host is one of `LOCAL_POSTGRES_HOSTS` (or none:
+a local socket), and the query names no `host` or `dsn`, so a shell that says `local` never opens a
+plain-text connection to a remote server; it reaches the deployment marker check only on a
+database of this machine or of the compose stack.
+
+**Redis** (redis-py 8.1.0), D15 (a') as decided under D1 (a): DigitalOcean's Managed Valkey has
+no ACL users, so a deployed Redis URL is `rediss://` with the default user's password (a named
+ACL user, D15 (a) on another platform, passes too: the rule asks for a password, not a name), and
+the platform's trusted sources limit the server to the app (a setting of the platform, not of
+this code). The query is an allowlist, `db` alone (S2): redis-py's defaults verify the
+certificate against the system's trust store and the host name, and no key may change them (not
+`ssl_cert_reqs`, not `ssl_ca_*`, not `ssl_ciphers`). Whether DigitalOcean's Valkey certificate
+chains to a public CA is [to verify]: if it does not, PR 14 adds a CA-file setting.
+"""
+
+from typing import Final
+from urllib.parse import parse_qs, urlsplit
+
+from sqlalchemy import make_url
+from sqlalchemy.exc import ArgumentError
+
+POSTGRES_VERIFIED_MODE: Final = "verify-full"
+POSTGRES_QUERY_KEYS: Final = frozenset({"ssl"})
+"""The only query key a deployed Postgres URL may carry (S1)."""
+LOCAL_POSTGRES_HOSTS: Final = frozenset({"127.0.0.1", "::1", "localhost", "postgres"})
+"""This machine, and the compose stack's Postgres service (`infra/compose.yaml`) (N3)."""
+LOCAL_REDIRECT_KEYS: Final = frozenset({"host", "dsn"})
+"""Query keys that would send asyncpg to another server than the URL's host (N3)."""
+REDIS_QUERY_KEYS: Final = frozenset({"db"})
+"""The only query key a deployed Redis URL may carry (S2)."""
+
+POSTGRES_VERIFY_FULL_REQUIRED: Final = (
+    "the database URL must verify the server's certificate on this environment: ssl=verify-full"
+    " once in its query, with the provider's CA certificate in PGSSLROOTCERT (D15 (a'), shesha"
+    " 2026-12-11)"
+)
+POSTGRES_QUERY_REFUSED: Final = (
+    "the database URL's query may name ssl alone on this environment (D15 (a')): any other key"
+    " could change where or how asyncpg connects"
+)
+POSTGRES_URL_UNREADABLE: Final = "the database URL could not be read (D15 (a')): refused"
+POSTGRES_LOCAL_HOST_REFUSED: Final = (
+    "on local, test and ci the database URL must name a host of this machine or the compose stack"
+    " (127.0.0.1, ::1, localhost or postgres), with no host or dsn in its query: a remote database"
+    " needs its own VECTAPILOT_ENVIRONMENT and TLS (M10 PR 6)"
+)
+
+REDIS_TLS_REQUIRED: Final = (
+    "{setting} must be a rediss:// URL on this environment (D15 (a'): TLS everywhere)"
+)
+REDIS_AUTH_REQUIRED: Final = (
+    "{setting} must carry the server's password on this environment (D15 (a'): the default"
+    " user's password on DigitalOcean Valkey, or a named ACL user's where the platform has them)"
+)
+REDIS_QUERY_REFUSED: Final = (
+    "{setting}'s query may name db alone on this environment: redis-py's defaults verify the"
+    " certificate and the host name, and no query key may change them (D15 (a'))"
+)
+
+REDIS_POOL_KEYS: Final = ("max_connections", "socket_timeout", "socket_connect_timeout")
+"""Query keys that would replace the explicit pool settings: redis-py's `from_url` lets the URL's
+query override the keyword arguments it is given (8.1.0, `ConnectionPool.from_url`)."""
+REDIS_POOL_KEYS_REFUSED: Final = (
+    "{setting} may not set max_connections, socket_timeout or socket_connect_timeout in its"
+    " query: they would replace redis_max_connections and the Redis socket timeouts (M10 PR 6)"
+)
+
+
+def postgres_tls_problem(url: str) -> str | None:
+    """Why `url` is not a verified TLS connection with nothing else in its query, or None."""
+    try:
+        query = make_url(url).query
+    except (ArgumentError, ValueError):
+        return POSTGRES_URL_UNREADABLE
+    if set(query) - POSTGRES_QUERY_KEYS:
+        return POSTGRES_QUERY_REFUSED
+    if query.get("ssl") != POSTGRES_VERIFIED_MODE:  # a tuple (repeated key) never equals it
+        return POSTGRES_VERIFY_FULL_REQUIRED
+    return None
+
+
+def postgres_local_problem(url: str) -> str | None:
+    """Why `url`, in a plain environment, could reach a server outside this machine and the
+    compose stack, or None (N3)."""
+    try:
+        parsed = make_url(url)
+    except (ArgumentError, ValueError):
+        return POSTGRES_URL_UNREADABLE
+    if parsed.host is not None and parsed.host not in LOCAL_POSTGRES_HOSTS:
+        return POSTGRES_LOCAL_HOST_REFUSED
+    if set(parsed.query) & LOCAL_REDIRECT_KEYS:
+        return POSTGRES_LOCAL_HOST_REFUSED
+    return None
+
+
+def redis_tls_problem(url: str, setting: str) -> str | None:
+    """Why the Redis URL `url` of `setting` is not D15 (a')'s transport, or None."""
+    parts = urlsplit(url)
+    if parts.scheme != "rediss":
+        return REDIS_TLS_REQUIRED.format(setting=setting)
+    if not parts.password:
+        return REDIS_AUTH_REQUIRED.format(setting=setting)
+    if set(parse_qs(parts.query, keep_blank_values=True)) - REDIS_QUERY_KEYS:
+        return REDIS_QUERY_REFUSED.format(setting=setting)
+    return None
+
+
+def redis_pool_problem(url: str, setting: str) -> str | None:
+    """Why the Redis URL `url` of `setting` would override the explicit pool settings, or None
+    (every environment)."""
+    query = parse_qs(urlsplit(url).query, keep_blank_values=True)
+    if any(key in query for key in REDIS_POOL_KEYS):
+        return REDIS_POOL_KEYS_REFUSED.format(setting=setting)
+    return None

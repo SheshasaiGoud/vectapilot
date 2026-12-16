@@ -141,6 +141,8 @@ Read = Callable[[str, str, ReportWindow, Environment], ReportRows]
 async def _read_async(
     url: str, business_id: str, window: ReportWindow, environment: Environment
 ) -> ReportRows:
+    # M10 PR 6: outside local, test and ci the URL must say ssl=verify-full (`db.require_tls`,
+    # in `create_api_engine`); refused as a DeploymentMismatch before any connection.
     engine = create_api_engine(url, environment=environment, pool_size=1, max_overflow=0)
     try:
         async with asyncio.timeout(READ_TIMEOUT_S):

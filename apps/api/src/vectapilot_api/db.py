@@ -34,8 +34,14 @@ from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine, create_async_engine
 from sqlalchemy.pool import ConnectionPoolEntry, NullPool, PoolResetState
 
-from vectapilot_api.config import DEPLOYED_ENVIRONMENTS, LOCAL_ENVIRONMENTS, Environment
+from vectapilot_api.config import (
+    DEPLOYED_ENVIRONMENTS,
+    LOCAL_ENVIRONMENTS,
+    PLAIN_TRANSPORT_ENVIRONMENTS,
+    Environment,
+)
 from vectapilot_api.gateway.types import BusinessId
+from vectapilot_api.transport import postgres_local_problem, postgres_tls_problem
 
 logger = logging.getLogger("vectapilot_api.db")
 
@@ -189,17 +195,25 @@ def reset_business_on_return(
 
 
 def create_api_engine(
-    url: str, *, environment: Environment | None = None, **pool_options: int
+    url: str,
+    *,
+    environment: Environment | None = None,
+    **pool_options: float,
 ) -> AsyncEngine:
     """The API's engine (ADR 0009): a pool of `vectapilot_app` connections that each reset the
     business when they return (`reset_business_on_return`). `hide_parameters`: a database error's
     text never carries the bound values (document text, vectors) into a log or a traceback.
-    `pool_options` (`pool_size`, `max_overflow`) are for tests that need a pool of one.
+    `pool_options` (`pool_size`, `max_overflow`, `pool_timeout`): the API passes its settings
+    (M10 PR 6, D16 (a)); the trace writer, the ops report and tests a pool of one.
 
     `environment` (M10 PR 5): the process's own `Settings.environment`; every new connection then
     checks the database's marker first (`check_deployment_on_connect`). Every caller in `src`
     passes it (a static test), except `evalrun/` (M3's fenced window), whose entry check reads the
-    marker instead (`require_marked_for`). None is for tests and that one path only."""
+    marker instead (`require_marked_for`). None is for tests and that one path only.
+
+    With an environment, the URL's transport is checked first (M10 PR 6, `require_tls`)."""
+    if environment is not None:
+        require_tls(url, environment)
     engine = create_async_engine(url, pool_pre_ping=True, hide_parameters=True, **pool_options)
     # Pool events attach to the sync engine; an AsyncEngine refuses them.
     event.listen(engine.sync_engine, "reset", reset_business_on_return)
@@ -263,6 +277,27 @@ class ForeignComment(MarkerUnread):
     environment (fail closed: a foreign comment is never "unmarked"), and never overwritten."""
 
 
+class InsecureTransport(DeploymentMismatch):
+    """M10 PR 6 (D15 (a'), ananya m6): a database URL without the transport its environment
+    requires (`require_tls`), refused before any connection. A subclass of `DeploymentMismatch`,
+    so every owner CLI that refuses a mismatch refuses this with its fixed text, and `create_app`
+    stops (an `UnsafeDatabaseRole`). Fixed text from `transport`: never the URL."""
+
+
+def require_tls(url: str, environment: str) -> None:
+    """Raise `InsecureTransport` unless `url` fits `environment`: in
+    `PLAIN_TRANSPORT_ENVIRONMENTS` a host of this machine or the compose stack
+    (`transport.postgres_local_problem`, zara's N3); elsewhere `ssl=verify-full` and nothing else
+    in the query (`transport.postgres_tls_problem`; S1, and S3 decided by shesha 2026-12-11: the
+    API's own URL too). Raised outside any `except`, so nothing (and no URL) is chained to it."""
+    if environment in PLAIN_TRANSPORT_ENVIRONMENTS:
+        problem = postgres_local_problem(url)
+    else:
+        problem = postgres_tls_problem(url)
+    if problem is not None:
+        raise InsecureTransport(problem)
+
+
 def parse_marker(comment: str | None) -> str | None:
     """The one parser of the database comment (every reader goes through it): None for an
     unmarked database (no comment, or ''), the environment for exactly
@@ -317,7 +352,14 @@ def create_command_engine(url: str, *, environment: Environment) -> AsyncEngine:
     """A command's engine (M10 PR 5): the owner CLIs' and the guards scan's (which connects as the
     app role), hence not "owner" in the name. No pool (`NullPool`: one connection per use, closed
     after, so nothing carries over), `hide_parameters` as the API's, and the marker checked on
-    connect for `environment`, the command's own `VECTAPILOT_ENVIRONMENT`."""
+    connect for `environment`, the command's own `VECTAPILOT_ENVIRONMENT`.
+
+    M10 PR 6 (ananya m6): the URL's transport is checked before the engine exists
+    (`require_tls`), so no connection is ever opened without it: `ssl=verify-full` outside
+    `PLAIN_TRANSPORT_ENVIRONMENTS`, and inside them a host of this machine or the compose stack.
+    The marker is what binds the environment to the database: a shell that says `local` reaches
+    only a local database, whose marker then refuses it if it is marked."""
+    require_tls(url, environment)
     engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
     check_deployment_on_connect(engine, environment)
     return engine
@@ -386,11 +428,37 @@ async def business_transaction(
         yield connection
 
 
-class Database:
-    """The API's engine plus the role check that must pass before any business query."""
+ROLE_TIMEOUTS: Final = text(
+    "SELECT current_setting('statement_timeout') AS statement_timeout,"
+    " current_setting('idle_in_transaction_session_timeout') AS idle_timeout"
+)
+"""The session's two server-side bounds, as the role's settings left them on connect: `'0'` is
+off (M10 PR 6, zara's PR 6 review, S4)."""
+ROLE_TIMEOUTS_MISSING: Final = (
+    "the API's database role has no statement_timeout or no idle_in_transaction_session_timeout"
+    " on this database (D16 (a)): run vectapilot-db-provision with this VECTAPILOT_ENVIRONMENT"
+    " before the API starts"
+)
+"""Fixed text (R7): names the settings, never their values."""
 
-    def __init__(self, engine: AsyncEngine) -> None:
+
+def require_role_timeouts(statement_timeout: str, idle_timeout: str) -> None:
+    """S4: raise `UnsafeDatabaseRole` when either bound is off (`'0'`)."""
+    if statement_timeout == "0" or idle_timeout == "0":
+        raise UnsafeDatabaseRole(ROLE_TIMEOUTS_MISSING)
+
+
+class Database:
+    """The API's engine plus the role check that must pass before any business query.
+
+    `require_role_timeouts` (M10 PR 6, S4): the check also refuses a role without the two
+    server-side bounds provisioning sets outside `UNLIMITED_ROLE_ENVIRONMENTS` (`create_app`
+    passes it for those environments), so a deployed API never runs on a database that was
+    migrated but not provisioned."""
+
+    def __init__(self, engine: AsyncEngine, *, require_role_timeouts: bool = False) -> None:
         self.engine = engine
+        self._require_role_timeouts = require_role_timeouts
         self._role_verified = False
 
     @property
@@ -399,12 +467,17 @@ class Database:
 
     async def verify_role(self) -> None:
         """Raise `UnsafeDatabaseRole` if the connection's role would skip RLS, or the connection
-        starts with a business (`require_no_default_business`, checked after the role). Checked
-        once."""
+        starts with a business (`require_no_default_business`, checked after the role), or, with
+        `require_role_timeouts`, a server-side bound is off (S4). Checked once."""
         if self._role_verified:
             return
         async with self.engine.connect() as connection:
             row = (await connection.execute(_ROLE_ATTRIBUTES)).one()
+            timeouts = (
+                (await connection.execute(ROLE_TIMEOUTS)).one()
+                if self._require_role_timeouts
+                else None
+            )
         problems = role_problems(
             superuser=row.rolsuper,
             bypassrls=row.rolbypassrls,
@@ -417,6 +490,8 @@ class Database:
                 f" apply. Connect as {APP_ROLE} (VECTAPILOT_DATABASE_URL, ADR 0009)"
             )
         require_no_default_business(row.session_business)
+        if timeouts is not None:
+            require_role_timeouts(timeouts.statement_timeout, timeouts.idle_timeout)
         self._role_verified = True
 
     async def verify_role_at_startup(self, timeout_s: float) -> None:

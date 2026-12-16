@@ -213,7 +213,9 @@ def test_main_provisions_as_its_own_environment(
     monkeypatch.setenv("VECTAPILOT_DATABASE_URL", URL.replace("u:", "vectapilot_app:"))
     seen: list[str] = []
 
-    async def provision(owner: str, app: str, environment: str = "local") -> None:
+    async def provision(
+        owner: str, app: str, environment: str = "local", *, limits: object = None
+    ) -> None:
         seen.append(environment)
 
     monkeypatch.setattr(db_provision, "provision", provision)

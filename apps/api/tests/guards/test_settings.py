@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_settings
-from tests.deployed import tools_off
+from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL, tools_off
 from tests.guards.helpers import (
     BUSINESSES,
     CORPUS_DIR,
@@ -43,6 +43,8 @@ from vectapilot_api.main import GUARD_SELFTEST, GUARDS_NOT_CONFIGURED, create_ap
 EXTRACTION_DIR: Final = REPO_ROOT / "data" / "extraction"
 PRODUCTION: Final[dict[str, Any]] = {
     "environment": "production",
+    "database_url": TLS_DATABASE_URL,  # TLS on a deployed environment (M10 PR 6, D15 (a'))
+    "redis_url": TLS_REDIS_URL,
     "llm_provider": "anthropic",
     "anthropic_api_key": "not-a-real-key",
     "api_allow_paid_llm": True,  # production is never fake, so the API needs the opt-in
