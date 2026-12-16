@@ -1112,6 +1112,26 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   revision the image does not know, a mutated probe constant and a non-UTF8 database each fail
   preflight.
 - **Window:** may merge.
+- **Built and reviewed (2026-12-12; ananya's review applied: B1, S1, S2, N1-N5).** The probe has
+  two more strings that tell a `C` ctype from `en_US.utf8` (the first four give the same output
+  under both, measured by ananya on a scratch database): Hindi with the danda and the rupee sign
+  under `hindi`, and `ÉTÉ été` under `simple`; an integration test creates a `C`-ctype scratch
+  database, sees both fail, and drops it. Configs are read as `pg_catalog.<config>`, and a probe
+  whose config is missing is a named miss, never run. The model check counts every chunk and the
+  other-model ones in one statement, and a business with no chunks warns, never passes.
+- **Decisions for PR 14** (diego's questions, answered by ananya 2026-12-12 as recommended;
+  proposals until shesha confirms them):
+  - the release task runs the preflight twice on **every** deploy, not only the first: before
+    the upgrade (pending allowed on a first deploy) and with `--after-migrate` after
+    provisioning (nothing pending; head and the marker required);
+  - a deployed database with a schema but no marker is a miss (only a database without
+    `alembic_version` is a first deploy); if a first deploy's provisioning failed after the
+    upgrade, shesha provisions by hand;
+  - the numbers stand: pgvector ≥ 0.8.2; a chunk under another model fails production and warns
+    on staging; no corpus folder fails production; 120 s per run, 30 s per statement, 1 MB per
+    manifest;
+  - a relation with `business_id` that is not a table (a view) fails the preflight closed; a
+    future view needs an explicit exemption list, reviewed like the canary suite.
 
 ## PR 8 — `m10/owner-ops` (diego; zara reviews, leo the audit) · M–L · after PR 5, PR 7 · [D11]
 - `business register` (new, owner, idempotent, insert only) on staging and production.
@@ -1287,7 +1307,13 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
      digest's head was marked "safe with the previous release: yes" (R4) and runs only
      preflight and `vectapilot-db-provision`. For production a point-in-time recovery timestamp
      is recorded first (on-demand backups [to verify]). A failure stops before traffic moves
-     (a failed pre-deploy job "blocks deployment": quote, facts (C)).
+     (a failed pre-deploy job "blocks deployment": quote, facts (C)). The preflight runs
+     twice on every deploy, before the upgrade and again with `--after-migrate` after
+     provisioning (PR 7's decisions, below). The release task carries the same non-secret
+     `VECTAPILOT_EMBEDDINGS_PROVIDER`, `VECTAPILOT_EMBEDDINGS_MODEL` and
+     `VECTAPILOT_EMBEDDINGS_DIMENSION` as the API (and its `VECTAPILOT_CORPUS_DIR`), or the
+     model check compares the chunks with another model than the one the API searches
+     (ananya's PR 7 review, N5).
   3. **deploy** (the environment): under D7 (a) and D1 (a), the app holding the release job
      first, then the other surface's app (one release job only: two pre-deploy jobs would race);
      both rolled back together. Services get the app URL only. The spec names the image by

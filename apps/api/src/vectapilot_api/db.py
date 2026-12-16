@@ -23,7 +23,7 @@ reach the next checkout either.
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Final, get_args
 
@@ -386,11 +386,22 @@ async def business_transaction(
         yield connection
 
 
-class Database:
-    """The API's engine plus the role check that must pass before any business query."""
+SchemaCheck = Callable[[AsyncConnection], Awaitable[None]]
+"""A check `Database.verify_role` runs on its own connection after the role passed (M10 PR 7:
+the API's `deploy.schema.require_schema_head`). It raises `UnsafeDatabaseRole` to refuse."""
 
-    def __init__(self, engine: AsyncEngine) -> None:
+
+class Database:
+    """The API's engine plus the role check that must pass before any business query.
+
+    `schema_check` (M10 PR 7): the API passes `deploy.schema.require_schema_head`, so a database
+    behind the image's head stops startup or, when the database was down then, fails the first
+    business transaction closed. None (every other caller: owner commands, harnesses, the trace
+    writer) runs the role check alone, exactly as before."""
+
+    def __init__(self, engine: AsyncEngine, *, schema_check: SchemaCheck | None = None) -> None:
         self.engine = engine
+        self._schema_check = schema_check
         self._role_verified = False
 
     @property
@@ -399,8 +410,9 @@ class Database:
 
     async def verify_role(self) -> None:
         """Raise `UnsafeDatabaseRole` if the connection's role would skip RLS, or the connection
-        starts with a business (`require_no_default_business`, checked after the role). Checked
-        once."""
+        starts with a business (`require_no_default_business`, checked after the role), or the
+        schema check (if any) refuses, run last on a connection of its own. Checked once: until
+        it passes, every call checks again."""
         if self._role_verified:
             return
         async with self.engine.connect() as connection:
@@ -417,6 +429,9 @@ class Database:
                 f" apply. Connect as {APP_ROLE} (VECTAPILOT_DATABASE_URL, ADR 0009)"
             )
         require_no_default_business(row.session_business)
+        if self._schema_check is not None:
+            async with self.engine.connect() as connection:
+                await self._schema_check(connection)
         self._role_verified = True
 
     async def verify_role_at_startup(self, timeout_s: float) -> None:

@@ -108,6 +108,10 @@ cd apps/api && uv run alembic current                        # expect 0011 (head
 Build the UI **before** `make up`: Docker creates a missing `out-ui/` as an empty folder and then
 no page is served. After any later rebuild of the UI run
 `docker compose -f infra/compose.yaml restart api` (a restart, not a reset).
+Since M10 PR 7 the API refuses to start on a database behind its migration head (the startup
+schema check), so once the database is back at 0005 (step 1h, or any integration run) a bare
+`docker compose -f infra/compose.yaml restart api` does not serve: run `make up`, which
+migrates first.
 
 - **Signal:** `/readyz` answers `"status": "ready"`; `alembic current` is `0011 (head)`.
 - **Check the page headers** (S9, D12 (b); `ui/pages.py`). Use `localhost`, never `127.0.0.1`:

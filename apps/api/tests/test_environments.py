@@ -64,6 +64,7 @@ DEPLOYED_RULES: Final[dict[str, frozenset[str]]] = {
     "config.PAID_PROVIDER_ENVIRONMENTS": frozenset({"production"}),
     "config.MATCHER_REQUIRED_ENVIRONMENTS": frozenset({"production"}),
     "config.TOOLS_OFF_ENVIRONMENTS": frozenset({"production"}),
+    "config.MODEL_STRICT_ENVIRONMENTS": frozenset({"production"}),
 }
 """The sets that name deployed environments on purpose: rules for them, never permissions."""
 
@@ -267,6 +268,7 @@ def test_the_refusal_text_names_no_environment() -> None:
 def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     from vectapilot_api.cache.cli import CacheCliSettings
     from vectapilot_api.convoeval.runs import DriverSettings
+    from vectapilot_api.deploy.cli import PreflightSettings
     from vectapilot_api.extraction.cli import ExtractionCliSettings
     from vectapilot_api.guards.cli import ScanSettings
     from vectapilot_api.opsreport.cli import OpsReportSettings
@@ -276,7 +278,7 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
 
     classes: tuple[type, ...] = (Settings, MigrationSettings, CacheCliSettings, DriverSettings)
     classes += (ExtractionCliSettings, ScanSettings, OpsReportSettings, StaffCliSettings)
-    classes += (ToolsCliSettings, TraceCliSettings)
+    classes += (ToolsCliSettings, TraceCliSettings, PreflightSettings)
     assert all(issubclass(c, VectaPilotSettings) for c in classes)
 
 
@@ -303,10 +305,13 @@ def test_raw_engines_exist_only_in_db_provisioning_and_the_fenced_harness() -> N
         for path in python_files(SRC, MCP_SRC)
         for _ in calls(path, "create_async_engine")
     )
+    # deploy/preflight.py (M10 PR 7): read-only engines that read the marker themselves, as one
+    # check, since a first deploy's database is unmarked until provisioning (its docstring).
     assert found == [
         "db.py",
         "db.py",
         "db_provision.py",
+        "deploy/preflight.py",
         "evalrun/harness.py",
         "evalrun/harness.py",
     ]
