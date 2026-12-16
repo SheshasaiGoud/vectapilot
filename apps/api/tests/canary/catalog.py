@@ -14,27 +14,13 @@ from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncConnection
 
 from tests.canary.checks import ForeignKey, KeyIndex, Policy, Relation, RoleFacts
+from vectapilot_api.deploy.catalog import BUSINESS_RELATIONS, HAS_BUSINESS_ID
 
-# `pg_*` schemas (catalog, toast, temporary) and information_schema are Postgres', not ours.
-# relkind: r table, p partitioned table, v view, m materialized view, f foreign table.
-_HAS_BUSINESS_ID: Final = """
-    c.relkind IN ('r', 'p', 'v', 'm', 'f')
-    AND NOT starts_with(n.nspname, 'pg_') AND n.nspname <> 'information_schema'
-    AND EXISTS (SELECT 1 FROM pg_catalog.pg_attribute a
-                WHERE a.attrelid = c.oid AND a.attname = 'business_id'
-                  AND a.attnum > 0 AND NOT a.attisdropped)
-"""
+# The business tables and their predicate: one query with the preflight's (M10 PR 7), moved to
+# `vectapilot_api.deploy.catalog` verbatim (tests/deploy/test_catalog.py pins the text).
+_HAS_BUSINESS_ID: Final = HAS_BUSINESS_ID
 
-_RELATIONS: Final = text(
-    f"""
-    SELECT c.oid::regclass::text AS name, c.relkind::text AS kind,
-           c.relrowsecurity, c.relforcerowsecurity,
-           coalesce(c.reloptions, '{{}}')::text[] AS options
-    FROM pg_catalog.pg_class c JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace
-    WHERE {_HAS_BUSINESS_ID}
-    ORDER BY 1
-    """  # noqa: S608 (a constant, no input)
-)
+_RELATIONS: Final = text(BUSINESS_RELATIONS)
 
 _POLICIES: Final = text(
     """

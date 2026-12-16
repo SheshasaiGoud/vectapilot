@@ -42,6 +42,7 @@ from vectapilot_api.config import (
     Settings,
 )
 from vectapilot_api.db import Database, create_api_engine
+from vectapilot_api.deploy.schema import require_schema_head
 from vectapilot_api.deployed import (
     require_health_acknowledged,
     require_log_masking,
@@ -459,9 +460,13 @@ def create_app(
             pool_timeout=settings.db_pool_timeout_seconds,
         )
         # M10 PR 6 (S4): where provisioning sets the role's bounds, the role check requires them.
+        # M10 PR 7 (D9 (a), R4): after the role check, the app role reads `alembic_version`; a
+        # database behind this image's head stops startup (SchemaBehind, an UnsafeDatabaseRole),
+        # one ahead of it (a rollback) serves and logs `schema_ahead_of_image`.
         database = Database(
             engine,
             require_role_timeouts=settings.environment not in UNLIMITED_ROLE_ENVIRONMENTS,
+            schema_check=require_schema_head,
         )
         # ADR 0009: a role that could skip or switch off RLS (superuser, BYPASSRLS, owner of a
         # relation, or a member of such a role) stops startup here (UnsafeDatabaseRole).

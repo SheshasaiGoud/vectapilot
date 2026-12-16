@@ -52,6 +52,9 @@ UNLIMITED_ROLE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 `idle_in_transaction_session_timeout` and a `CONNECTION LIMIT`. An allowlist: everywhere else
 provisioning sets them, and only provisioning (never a migration: M9 D19's reason, the harness's
 connections inside M3's window stay untouched)."""
+MODEL_STRICT_ENVIRONMENTS: Final = frozenset({"production"})
+"""M10 PR 7 (ananya M4) [proposal]: a chunk embedded by another model than the configured one
+fails the deploy preflight here; staging warns (it runs the fake embedder)."""
 
 MIN_CANDIDATE_K: Final = 10
 """`rag_candidate_k`'s floor (M3 plan PR 4): PR 5's headroom count reads hit@10 on the fused list,

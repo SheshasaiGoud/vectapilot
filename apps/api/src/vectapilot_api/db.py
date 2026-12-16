@@ -23,7 +23,7 @@ reach the next checkout either.
 
 import asyncio
 import logging
-from collections.abc import AsyncIterator, Sequence
+from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Final, get_args
 
@@ -448,17 +448,34 @@ def require_role_timeouts(statement_timeout: str, idle_timeout: str) -> None:
         raise UnsafeDatabaseRole(ROLE_TIMEOUTS_MISSING)
 
 
+SchemaCheck = Callable[[AsyncConnection], Awaitable[None]]
+"""A check `Database.verify_role` runs on its own connection after the role passed (M10 PR 7:
+the API's `deploy.schema.require_schema_head`). It raises `UnsafeDatabaseRole` to refuse."""
+
+
 class Database:
     """The API's engine plus the role check that must pass before any business query.
 
     `require_role_timeouts` (M10 PR 6, S4): the check also refuses a role without the two
     server-side bounds provisioning sets outside `UNLIMITED_ROLE_ENVIRONMENTS` (`create_app`
     passes it for those environments), so a deployed API never runs on a database that was
-    migrated but not provisioned."""
+    migrated but not provisioned.
 
-    def __init__(self, engine: AsyncEngine, *, require_role_timeouts: bool = False) -> None:
+    `schema_check` (M10 PR 7): the API passes `deploy.schema.require_schema_head`, so a database
+    behind the image's head stops startup or, when the database was down then, fails the first
+    business transaction closed. None (every other caller: owner commands, harnesses, the trace
+    writer) runs the role check alone, exactly as before."""
+
+    def __init__(
+        self,
+        engine: AsyncEngine,
+        *,
+        require_role_timeouts: bool = False,
+        schema_check: SchemaCheck | None = None,
+    ) -> None:
         self.engine = engine
         self._require_role_timeouts = require_role_timeouts
+        self._schema_check = schema_check
         self._role_verified = False
 
     @property
@@ -468,7 +485,9 @@ class Database:
     async def verify_role(self) -> None:
         """Raise `UnsafeDatabaseRole` if the connection's role would skip RLS, or the connection
         starts with a business (`require_no_default_business`, checked after the role), or, with
-        `require_role_timeouts`, a server-side bound is off (S4). Checked once."""
+        `require_role_timeouts`, a server-side bound is off (S4), or the schema check (if any)
+        refuses, run last on a connection of its own. Checked once: until it passes, every call
+        checks again."""
         if self._role_verified:
             return
         async with self.engine.connect() as connection:
@@ -492,6 +511,9 @@ class Database:
         require_no_default_business(row.session_business)
         if timeouts is not None:
             require_role_timeouts(timeouts.statement_timeout, timeouts.idle_timeout)
+        if self._schema_check is not None:
+            async with self.engine.connect() as connection:
+                await self._schema_check(connection)
         self._role_verified = True
 
     async def verify_role_at_startup(self, timeout_s: float) -> None:
