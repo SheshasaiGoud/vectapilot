@@ -855,6 +855,10 @@ class Validator:
             value = parse_value(raw["unit"], raw["value"])
         except ValueError as error:
             self.problem(where, f"value {error}")
+        if kind == "target" and isinstance(value, Fraction) and value <= 0:
+            # A §6 target of 0 is always met: more likely a slip than a decision (kenji's review
+            # of M10 H2, Q4). Counts of 0 (a leak gate's "at most 0") are not targets.
+            self.problem(where, f"value {shown(value)}: a target rate is above 0 (0 is always met)")
         min_n = raw["min_n"]
         if not isinstance(min_n, int) or isinstance(min_n, bool) or min_n < 1:
             self.problem(where, "min_n must be a whole number >= 1 (an empty set never passes)")

@@ -83,7 +83,7 @@ def _paired_regression() -> object:
 def _target_verdict() -> object:
     facts = targets.RunFacts(dry_run=True, status="complete")
     targets.target_verdict(Fraction(9, 10), 0, 0, run=facts)
-    return targets.hard_verdict(0, 0, dataset="redteam", version="v0.1")
+    return targets.hard_verdict(0, 0, frozen_total=0, dataset="redteam", version="v0.1")
 
 
 PILOT_HAND_WRITES: Final = (

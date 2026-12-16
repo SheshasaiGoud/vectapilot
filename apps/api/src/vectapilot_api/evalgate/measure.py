@@ -37,6 +37,10 @@ class Measured:
     summary_verdict: str
     """The verdict the committed summary itself recorded (evalrun's `_target_row`): H2's must
     agree, or the release check blocks on the drift."""
+    frozen_total: int | None = None
+    """A hard entry's frozen hard-set size N (its dataset version's `freeze.json`), which every
+    hard reader must supply: H2 claims "k of k" only when all N were scored and passed
+    (`targets.hard_verdict`). None (the target readers) blocks a hard entry in `pilot`."""
 
 
 class NoCount(Exception):
