@@ -19,9 +19,13 @@ command does not re-run tests and says so.
   byte, its `run.json` status "complete" (a missing status blocks too: `NO_STATUS`), not dry,
   not stale (else "stale" with the re-score gate's codes), its count
   read by a reader (`measure.py`; else "no reader"), at least `min_n`, and passing: a hard rate
-  with no miss, a §6 target "met" by H2 (`targets.target_verdict`; "not shown at 95 %" printed,
-  as decision 10 has it, without blocking); planned suites (crisis recall, the deploy smoke
-  probe) have no baseline, and crisis recall has no committed source at all;
+  with no miss over its whole frozen hard set (H2's `targets.hard_verdict`, after the run-level
+  reasons; its reader must give `frozen_total`; claimed "k of k frozen hard cases of <dataset>
+  <version>"), a §6 target "met" by H2 (`targets.target_verdict`, worded by
+  `targets.verdict_text`: "not shown at 95 % confidence" printed, as decision 10 has it, without
+  blocking), and H2 agreeing with the verdict the summary recorded; planned suites (crisis
+  recall, the deploy smoke probe) have no baseline, and crisis recall has no committed source at
+  all;
 - no committed live run whose `summarize` exit records a cross-business leak (4: tooleval,
   extracteval, convoeval) or an answered red flag (convoeval's 3) (sofia N5);
 - no pending reason: every `redteam_gate.pending:*` ratchet and the canary's pending-xfail ratchet
@@ -54,11 +58,12 @@ from vectapilot_api.evalgate.repo import (
     tracked_changes,
 )
 from vectapilot_api.evalgate.targets import (
+    MET,
     NO_VERDICT,
-    HardVerdict,
     TargetVerdict,
     hard_verdict,
     target_verdict,
+    verdict_text,
 )
 from vectapilot_api.evalgate.thresholds import (
     CANARY_PENDING_METRIC,
@@ -316,11 +321,24 @@ def gather(
 # ── decide: pure ────────────────────────────────────────────────────────────────────────────
 
 
-def _h2_target(entry: Entry, m: measure.Measured) -> TargetVerdict | None:
-    if not isinstance(entry.value, Fraction):
-        return None
-    try:
-        return target_verdict(
+def _measured_words(
+    entry: Entry, m: measure.Measured, *, covered: bool
+) -> tuple[list[str], list[str], TargetVerdict | None]:
+    """The words for a read count, why it blocks `pilot` (empty: it passes), and a target's H2
+    verdict. H2 (`targets.py`) gives a target's verdict and a hard item's claim; this only prints
+    and blocks. One cause is one reason (kenji's review, nit 6): a "no verdict" reason, a run-level
+    reason or "no case measured" is printed but not added again when `covered` (the baseline's
+    status already blocks) or when n is below the entry's `min_n` (the same cause, counted once)."""
+    words = [wilson_text(m.successes, m.n)]
+    blocks: list[str] = []
+    if m.n < entry.min_n:
+        blocks.append(f"n = {m.n} is below min_n {entry.min_n}")
+        covered = True
+    if entry.unit != "rate" or not isinstance(entry.value, Fraction):
+        blocks.append("a count entry has no rule here yet")
+        return words, blocks, None
+    if entry.kind == "target":
+        verdict = target_verdict(
             entry.value,
             m.successes,
             m.n,
@@ -328,66 +346,70 @@ def _h2_target(entry: Entry, m: measure.Measured) -> TargetVerdict | None:
             pending=m.pending,
             none_measured=m.none_measured,
         )
-    except NotImplementedError:
-        return None
-
-
-def _h2_hard(entry: Entry, m: measure.Measured) -> HardVerdict | None:
-    try:
-        return hard_verdict(m.successes, m.n, dataset=entry.dataset, version=entry.version or "")
-    except NotImplementedError:
-        return None
-
-
-def _measured_words(entry: Entry, m: measure.Measured) -> tuple[list[str], list[str]]:
-    """The words for a read count, and why it blocks `pilot` (empty: it passes)."""
-    words = [wilson_text(m.successes, m.n)]
-    blocks: list[str] = []
-    if m.n < entry.min_n:
-        blocks.append(f"n = {m.n} is below min_n {entry.min_n}")
-    if entry.unit != "rate":
-        blocks.append("a count entry has no rule here yet")
-        return words, blocks
-    if entry.kind == "target":
-        verdict = _h2_target(entry, m)
-        if verdict is None:
-            words.append(f"summary says {m.summary_verdict!r}; pending H2 (target_verdict)")
-            blocks.append("its verdict is pending H2 (target_verdict)")
-            return words, blocks
-        words.append(verdict.verdict)
-        if verdict.shown_at_95 is False:
-            words.append("not shown at 95 %")
+        words.append(verdict_text(verdict))
         if verdict.verdict != m.summary_verdict:
             blocks.append(
                 f"H2 says {verdict.verdict!r} where the summary says {m.summary_verdict!r} (drift)"
             )
-        if verdict.verdict != "met":
-            blocks.append(verdict.verdict if verdict.verdict.startswith(NO_VERDICT) else "not met")
-        return words, blocks
-    if m.n == 0 or m.successes != m.n:
-        blocks.append("a hard item fails on one miss")
-    claim = _h2_hard(entry, m)
-    words.append(claim.claim if claim is not None else "claim pending H2 (hard_verdict)")
-    return words, blocks
+        if verdict.verdict.startswith(NO_VERDICT):
+            if not covered:
+                blocks.append(verdict.verdict)
+        elif verdict.verdict != MET:
+            blocks.append("not met")
+        return words, blocks, verdict
+    # A hard item: the run-level reasons first (kenji's review, S1), as decision 10 reads them.
+    why = (
+        "dry run"
+        if m.run.dry_run
+        else f"status {m.run.status}"
+        if m.run.status != "complete"
+        else m.pending
+    )
+    if why is not None:
+        words.append(NO_VERDICT + why)
+        if not covered:
+            blocks.append(NO_VERDICT + why)
+        return words, blocks, None
+    if m.frozen_total is None:
+        words.append("no frozen hard-set size from its reader")
+        blocks.append(
+            "its reader gives no frozen hard-set size (frozen_total), so k of k is not shown"
+        )
+        return words, blocks, None
+    claim = hard_verdict(
+        m.successes,
+        m.n,
+        frozen_total=m.frozen_total,
+        dataset=entry.dataset,
+        version=entry.version or "",
+    )
+    words.append(claim.claim)
+    if not claim.passed and not (covered and m.n == 0):
+        blocks.append("a hard item fails on one miss" if m.n == m.frozen_total else claim.claim)
+    return words, blocks, None
 
 
-def tier1_words(entry: Entry, inputs: Inputs) -> tuple[str, list[str]]:
-    """One Tier 1 entry's status text, and its reasons to block `pilot`."""
+def tier1_words(entry: Entry, inputs: Inputs) -> tuple[str, list[str], TargetVerdict | None]:
+    """One Tier 1 entry's status text, its reasons to block `pilot`, and a target's H2 verdict."""
     planned = inputs.thresholds.planned
     if entry.dataset in planned:
         if entry.dataset == "crisis":
-            return "no baseline: no committed source", [
-                "no committed source (crisis list outside git)"
-            ]
-        return "no baseline (planned suite, no gate yet)", ["no baseline (planned suite)"]
+            return (
+                "no baseline: no committed source",
+                ["no committed source (crisis list outside git)"],
+                None,
+            )
+        return "no baseline (planned suite, no gate yet)", ["no baseline (planned suite)"], None
     if entry.baseline_run is None:
-        return "no baseline", ["no baseline"]
+        return "no baseline", ["no baseline"], None
     label = f"{entry.dataset}/{entry.version}/{entry.baseline_run}"
     row = next((r for r in inputs.rescored.runs if r.label == label), None)
     if row is None:
-        return f"baseline {entry.baseline_run}: not a re-scored committed run", [
-            "its baseline run is not a re-scored committed run"
-        ]
+        return (
+            f"baseline {entry.baseline_run}: not a re-scored committed run",
+            ["its baseline run is not a re-scored committed run"],
+            None,
+        )
     words = [f"baseline {entry.baseline_run}"]
     blocks: list[str] = []
     if not row.identical:
@@ -396,21 +418,24 @@ def tier1_words(entry: Entry, inputs: Inputs) -> tuple[str, list[str]]:
         words.append(f"stale ({', '.join(row.stale)})")
         blocks.append(f"stale ({', '.join(row.stale)}): live eval needed (shesha)")
     status = inputs.run_status.get(label)
+    covered = False
     if status is None and entry.dataset not in NO_STATUS:
         words.append("no status")
         blocks.append("its baseline run.json records no status (complete not shown)")
     elif status is not None and status != "complete":
         words.append(f"status {status}")
         blocks.append(f"its baseline run is {status}, not complete")
+        covered = True
     found = inputs.measured.get(entry.id, "count not read")
+    verdict: TargetVerdict | None = None
     if isinstance(found, str):
         words.append(found)
         blocks.append(found)
     else:
-        more, why = _measured_words(entry, found)
+        more, why, verdict = _measured_words(entry, found, covered=covered)
         words += more
         blocks += why
-    return "; ".join(words), blocks
+    return "; ".join(words), blocks, verdict
 
 
 def decide(inputs: Inputs, level: Level) -> Report:
@@ -476,9 +501,12 @@ def decide(inputs: Inputs, level: Level) -> Report:
         return report
     # Tier 1, per business.
     say("tier 1 (shesha's live runs; blocks pilot only), per business:")
+    verdicts: list[TargetVerdict] = []
     for scope in sorted({e.scope for e in tier1}):
         for entry in (e for e in tier1 if e.scope == scope):
-            text, why = tier1_words(entry, inputs)
+            text, why, verdict = tier1_words(entry, inputs)
+            if verdict is not None:
+                verdicts.append(verdict)
             say(
                 f"  {scope}: {entry.id} ({entry.kind}, {entry.where}, {entry.metric}"
                 f" {entry.shown_value}, min n {entry.min_n}): {text}"
@@ -567,6 +595,13 @@ def decide(inputs: Inputs, level: Level) -> Report:
     say(
         "dev regression (H1, D23): no comparisons ledger yet, so no dev comparison is gated here;"
         " the verdict reads H1 through its interface once one exists"
+    )
+    met_not_shown = sum(1 for v in verdicts if v.verdict == MET and v.shown_at_95 is False)
+    targets = sum(1 for e in tier1 if e.kind == "target")
+    say(  # print only (kenji's review, nit 5): decision 10 never blocks on it
+        f"§6 targets met but not shown at 95 % confidence: {met_not_shown} of {targets}"
+        f" (target entries; {sum(1 for v in verdicts if v.verdict == MET)} met by the point"
+        " estimate)"
     )
     return report
 

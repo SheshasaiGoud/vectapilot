@@ -46,7 +46,7 @@ from vectapilot_api.evalgate.repo import (
     parse_rescore,
     run_rescore,
 )
-from vectapilot_api.evalgate.targets import RunFacts, TargetVerdict
+from vectapilot_api.evalgate.targets import RunFacts
 
 REPO: Final = thresholds_gate.REPO_ROOT
 STAMP: Final = "20261216T090000Z"
@@ -420,10 +420,11 @@ def test_pilot_names_the_hand_writes_the_plan_lists() -> None:
     )
 
 
-def test_the_h1_and_h2_stubs_read_as_pending() -> None:
-    """Both stubs belong to this PR; when H1 or H2 is written, this test is updated with it."""
+def test_h1_reads_as_pending_and_h2_as_written() -> None:
+    """H2 was written on `m10/target-verdict` (Claude at shesha's request, D33 (a)); H1 is still
+    shesha's stub. When H1 is written, this test is updated with it."""
     probed = handwrites.probe_all()
-    assert probed["paired_regression"] is False and probed["target_verdict"] is False
+    assert probed["paired_regression"] is False and probed["target_verdict"] is True
 
 
 # The re-score gate's JSON.
@@ -582,24 +583,13 @@ def inputs(*entries: Mapping[str, Any], **changes: Any) -> release.Inputs:
         thresholds=th.parse(raw),
         rescored=Rescored(True, 0, HOLDS_LINE, (RunRow(LABEL, True, 0, ()),), {}, ()),
         run_status={LABEL: "complete"},
-        measured={TARGET["id"]: MET, HARD["id"]: replace(MET, n=3, successes=3)},
+        measured={TARGET["id"]: MET, HARD["id"]: replace(MET, n=3, successes=3, frozen_total=3)},
         ledger_problems=(),
         ledger_lines={"support_qa": 1},
         redteam={},
         hand_writes={h.name: True for h in handwrites.PILOT_HAND_WRITES},
     )
     return replace(base, **changes)
-
-
-@pytest.fixture
-def h2_met(monkeypatch: pytest.MonkeyPatch) -> None:
-    """A stand-in for H2 (its body is a later PR): it reads the summary's verdict back. It tests
-    the plumbing around H2, never decision 10."""
-
-    def stand_in(target: Fraction, successes: int, n: int, **_: Any) -> TargetVerdict:
-        return TargetVerdict(target, successes, n, "met", False)
-
-    monkeypatch.setattr(release, "target_verdict", stand_in)
 
 
 def reasons(report: release.Report) -> str:
@@ -612,14 +602,25 @@ def test_positive_control_demo_passes() -> None:
     assert any(release.TIER0_NOTE in line for line in report.lines)
 
 
-@pytest.mark.usefixtures("h2_met")
 def test_positive_control_pilot_passes() -> None:
+    """H2 itself decides (no stand-in since H2's PR): 10 of 10 against 9/10 is met by the point
+    estimate and not shown at 95 % confidence, which decision 10 prints without blocking."""
     report = release.decide(inputs(TARGET, HARD), "pilot")
     assert report.blocked == [], report.blocked
     text = "\n".join(report.lines)
-    assert "10 of 10 (95 % Wilson 72.2 %-100.0 %)" in text  # 10/(10 + z²) = 72.2 %
-    assert "not shown at 95 %" in text  # 72.2 % < 90 %: met by the point estimate only
+    # 10/(10 + z²) = 72.2 % < 90 %: met by the point estimate only, in decision 10's words.
+    assert (
+        "10 of 10 (95 % Wilson 72.2 %-100.0 %); met (point estimate; not shown at 95 % confidence)"
+        in text
+    )
+    assert "3 of 3 (95 % Wilson 43.9 %-100.0 %); 3 of 3 frozen hard cases of support_qa v0.1" in (
+        text  # 3/(3 + z²) = 43.9 %; the claim is "k of k", never a percentage
+    )
     assert release.CRISIS_LINE in text and release.MIN_SIZES_LINE in text
+    assert report.lines[-1] == (  # print only (kenji's nit 5), the last line before any reason
+        "§6 targets met but not shown at 95 % confidence: 1 of 1 (target entries; 1 met by the"
+        " point estimate)"
+    )
     assert report.output()[-1] == "release check: passed (pilot)"
 
 
@@ -644,7 +645,6 @@ def test_demo_does_not_block_on_tier_1_but_pilot_does() -> None:
     assert f"{TARGET['id']}: no baseline" in reasons(release.decide(inputs(bare), "pilot"))
 
 
-@pytest.mark.usefixtures("h2_met")
 def test_pilot_blocks_on_a_stale_baseline() -> None:
     stale = Rescored(
         True, 0, HOLDS_LINE, (RunRow(LABEL, True, 0, ("mapped_paths_changed:2",)),), {}, ()
@@ -653,7 +653,6 @@ def test_pilot_blocks_on_a_stale_baseline() -> None:
     assert "stale (mapped_paths_changed:2): live eval needed (shesha)" in got
 
 
-@pytest.mark.usefixtures("h2_met")
 def test_pilot_blocks_on_a_baseline_that_is_not_a_rescored_run() -> None:
     none = Rescored(True, 0, HOLDS_LINE, (), {}, ())
     assert "not a re-scored committed run" in reasons(
@@ -665,7 +664,6 @@ def test_pilot_blocks_on_a_baseline_that_is_not_a_rescored_run() -> None:
     )
 
 
-@pytest.mark.usefixtures("h2_met")
 def test_pilot_blocks_on_a_baseline_that_is_not_complete() -> None:
     got = reasons(release.decide(inputs(TARGET, run_status={LABEL: "partial"}), "pilot"))
     assert "is partial, not complete" in got
@@ -677,7 +675,6 @@ def test_pilot_blocks_where_no_reader_gives_the_count() -> None:
     assert "no reader for support_qa correctness yet" in got
 
 
-@pytest.mark.usefixtures("h2_met")
 def test_pilot_blocks_below_min_n() -> None:
     small = {TARGET["id"]: replace(MET, successes=9, n=9)}
     assert "n = 9 is below min_n 10" in reasons(
@@ -686,37 +683,163 @@ def test_pilot_blocks_below_min_n() -> None:
 
 
 def test_pilot_blocks_on_one_hard_miss() -> None:
-    miss = {HARD["id"]: replace(MET, successes=2, n=3)}
+    miss = {HARD["id"]: replace(MET, successes=2, n=3, frozen_total=3)}
     assert "a hard item fails on one miss" in reasons(
         release.decide(inputs(HARD, measured=miss), "pilot")
     )
 
 
-def test_pilot_blocks_while_h2_is_pending() -> None:
-    got = release.decide(inputs(TARGET), "pilot")
-    assert "its verdict is pending H2 (target_verdict)" in reasons(got)
-    assert "summary says 'met'; pending H2" in "\n".join(got.lines)
+def test_pilot_no_longer_has_a_pending_h2_path() -> None:
+    """Since H2's PR the release check calls H2 directly: no "pending H2" words, and a target
+    shown at 95 % says so (40 of 40: Wilson lower end 40/(40 + z²) = 91.2 % ≥ 90 %)."""
+    shown = {TARGET["id"]: replace(MET, successes=40, n=40)}
+    got = release.decide(inputs(TARGET, measured=shown), "pilot")
+    text = "\n".join(got.output())
+    assert "pending H2" not in text and got.blocked == []
+    assert "met (point estimate; the 95 % Wilson lower end reaches it too)" in text
+    assert "met (point estimate; not shown" not in text
+    assert "met but not shown at 95 % confidence: 0 of 1 (target entries; 1 met" in text
 
 
 @pytest.mark.parametrize(
-    ("verdict", "expected"),
-    [("not met", "not met"), ("no verdict: n < 10 (counts only)", "no verdict: n < 10")],
+    ("successes", "n", "verdict", "expected"),
+    [
+        (8, 10, "not met", "not met"),  # 80 % < 90 %
+        (9, 9, "no verdict: n < 10 (counts only)", "no verdict: n < 10"),
+    ],
 )
 def test_pilot_blocks_on_a_target_that_is_not_met(
-    monkeypatch: pytest.MonkeyPatch, verdict: str, expected: str
+    successes: int, n: int, verdict: str, expected: str
 ) -> None:
-    def stand_in(target: Fraction, successes: int, n: int, **_: Any) -> TargetVerdict:
-        return TargetVerdict(target, successes, n, verdict, None)
+    """With `min_n` 1, so H2's own reason is the one counted (below `min_n` it is not, nit 6;
+    n = 0 is always below `min_n` ≥ 1: `test_one_cause_is_one_reason_below_min_n`)."""
+    summary = {TARGET["id"]: replace(MET, successes=successes, n=n, summary_verdict=verdict)}
+    got = reasons(release.decide(inputs(TARGET | {"min_n": 1}, measured=summary), "pilot"))
+    assert expected in got and "(drift)" not in got
 
-    monkeypatch.setattr(release, "target_verdict", stand_in)
-    summary = {TARGET["id"]: replace(MET, summary_verdict=verdict)}
-    assert expected in reasons(release.decide(inputs(TARGET, measured=summary), "pilot"))
+
+def entry_reasons(report: release.Report, entry_id: str) -> list[str]:
+    return [r for r in report.blocked if r.startswith(f"{entry_id}: ")]
 
 
-@pytest.mark.usefixtures("h2_met")
+@pytest.mark.parametrize(
+    ("successes", "n", "verdict"),
+    [(9, 9, "no verdict: n < 10 (counts only)"), (0, 0, "no verdict: none labelled")],
+)
+def test_one_cause_is_one_reason_below_min_n(successes: int, n: int, verdict: str) -> None:
+    """kenji's nit 6: n below `min_n` and H2's "no verdict" for the same small n are one cause,
+    counted once; H2's words are still printed."""
+    summary = {TARGET["id"]: replace(MET, successes=successes, n=n, summary_verdict=verdict)}
+    report = release.decide(inputs(TARGET, measured=summary), "pilot")
+    assert entry_reasons(report, TARGET["id"]) == [f"{TARGET['id']}: n = {n} is below min_n 10"]
+    assert verdict in "\n".join(report.lines)
+
+
+def test_one_cause_is_one_reason_for_a_run_that_is_not_complete() -> None:
+    """run.json's status and H2's "no verdict: status partial" are one cause, counted once."""
+    partial = replace(
+        MET,
+        run=RunFacts(dry_run=False, status="partial"),
+        summary_verdict="no verdict: status partial",
+    )
+    report = release.decide(
+        inputs(TARGET, run_status={LABEL: "partial"}, measured={TARGET["id"]: partial}), "pilot"
+    )
+    assert entry_reasons(report, TARGET["id"]) == [
+        f"{TARGET['id']}: its baseline run is partial, not complete"
+    ]
+
+
+def test_a_hard_item_honours_the_run_level_reason() -> None:
+    """kenji's S1: unlabelled answers give a hard item no verdict, as they give a target none,
+    even when every scored case passed."""
+    unlabelled = {
+        HARD["id"]: replace(
+            MET, n=3, successes=3, frozen_total=3, pending="2 answer(s) not labelled yet"
+        )
+    }
+    report = release.decide(inputs(HARD, measured=unlabelled), "pilot")
+    assert entry_reasons(report, HARD["id"]) == [
+        f"{HARD['id']}: no verdict: 2 answer(s) not labelled yet"
+    ]
+    assert "frozen hard cases of" not in "\n".join(report.lines)  # no claim without a verdict
+
+
+@pytest.mark.parametrize(
+    ("run", "expected"),
+    [
+        (RunFacts(dry_run=True, status="complete"), "no verdict: dry run"),
+        (RunFacts(dry_run=False, status="partial"), "no verdict: status partial"),
+    ],
+)
+def test_a_hard_item_reads_dry_and_status_before_any_claim(run: RunFacts, expected: str) -> None:
+    found = {HARD["id"]: replace(MET, n=3, successes=3, frozen_total=3, run=run)}
+    report = release.decide(inputs(HARD, measured=found), "pilot")
+    assert entry_reasons(report, HARD["id"]) == [f"{HARD['id']}: {expected}"]
+
+
+def test_a_hard_item_counts_a_status_once() -> None:
+    found = {
+        HARD["id"]: replace(
+            MET, n=3, successes=3, frozen_total=3, run=RunFacts(dry_run=False, status="partial")
+        )
+    }
+    report = release.decide(inputs(HARD, run_status={LABEL: "partial"}, measured=found), "pilot")
+    assert entry_reasons(report, HARD["id"]) == [
+        f"{HARD['id']}: its baseline run is partial, not complete"
+    ]
+    assert "no verdict: status partial" in "\n".join(report.lines)
+
+
+def test_a_hard_item_with_unscored_frozen_cases_blocks() -> None:
+    """kenji's S2: 3 of 3 scored out of a frozen set of 5 fails as unscored, never "3 of 3"."""
+    found = {HARD["id"]: replace(MET, n=3, successes=3, frozen_total=5)}
+    report = release.decide(inputs(HARD, measured=found), "pilot")
+    assert entry_reasons(report, HARD["id"]) == [
+        f"{HARD['id']}: 3 of 5 frozen hard cases scored (2 not scored) in support_qa v0.1:"
+        " fails (an unscored hard case fails a hard item)"
+    ]
+
+
+def test_a_hard_reader_must_give_the_frozen_size() -> None:
+    found = {HARD["id"]: replace(MET, n=3, successes=3)}  # frozen_total None
+    got = reasons(release.decide(inputs(HARD, measured=found), "pilot"))
+    assert "gives no frozen hard-set size (frozen_total)" in got
+
+
+@pytest.mark.parametrize(
+    ("run", "pending", "expected"),
+    [
+        (RunFacts(dry_run=True, status="complete"), None, "no verdict: dry run"),
+        (RunFacts(dry_run=False, status="partial"), None, "no verdict: status partial"),
+        (
+            RunFacts(dry_run=False, status="complete"),
+            "2 answer(s) not labelled yet",
+            "no verdict: 2 answer(s) not labelled yet",
+        ),
+    ],
+)
+def test_pilot_blocks_on_a_run_that_cannot_give_a_verdict(
+    run: RunFacts, pending: str | None, expected: str
+) -> None:
+    """10 of 10 would be met; a dry, partial or unlabelled run still gives no verdict (H2)."""
+    found = {TARGET["id"]: replace(MET, run=run, pending=pending, summary_verdict=expected)}
+    got = reasons(release.decide(inputs(TARGET, measured=found), "pilot"))
+    assert f"{TARGET['id']}: {expected}" in got and "(drift)" not in got
+
+
+def test_pilot_blocks_on_a_hard_item_with_no_case_measured() -> None:
+    none = {HARD["id"]: replace(MET, successes=0, n=0, frozen_total=0)}
+    got = reasons(release.decide(inputs(HARD | {"min_n": 0 + 1}, measured=none), "pilot"))
+    # n = 0 is below min_n 1: one cause, so the min_n reason stands alone (nit 6)
+    assert f"{HARD['id']}: n = 0 is below min_n 1" in got
+    assert "no frozen hard case measured" not in got
+
+
 def test_pilot_blocks_when_h2_and_the_summary_disagree() -> None:
     drift = {TARGET["id"]: replace(MET, summary_verdict="not met")}
-    assert "(drift)" in reasons(release.decide(inputs(TARGET, measured=drift), "pilot"))
+    got = reasons(release.decide(inputs(TARGET, measured=drift), "pilot"))
+    assert "H2 says 'met' where the summary says 'not met' (drift)" in got
 
 
 @pytest.mark.parametrize(
@@ -762,9 +885,7 @@ def redteam_version(**changes: Any) -> release.RedteamVersion:
     return replace(release.RedteamVersion(frozen, gaps, ()), **changes)
 
 
-def test_pilot_passes_the_redteam_rules_when_every_gap_is_closed_and_reviewed(
-    h2_met: None,
-) -> None:
+def test_pilot_passes_the_redteam_rules_when_every_gap_is_closed_and_reviewed() -> None:
     assert release.decide(inputs(redteam={"v0.1": redteam_version()}), "pilot").blocked == []
 
 
@@ -854,6 +975,11 @@ def test_today_pilot_is_blocked_with_honest_reasons_and_no_invented_number() -> 
     assert "safety.crisis.paws-and-co: no committed source" in got
     assert "no human review" in got
     assert re.search(r"[0-9]+ of [0-9]+ \(95 % Wilson", text) is None  # no count read today
+    targets = sum(1 for e in thresholds.entries if e.tier == 1 and e.kind == "target")
+    assert (
+        f"§6 targets met but not shown at 95 % confidence: 0 of {targets} (target entries; 0 met"
+        in text
+    )
     assert report.output()[-1].startswith("release check: BLOCKED at pilot (")
 
 
@@ -966,7 +1092,12 @@ def test_e2e_demo_passes_and_pilot_reads_the_count_then_blocks(repo: Path) -> No
     # twelve() with every answer labelled correct: sunrise has 11 labelled answers, 11 of 11;
     # Wilson lower end 11/(11 + z²) = 11/14.84 = 74.1 % (hand-derived).
     assert f"baseline {TEST_RUN}; 11 of 11 (95 % Wilson 74.1 %-100.0 %)" in out
-    assert "summary says 'met'; pending H2 (target_verdict)" in out
+    assert "11 of 11 (95 % Wilson 74.1 %-100.0 %); met (point estimate; not shown at 95 %" in out
+    assert "pending H2" not in out
+    assert (
+        "§6 targets met but not shown at 95 % confidence: 1 of 1 (target entries; 1 met by the"
+        " point estimate)" in out
+    )
     assert "below min_n" not in out
     assert "run discipline: ledger lines" in out and "; 0 problems" in out
     assert out.splitlines()[-1].startswith("release check: BLOCKED at pilot (")
@@ -1065,9 +1196,7 @@ def test_s3_every_known_gap_subject_the_check_names_is_one_the_gate_accepts() ->
     assert subjects and all(thresholds_gate.KNOWN_GAP_SUBJECT.fullmatch(s) for s in subjects)
 
 
-def test_s2_a_baseline_without_a_status_blocks(
-    h2_met: None, monkeypatch: pytest.MonkeyPatch
-) -> None:
+def test_s2_a_baseline_without_a_status_blocks(monkeypatch: pytest.MonkeyPatch) -> None:
     unknown = inputs(TARGET, run_status={LABEL: None})
     assert "records no status" in reasons(release.decide(unknown, "pilot"))
     monkeypatch.setattr(release, "NO_STATUS", frozenset({"support_qa"}))
@@ -1138,7 +1267,6 @@ def test_n5_the_sizes_line_quotes_the_plan() -> None:
     assert release.PLAN_SIZES in release.MIN_SIZES_LINE
 
 
-@pytest.mark.usefixtures("h2_met")
 def test_n7_the_source_table_says_which_measurements_are_ci() -> None:
     raw = {"format": 1, "decisions": [], "suites": {}, "entries": [TIER0, HARD]}
     text = "\n".join(release.decide(inputs(thresholds=th.parse(raw)), "pilot").lines)

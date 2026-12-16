@@ -251,6 +251,24 @@ def test_red_proof_a_percentage_value_fails(unit: str, value: object) -> None:
     assert any(p.startswith(f"entry {LOOSENED}: value") for p in found), found
 
 
+@pytest.mark.parametrize(("value", "refused"), [("0/1", True), ("1/100", False), ("1/1", False)])
+def test_a_target_rate_of_zero_fails(value: str, refused: bool) -> None:
+    """kenji's review of M10 H2, Q4: a target of 0 is always met, so it is refused (a tightening;
+    above 1 was refused already). A proposal source keeps §6's own value check out of the way."""
+    doc = shipped()
+    entry(doc, LOOSENED).update(value=value, source=PROPOSAL, decided_by=None, decided_on=None)
+    found = problems(with_doc(doc), None)
+    hit = f"entry {LOOSENED}: value 0/1: a target rate is above 0 (0 is always met)"
+    assert (hit in found) is refused, found
+
+
+def test_a_count_of_zero_stays_valid() -> None:
+    """Only `kind: target` rates: the canary's leak count "at most 0" is not refused by Q4."""
+    doc = shipped()
+    assert entry(doc, "leaks.canary")["value"] == 0
+    assert not [p for p in problems(with_doc(doc), None) if "a target rate is above 0" in p]
+
+
 def test_red_proof_a_ratchet_edited_the_wrong_way_fails() -> None:
     doc = shipped()
     entry(doc, "ratchet.redteam.hard-passed")["value"] = 25

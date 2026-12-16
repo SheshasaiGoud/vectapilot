@@ -839,6 +839,13 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
 | Cross-business leaks | the canary suite ($0, every CI run) plus redteam K, and the smoke probe on the target stack | CI run of the deployed SHA | green on the deployed SHA | none |
 | Tool-write safety (zero unconfirmed writes) | tool_calls v0.1 once frozen | `tooleval` ledger | complete, non-dry | none |
 
+  **Every hard row's reader supplies the frozen hard-set size** (`frozen_total`, from that
+  version's `freeze.json`; kenji's review of H2, S2, 2026-12-16): "k of k" means the whole frozen
+  hard set, so H2 (`targets.hard_verdict`) passes only when every frozen case was scored and
+  passed, and fails "n of N frozen hard cases scored (M not scored)" otherwise; a reader that
+  gives no size blocks `pilot`. No hard reader exists yet (`measure.py`), so this is a requirement
+  on each one as it lands, not a change to `thresholds.json`.
+
   Round 3 (kenji M4, m5, m6): the three added recall rows are the safety data the other
   datasets already define (`pilot` needs M4's `route_message` for health types, and ADR 0015's
   claim is "0 of n safety rows missed"). Crisis recall has **no committed source**:
@@ -984,6 +991,28 @@ CLAUDE.md rule 2 makes eval metric functions the human's. M10's two candidates:
   (kenji m1, extraction part deferred). tooleval's "Target 0" metrics (`tooleval/metrics.py`)
   are hard items, not decision-10 targets. Its guide states that at the minimum sizes every
   per-business verdict is "no verdict" (kenji M7).
+  - **Built (Claude at shesha's request, D33 (a), 2026-12-16, on `m10/target-verdict`; for
+    shesha's review and explain-back):** `target_verdict` and `hard_verdict` in
+    `evalgate/targets.py`, plus `verdict_text` (decision 10's words, equal to
+    `evalrun/report.py`'s `_verdict_text` by a test); arguments are checked first, so a bad call
+    raises a plain `ValueError` even on a dry run. The strict-xfail switch is gone; PR 4's tests
+    still run `_target_row` as the oracle on the same inputs (nothing in `evalrun/` edited or
+    moved, R10), beside added boundary tests (the point estimate and the lower end exactly at the
+    target, 34 vs 35 of 35, n = 9 vs 10, a hard item at k − 1 of k, Wilson 30 of 30 ≈ 88.6 % and
+    12 of 12 ≈ 75.8 %). The release check calls H2 directly: its "pending H2" seam is removed, a
+    target prints decision 10's words, a hard entry blocks on H2's own `passed`, and the H2
+    probe reads "written", so `pilot` on `main` lists 5 pending hand-writes, not 6 (still
+    blocked: no Tier 1 baseline exists). H1 is untouched. Guide
+    `docs/learning/m10-target-verdict.md` (open questions in its §5); mutation-checked.
+  - **After kenji's review (2026-12-16; no blocker, statistics verified), same commit:**
+    a hard entry honours the run-level reasons (dry, status, unlabelled) before any claim (S1);
+    `hard_verdict` takes `frozen_total` and claims "k of k" only for the whole frozen hard set
+    (S2; the reader requirement is in PR 4's hard-gate table); the bool guards, target 1 and
+    `rate_min_n` ∈ {1, 12} pinned, `verdict_text` checked on every oracle call; a print-only
+    "§6 targets met but not shown at 95 % confidence: k of m" line; one reason per cause in the
+    count (below `min_n`, or a baseline that is not complete, H2's "no verdict" is printed, not
+    counted again); a test pins the oracle's one divergence (a dry run with k > n, Q3); and
+    `scripts/thresholds_gate.py` refuses a `kind: target` rate of 0 (Q4, a tightening).
 - The team provides stubs, strict-xfail tests and a guide (`docs/learning/m10-regression.md`)
   for H1 (shesha's); each on its own branch and PR, reviewed by noah and
   mutation-checked; explain-backs are shesha's.
