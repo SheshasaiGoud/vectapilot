@@ -2,7 +2,7 @@
  * The staff login page's logic (M8 PR 5; D4 (a), S3, S5, S18, WCAG 3.3.8): the fragment is read,
  * then cleared from the address bar before any request; the token goes as JSON to the login
  * route; a 204 goes to the dashboard; nothing to type; "Try again" only when the link was not
- * used (503) or no answer came.
+ * used (503, or M10 PR 9's 429 from the client's login window) or no answer came.
  */
 
 import assert from "node:assert/strict";
@@ -15,7 +15,7 @@ const TOKEN = `sunrise-clinic.${"A".repeat(40)}b_-`;
 const HASH = `#b=sunrise-clinic&t=${TOKEN}`;
 const LOGIN = "POST /v1/staff/login";
 
-function login(hash: string, api: FakeApi) {
+function login(hash: string, api: FakeApi, timers = new ManualTimers()) {
   const events: string[] = [];
   const reads = { count: 0 };
   const controller = new LoginController({
@@ -23,7 +23,7 @@ function login(hash: string, api: FakeApi) {
       events.push(`fetch ${input}`);
       return api.fetch(input, init);
     },
-    timers: new ManualTimers(),
+    timers,
     readHash: () => {
       reads.count += 1;
       return hash;
@@ -85,6 +85,42 @@ describe("the login link", () => {
     controller.start();
     await settle();
     assert.equal(controller.getSnapshot().phase, "try_again");
+    controller.retry();
+    await settle();
+    assert.equal(api.calls.length, 2);
+    assert.deepEqual(api.calls[1].body, { token: TOKEN });
+    assert.equal(events.at(-1), `go ${DASHBOARD_PATH}`);
+  });
+
+  test("limits-unavailable (M10 PR 9): the link was not used, so Try again sends the same token", async () => {
+    const api = new FakeApi().on(LOGIN, fixture("login", "limits-unavailable"), fixture("login", "ok"));
+    const { controller, events } = login(HASH, api);
+    controller.start();
+    await settle();
+    assert.equal(controller.getSnapshot().phase, "try_again");
+    controller.retry();
+    await settle();
+    assert.equal(api.calls.length, 2);
+    assert.deepEqual(api.calls[1].body, { token: TOKEN });
+    assert.equal(events.at(-1), `go ${DASHBOARD_PATH}`);
+  });
+
+  test("rate-limited (M10 PR 9): Try again waits for Retry-After, then sends the same token", async () => {
+    const timers = new ManualTimers();
+    const api = new FakeApi().on(LOGIN, fixture("login", "rate-limited"), fixture("login", "ok"));
+    const { controller, events } = login(HASH, api, timers);
+    controller.start();
+    await settle();
+    assert.deepEqual(controller.getSnapshot(), { phase: "rate_limited", businessId: "sunrise-clinic", waiting: true });
+    controller.retry(); // still waiting: nothing is sent
+    await settle();
+    assert.equal(api.calls.length, 1);
+    await timers.advance(41_999); // the fixture's retry_after_seconds is 42
+    controller.retry();
+    await settle();
+    assert.equal(api.calls.length, 1);
+    await timers.advance(1);
+    assert.equal(controller.getSnapshot().waiting, false);
     controller.retry();
     await settle();
     assert.equal(api.calls.length, 2);

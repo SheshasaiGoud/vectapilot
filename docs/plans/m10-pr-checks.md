@@ -567,6 +567,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N2 | Exact search's revisit trigger on the target hardware (ADR 0008; ananya m5) | M11 | staging never reads the knowledge base; "not measured in M10" |
 | N3 | Reindex and a model check on deployed stacks (ananya M4) | PR 8, PR 7 | `kb reindex` (human-only) and a per-business count of chunks whose model differs |
 | N4 | A fit-free regression split for intents (kenji B1 (c)) | D23, intents v0.2 | none until v0.2 is planned (decided 2026-12-09); dev is the router's fitting set |
+| N5 | Urgent-queue flood **grouping** for staff attention (D19 (b); zara's PR 9 review) | before M11 (a gap, owned by diego and sofia) | PR 9 built the input side only: per-client windows on session creation and the per-session and per-business message windows, with the red-flag screen before every limit, so the API never drops or delays an urgent hand-off. Nothing groups a burst in the queue: one /48 holds 65,536 /64 client windows, so a burst of planted urgent items can still bury a real one in staff attention (each stays listed, counted and announced). Grouping needs a queue field or column and its UI; due before M11's real traffic |
 
 **Contradictions the sweep found, and how this plan resolves them (decided 2026-12-09 with the D-numbers named):**
 1. A paid gate or judge "in CI" vs ADR 0007 → R1 and D21: the CI gate is $0; paid runs stay
@@ -1238,6 +1239,35 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   still hands off as urgent.
 - M3's goldens stay byte-identical (`/v1/answer` is untouched).
 - **Window:** may merge.
+- **Built (diego, 2026-12-16; zara's review applied; proposals where marked):**
+  - `VECTAPILOT_SURFACE` set to `widget` or `staff` (`surfaces.py`). Unset mounts both, in
+    local, test and ci only (`BOTH_SURFACES_ENVIRONMENTS`); a deployed app without a surface does
+    not start. The header routes go on the widget surface, where `HEADER_ENVIRONMENTS` still
+    refuses them. The staff app's `public_origin` is the origin PR 8's `issue-link` reads as
+    `VECTAPILOT_STAFF_PUBLIC_ORIGIN`: the two must be equal.
+  - Idle timeout (D12 (a)): a Redis activity window per staff session, no migration. Login opens
+    it inside its transaction, so a failure rolls back the link's use. A member's request renews
+    it with `PEXPIRE`, which never recreates it. Redis down is the typed 503 (fail closed).
+    `staff_idle_timeout_seconds` is 1,800 [proposal, not a measurement] and is set explicitly on a
+    deployed environment (D18). Logout skips the window: revoking is always safe.
+  - **Polls check, never renew (decided by shesha, 2026-12-16; zara's should-fix 3).** The
+    dashboard's automatic reads (the 10 s queue poll, the automatic retry of who is signed in and
+    the page it loads) send `X-VP-Poll: 1`. On such a request `require_staff` only reads the window
+    (`PTTL` > 0), never `PEXPIRE`s it, so a dashboard left open signs out after the idle timeout
+    and shows its signed-out state (no silent re-login). The marker can only take renewal away:
+    any value counts, and a request that sends it falsely loses only its own renewal.
+  - Limiter (D19 (b)): a per-client window on session creation (beside the per-business one) and
+    on staff login (client only: still no per-business login window, step B3). The client is a
+    16-hex HMAC of `business_id` and the ASGI peer address (IPv6 by its /64), under a random key
+    per process that rotates hourly [proposal]. Only `request.client` is read. No raw address is
+    stored or logged: the uvicorn access line writes `-` for the client. Login's 429 leaves the
+    link unused; the login page shows neutral words with no numbers and keeps Try again disabled
+    until `Retry-After` has passed.
+  - Proxy trust (zara's must-hold before PR 14): a deployed app does not start unless
+    `FORWARDED_ALLOW_IPS` or `UVICORN_FORWARDED_ALLOW_IPS` is set, is never `*` or a network
+    covering every address, is not loopback only, and lists addresses or networks only; nor with
+    `UVICORN_UDS` or `UVICORN_FD` set, or `UVICORN_PROXY_HEADERS` off (`proxy.py`).
+  - Flood grouping for staff attention is deferred: ledger N5.
 
 ## PR 10 — `m10/spend-controls` (diego; zara reviews, noah the arithmetic) · M · after PR 5 · [D4, D17]
 - Built and **off**; nothing in M10 makes a paid call.
@@ -1316,6 +1346,10 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
 - **Window:** may merge.
 
 ## PR 14 — `m10/deploy-workflow` (sofia; noah the gate wiring, diego the release task, zara reviews) · L · after PR 4, PR 7, PR 13 and D35's deny rules (shesha's settings) · [D1, D6, D8, D19, D35]
+- **Proxy trust through the environment only** (PR 9, D19 (b)): each app spec sets
+  `FORWARDED_ALLOW_IPS` to the platform proxy's addresses or networks, read on the day [to verify],
+  and the run command adds no `--forwarded-allow-ips`, `--uds`, `--fd` or `--no-proxy-headers`
+  flag. A flag overrides the variable and is invisible to the app's startup check (`proxy.py`).
 - `.github/workflows/deploy.yml`, `workflow_dispatch` with `environment`, `sha` and `mode`
   (`deploy` | `rollback`); concurrency one per environment, never cancelled mid-run; no
   `id-token: write` (D1 (a): DigitalOcean documents no OIDC); third-party actions
@@ -1410,6 +1444,10 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   on staging" (leo m1).
 - The eval harnesses keep refusing anything outside local, test and ci: M10 does not point them
   at a deployed host.
+- **Client windows, black box** (zara's PR 9 review; $0): against the widget host, N + 1 session
+  creations, where N is `session_limit_client_per_minute` for that environment. Each one carries a
+  different spoofed `X-Forwarded-For` and `do-connecting-ip`. The last one must be a 429: a
+  client header can never name a new client.
 - `/readyz` queries Postgres and Redis on every hit and is public: its result is cached for a
   short time [proposal] or the route is restricted (zara m5).
 

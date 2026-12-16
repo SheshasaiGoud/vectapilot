@@ -28,6 +28,29 @@
       },
       "note": "the login could not be stored: the link stays unused (one transaction), so trying again may work"
     },
+    "limits-unavailable": {
+      "status": 503,
+      "model": "TypedError",
+      "body": {
+        "detail": "logins cannot be checked now; try again later",
+        "error": "limits_unavailable"
+      },
+      "note": "M10 PR 9: Redis could not check the client's login window (or open the session's activity window): the link stays unused, so trying again may work"
+    },
+    "rate-limited": {
+      "status": 429,
+      "model": "RateLimited",
+      "headers": {
+        "Retry-After": "42"
+      },
+      "body": {
+        "detail": "too many requests: retry after the number of seconds given",
+        "error": "rate_limited",
+        "retry_after_seconds": 42,
+        "guidance": []
+      },
+      "note": "M10 PR 9 (D19 (b)): this client's login window is full; checked before the link is read, so it stays unused"
+    },
     "cross-site": {
       "status": 403,
       "model": "TypedError",

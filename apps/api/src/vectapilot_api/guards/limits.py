@@ -7,6 +7,10 @@ is a fixed slug (`RouteSlug`), never a path. `h` is the first 16 hex characters 
 reference is a short slug), never called anonymous. The business in the hash gives `cust-001`
 two different hashes in two businesses. From M8 (S4) a widget session's reference is `s-` plus
 its uuid's hex, so its segment is not enumerable; the hash and the grammar stay.
+M10 PR 9 (D19 (b)) adds two forms: a client's window, `vp:{business_id}:rl:{route_slug}:ip-{h}`,
+where `h` is `guards.clients.ClientHasher`'s 16 hex (an HMAC of the client's IP address under a
+process-local key replaced every hour: never the address, and not reversible by enumeration), and
+a staff session's activity window, `vp:{business_id}:idle:{session_uuid_hex}` (below).
 
 **Limits** (`admit`): a per-business window (`all`, the real control) and, when the request names
 a customer, a per-customer window (advisory: client-asserted on the header routes; on the widget,
@@ -23,6 +27,19 @@ loaded with `register_script`: redis-py sends EVALSHA and reloads the script on 
 Redis restart. A window is fixed: it starts at its first request and its key expires with it. A
 refusal raises `GuardRefused(LIMIT)` with the longest full window's remaining seconds as
 `Retry-After`.
+M10 PR 9 (D19 (b)) adds a **per-client window** (`admit(..., client=...)`, `LimitPolicy.clients`)
+on creating a customer session and on staff login, checked in the same script as the route's other
+windows. Staff login (`RouteSlug.STAFF_LOGIN`, `LimitPolicy.client_only`) has the client window
+only: a per-business login window would let anyone lock a business's staff out (step B3).
+
+**The staff activity window** (`open_activity`, `renew_activity`, `check_activity`; M10 PR 9,
+D12 (a)): the idle timeout beside a staff session's absolute lifetime, kept here so that no column
+is needed. Login sets `vp:{business_id}:idle:{session}` with a TTL of `staff_idle_timeout_seconds`;
+a staff request a member made renews it with one `PEXPIRE`, which never recreates a key that has
+expired, so a session idle past the timeout stays refused for the rest of its life (a Redis
+recreate refuses every staff session alike: staff log in again with a new link). A dashboard poll
+(shesha 2026-12-16) only reads it with one `PTTL` (open while more than 0 ms remain), so an open
+dashboard left alone still signs out. Bounded and failing closed like every call here.
 
 **Budgets** (`reserve`, `settle`, `remaining`): per business per UTC day, in integer micro-USD
 rounded up (`micro_usd`). One conditional script reserves (`RESERVE_SCRIPT`: GET, compare with the
@@ -62,7 +79,9 @@ from decimal import ROUND_CEILING, Decimal
 from enum import StrEnum
 from types import MappingProxyType
 from typing import TYPE_CHECKING, Final, Protocol, Self
+from uuid import UUID
 
+from fastapi import Request
 from fastapi.responses import JSONResponse
 
 from vectapilot_api.guards.types import DecidedBy, GuardAction, GuardDecision, RouteSlug
@@ -77,6 +96,8 @@ if TYPE_CHECKING:
 
 KEY_PREFIX: Final = "vp"
 CUSTOMER_HASH_HEX: Final = 16
+CLIENT_SEGMENT_PREFIX: Final = "ip-"
+"""A client window's segment is `ip-` and `guards.clients`' 16 hex, never a customer's 16 hex."""
 MICRO_USD_PER_USD: Final = 1_000_000
 BUDGET_TTL_SECONDS: Final = 2 * 24 * 60 * 60
 """How long a day's budget key lives [proposal]: two days, so a call reserved just before UTC
@@ -88,11 +109,13 @@ _BUSINESS_ID: Final = r"[a-z0-9]+(?:-[a-z0-9]+)*"
 _ROUTES: Final = "|".join(re.escape(route.value) for route in RouteSlug)
 KEY_GRAMMAR: Final = re.compile(
     rf"^{KEY_PREFIX}:(?P<business>{_BUSINESS_ID})"
-    rf":(?:rl:(?:{_ROUTES}):(?:all|[0-9a-f]{{{CUSTOMER_HASH_HEX}}})|budget:[0-9]{{8}})$"
+    rf":(?:rl:(?:{_ROUTES}):(?:all|(?:{CLIENT_SEGMENT_PREFIX})?[0-9a-f]{{{CUSTOMER_HASH_HEX}}})"
+    rf"|budget:[0-9]{{8}}|idle:[0-9a-f]{{32}})$"
 )
 """Every key this module writes (G9's closed grammar); the key-scan canary checks each `vp:` key
 against it (G12)."""
 _CUSTOMER_REF: Final = re.compile(CUSTOMER_REF_PATTERN)
+CLIENT_HASH: Final = re.compile(rf"[0-9a-f]{{{CUSTOMER_HASH_HEX}}}")
 _ERROR_TYPE: Final = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,99}$")
 
 RATE_LIMITED: Final = "rate_limited"
@@ -189,6 +212,20 @@ def rate_key(business_id: str, route: RouteSlug, customer_ref: str | None = None
     return f"{KEY_PREFIX}:{_business(business_id)}:rl:{RouteSlug(route).value}:{scope}"
 
 
+def client_rate_key(business_id: str, route: RouteSlug, client: str) -> str:
+    """`vp:{business_id}:rl:{route}:ip-{client}`: a client's window (M10 PR 9). `client` is
+    `guards.clients.ClientHasher`'s 16 hex, never an address."""
+    if not CLIENT_HASH.fullmatch(client):
+        raise ValueError("a client is named by its 16-hex hash, never an address")
+    route_slug = RouteSlug(route).value
+    return f"{KEY_PREFIX}:{_business(business_id)}:rl:{route_slug}:{CLIENT_SEGMENT_PREFIX}{client}"
+
+
+def activity_key(business_id: str, session_id: UUID) -> str:
+    """`vp:{business_id}:idle:{session uuid hex}`: a staff session's activity window."""
+    return f"{KEY_PREFIX}:{_business(business_id)}:idle:{UUID(str(session_id)).hex}"
+
+
 def budget_key(business_id: str, day: date) -> str:
     """`vp:{business_id}:budget:{yyyymmdd}`, the UTC day's budget."""
     return f"{KEY_PREFIX}:{_business(business_id)}:budget:{day:%Y%m%d}"
@@ -238,19 +275,57 @@ class LimitPolicy:
 
     `customers` (M8 PR 2): a route's own per-customer window, used instead of `customer` for that
     route only. A widget session reading its hand-off's status has its own placeholders
-    (`handoff_poll_limit_*`, S17); every other route keeps `customer`."""
+    (`handoff_poll_limit_*`, S17); every other route keeps `customer`.
+
+    `clients` (M10 PR 9, D19 (b)): the per-client window of the routes that have one (creating a
+    customer session, staff login); `admit` refuses a client on any other route. `client_only`:
+    the routes without a per-business window (staff login, step B3), which need a client.
+    `staff_idle_s`: the staff activity window's length (`staff_idle_timeout_seconds`)."""
 
     business: Window
     customer: Window
     budget_micro_usd: int
     routes: Mapping[RouteSlug, Window] = field(default_factory=dict)
     customers: Mapping[RouteSlug, Window] = field(default_factory=dict)
+    clients: Mapping[RouteSlug, Window] = field(default_factory=dict)
+    client_only: frozenset[RouteSlug] = frozenset()
+    staff_idle_s: int = 1_800
 
     def __post_init__(self) -> None:
         if self.budget_micro_usd < 1:
             raise ValueError("a day's budget is at least one micro-USD")
+        if self.staff_idle_s < 1:
+            raise ValueError("the activity window is at least one second")
+        if not self.client_only <= set(self.clients):
+            raise ValueError("a route without a business window needs a client window")
         object.__setattr__(self, "routes", MappingProxyType(dict(self.routes)))
         object.__setattr__(self, "customers", MappingProxyType(dict(self.customers)))
+        object.__setattr__(self, "clients", MappingProxyType(dict(self.clients)))
+        object.__setattr__(self, "client_only", frozenset(self.client_only))
+
+    def windows(
+        self,
+        business_id: str,
+        route: RouteSlug,
+        customer_ref: str | None = None,
+        client: str | None = None,
+    ) -> list[tuple[str, Window]]:
+        """The keys and windows one `admit` checks, in order: the business's (unless the route is
+        `client_only`), the customer's when named, the client's when named. A client on a route
+        without a client window, or a `client_only` route without one, is a ValueError."""
+        found: list[tuple[str, Window]] = []
+        if route not in self.client_only:
+            found.append((rate_key(business_id, route), self.business_window(route)))
+        elif client is None:
+            raise ValueError("this route counts clients only: name the client")
+        if customer_ref is not None:
+            found.append((rate_key(business_id, route, customer_ref), self.customer_window(route)))
+        if client is not None:
+            window = self.clients.get(route)
+            if window is None:
+                raise ValueError("this route has no client window")
+            found.append((client_rate_key(business_id, route, client), window))
+        return found
 
     def business_window(self, route: RouteSlug) -> Window:
         """The per-business window of `route`: its own when it has one, else `business`."""
@@ -279,6 +354,14 @@ class LimitPolicy:
                     settings.handoff_poll_limit_session_per_minute, WINDOW_SECONDS
                 ),
             },
+            clients={
+                RouteSlug.SESSION: Window(settings.session_limit_client_per_minute, WINDOW_SECONDS),
+                RouteSlug.STAFF_LOGIN: Window(
+                    settings.staff_login_limit_client_per_minute, WINDOW_SECONDS
+                ),
+            },
+            client_only=frozenset({RouteSlug.STAFF_LOGIN}),
+            staff_idle_s=settings.staff_idle_timeout_seconds,
         )
 
 
@@ -295,9 +378,15 @@ class Limiter(Protocol):
     method raises `GuardRefused` to refuse, never returns a refusal."""
 
     async def admit(
-        self, business_id: str, route: RouteSlug, customer_ref: str | None = None
+        self,
+        business_id: str,
+        route: RouteSlug,
+        customer_ref: str | None = None,
+        *,
+        client: str | None = None,
     ) -> None:
-        """Count one request in every window, or raise `GuardRefused(LIMIT)` and count none."""
+        """Count one request in every window, or raise `GuardRefused(LIMIT)` and count none.
+        `client`: `guards.clients.ClientHasher`'s hash, on a route with a client window."""
         ...
 
     async def reserve(self, business_id: str, amount_micro_usd: int) -> Reserved:
@@ -311,6 +400,34 @@ class Limiter(Protocol):
     async def remaining(self, business_id: str) -> int:
         """Today's unreserved budget (the route's pre-check, G9)."""
         ...
+
+
+class ActivityWindows(Protocol):
+    """The staff activity window (M10 PR 9, D12 (a); module docstring): `RedisLimiter` and
+    `FakeLimiter` are both this and a `Limiter`, and the staff routes read it from the same
+    `app.state.limiter` (`get_activity`). Its own protocol, so a stand-in that only limits (M3's
+    goldens' `UnusedLimiter`) stays a `Limiter`."""
+
+    async def open_activity(self, business_id: str, session_id: UUID) -> None:
+        """Start a new staff session's activity window (login)."""
+        ...
+
+    async def renew_activity(self, business_id: str, session_id: UUID) -> bool:
+        """Renew a staff session's activity window: False when it has expired (or never existed),
+        which never recreates it. A Redis failure raises `GuardRefused(UNAVAILABLE)`."""
+        ...
+
+    async def check_activity(self, business_id: str, session_id: UUID) -> bool:
+        """Whether a staff session's activity window is still open, without renewing it (a
+        dashboard poll, shesha 2026-12-16): False when it has expired or never existed. A Redis
+        failure raises `GuardRefused(UNAVAILABLE)`."""
+        ...
+
+
+def get_activity(request: Request) -> ActivityWindows:
+    """The app's activity windows: its limiter (`create_app`)."""
+    activity: ActivityWindows = request.app.state.limiter
+    return activity
 
 
 async def require_budget(limiter: Limiter, business_id: str, needed_micro_usd: int) -> None:
@@ -450,13 +567,14 @@ class RedisLimiter:
         raise GuardRefused(RefusalKind.UNAVAILABLE, error_type=failure)
 
     async def admit(
-        self, business_id: str, route: RouteSlug, customer_ref: str | None = None
+        self,
+        business_id: str,
+        route: RouteSlug,
+        customer_ref: str | None = None,
+        *,
+        client: str | None = None,
     ) -> None:
-        windows = [(rate_key(business_id, route), self._policy.business_window(route))]
-        if customer_ref is not None:
-            windows.append(
-                (rate_key(business_id, route, customer_ref), self._policy.customer_window(route))
-            )
+        windows = self._policy.windows(business_id, route, customer_ref, client)
         keys = [key for key, _ in windows]
         args = [part for _, w in windows for part in (w.limit, w.period_s * 1000)]
 
@@ -466,6 +584,40 @@ class RedisLimiter:
         allowed, ttl_ms = await self._bounded(run)
         if allowed != 1:
             raise GuardRefused(RefusalKind.LIMIT, retry_after_s=max(1, math.ceil(ttl_ms / 1000)))
+
+    async def open_activity(self, business_id: str, session_id: UUID) -> None:
+        key = activity_key(business_id, session_id)
+        idle_ms = self._policy.staff_idle_s * 1000
+
+        async def run() -> object:
+            return await self._redis.set(key, 1, px=idle_ms)
+
+        if await self._bounded(run) is not True:
+            raise GuardRefused(RefusalKind.UNAVAILABLE, error_type="UnexpectedReply")
+
+    async def renew_activity(self, business_id: str, session_id: UUID) -> bool:
+        key = activity_key(business_id, session_id)
+        idle_ms = self._policy.staff_idle_s * 1000
+
+        async def run() -> object:
+            return await self._redis.pexpire(key, idle_ms)  # 0 for a key that is gone: no create
+
+        renewed = await self._bounded(run)
+        if renewed not in (True, False, 0, 1):
+            raise GuardRefused(RefusalKind.UNAVAILABLE, error_type="UnexpectedReply")
+        return bool(renewed)
+
+    async def check_activity(self, business_id: str, session_id: UUID) -> bool:
+        key = activity_key(business_id, session_id)
+
+        async def run() -> object:
+            return await self._redis.pttl(key)  # read only: -2 gone, -1 no expiry, else ms left
+
+        left = await self._bounded(run)
+        if not isinstance(left, int) or isinstance(left, bool):
+            raise GuardRefused(RefusalKind.UNAVAILABLE, error_type="UnexpectedReply")
+        # A window without an expiry was never written by `open_activity`: closed (fail closed).
+        return left > 0
 
     async def reserve(self, business_id: str, amount_micro_usd: int) -> Reserved:
         if amount_micro_usd < 0:

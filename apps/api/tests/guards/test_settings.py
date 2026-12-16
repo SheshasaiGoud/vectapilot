@@ -52,6 +52,7 @@ PRODUCTION: Final[dict[str, Any]] = {
     "voyage_api_key": "not-a-real-key",
     "public_origin": "https://api.vectapilot.example",  # production needs one (M8 PR 1)
     "trace_store": "on",  # a deployed environment needs it (M10 PR 5, P1)
+    "surface": "widget",  # a deployed app names its one surface (M10 PR 9, D7 (a))
 }
 GUARD_ENV: Final = (
     "VECTAPILOT_GUARD_ROUTES",

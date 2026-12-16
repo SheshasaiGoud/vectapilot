@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 from sqlalchemy.ext.asyncio import AsyncEngine
 
-from tests.conftest import make_settings, without_owner_url
+from tests.conftest import make_settings, trusted_proxy, without_owner_url
 from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL, deployed_settings
 from vectapilot_api import db
 from vectapilot_api.db import (
@@ -47,8 +47,10 @@ from vectapilot_api.transport import (
 
 @pytest.fixture(autouse=True)
 def no_owner_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CI's `api` job sets the owner URL for the whole job; a deployed API refuses it (R5)."""
+    """CI's `api` job sets the owner URL for the whole job; a deployed API refuses it (R5). A
+    deployed API also needs uvicorn's proxy trust named (M10 PR 9, `proxy`)."""
     without_owner_url(monkeypatch)
+    trusted_proxy(monkeypatch)
 
 
 SECRET: Final = "canary-pw-61b0"  # noqa: S105 (a test canary)

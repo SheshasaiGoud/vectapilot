@@ -16,6 +16,14 @@ seed (`tests.tools.sandbox_db.seeded`) and served with a copy of Paws & Co's `to
 own id (`tool_folder`, a `veterinary` business), its guidance in its guard file (a health
 business's enabled widget needs it, S8), the same minimal widget file, and the limiter in memory
 (Redis is not what these tests are about).
+
+**M10 PR 9: the bait staff sessions' activity windows.** The canary plants its staff sessions in
+Postgres (`sessions.plant_app_sessions`), never through a login, so no activity window exists for
+them and every staff request would be the idle 401 (D12 (a)). `served_widgets` opens one for each
+live bait staff session (`Purpose.STAFF`, `Purpose.ADMIN`) of every business it serves, as login
+does: the session found by the real lookup (`auth.store.find_staff_session`, as the app role
+under RLS) and the window opened by the app's own limiter (`open_activity`), never a key written
+by hand. A business without its bait is skipped (the lookup finds nothing).
 """
 
 import json
@@ -27,18 +35,21 @@ from pathlib import Path
 from typing import Any, Final
 from uuid import UUID
 
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from sqlalchemy import text
 from sqlalchemy.ext.asyncio import AsyncEngine
 
+from tests.canary.sessions import Purpose, bait_token
 from tests.canary.write_paths import guard_folder
 from tests.guards.agent_helpers import LookupMatcher
 from tests.tools.helpers import SANDBOX_DIR, corpus_matching, read_json, write_corpus, write_json
-from vectapilot_api.auth.tokens import token_sha256
+from vectapilot_api.auth.store import find_staff_session
+from vectapilot_api.auth.tokens import parse_token, token_sha256
 from vectapilot_api.config import Settings
-from vectapilot_api.db import business_transaction
+from vectapilot_api.db import Database, business_transaction
 from vectapilot_api.guards.fake_limiter import FakeLimiter
-from vectapilot_api.guards.limits import Limiter
+from vectapilot_api.guards.limits import ActivityWindows, Limiter, RedisLimiter
 from vectapilot_api.main import create_app
 from vectapilot_api.tools.config import SEED_FILE, TOOLS_FILE
 
@@ -62,6 +73,8 @@ LIMITS: Final[dict[str, Any]] = {
     "guard_limit_customer_per_minute": 100_000,
     "guard_budget_usd_per_business_per_day": "100",
     "session_limit_business_per_minute": 100_000,
+    "session_limit_client_per_minute": 100_000,  # M10 PR 9: one TestClient is one client
+    "staff_login_limit_client_per_minute": 100_000,
     "handoff_poll_limit_business_per_minute": 100_000,
     "handoff_poll_limit_session_per_minute": 100_000,
     "session_lookup_timeout_seconds": 2.5,
@@ -122,7 +135,31 @@ def served_widgets(
         extra: dict[str, Any] = {} if limiter is None else {"limiter": limiter}
         app = create_app(settings, matcher=matcher, **extra)
         with TestClient(app, base_url="https://testserver") as client:
+            # Only on the real Redis: a stand-in limiter (a test's own, or the canary checks' unit
+            # proof's `FakeLimiter`) has every window open already.
+            if isinstance(app.state.limiter, RedisLimiter):
+                portal = client.portal  # the app's own event loop, where its engine lives
+                assert portal is not None
+                portal.call(open_bait_staff_windows, app, ids)
             yield client
+
+
+STAFF_BAITS: Final = (Purpose.STAFF, Purpose.ADMIN)
+"""The live staff sessions the canary plants per business (`sessions.plant_app_sessions`)."""
+
+
+async def open_bait_staff_windows(app: FastAPI, business_ids: Iterable[str]) -> None:
+    """Login's activity window for each live bait staff session (module docstring)."""
+    database: Database = app.state.database
+    activity: ActivityWindows = app.state.limiter
+    for business_id in business_ids:
+        for purpose in STAFF_BAITS:
+            async with database.business_transaction(business_id) as connection:
+                session = await find_staff_session(
+                    connection, parse_token(bait_token(business_id, purpose))
+                )
+            if session is not None:
+                await activity.open_activity(session.business_id, session.session_id)
 
 
 def bearer(token: str) -> dict[str, str]:

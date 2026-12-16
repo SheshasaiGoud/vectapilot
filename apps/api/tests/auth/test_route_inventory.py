@@ -1,5 +1,10 @@
-"""The route inventory (M8 PR 1; S1, S2, S5, S9, S13, ADR 0019 decisions 2, 3 and 6), on the app
-as production builds it. Unit: no database, no Redis.
+"""The route inventory (M8 PR 1; S1, S2, S5, S9, S13, ADR 0019 decisions 2, 3 and 6), on the apps
+as production builds them. Unit: no database, no Redis.
+
+Since M10 PR 9 (D7 (a)) production builds two apps, one per surface (`surfaces`): every check
+below reads the union of the widget app's and the staff app's routes and schemas, and sends each
+request to the app that serves its path. What each surface mounts on its own, and that the other
+surface's routes are a 404 there, is `tests/test_surfaces.py`.
 
 Read from each route's own dependency tree (what FastAPI will call), not from a list kept by hand,
 so a route added later is checked the day it is added:
@@ -39,6 +44,7 @@ import json
 import re
 import sys
 from collections.abc import Callable, Iterator
+from contextlib import ExitStack
 from types import ModuleType
 from typing import Any, Final
 
@@ -162,21 +168,75 @@ def concrete(path: str) -> str:
     return path
 
 
-@pytest.fixture(scope="module")
-def app() -> FastAPI:
-    return create_deployed_app(make_settings(**PRODUCTION))
+SURFACES: Final = ("widget", "staff")
+STAFF_PATHS: Final = ("/v1/staff/", "/staff/")
+
+
+def surface_of(path: str) -> str:
+    """The surface that serves `path` (`surfaces`): the staff app for the dashboard's routes and
+    pages, the widget app for everything else these tests request."""
+    return "staff" if path.startswith(STAFF_PATHS) else "widget"
 
 
 @pytest.fixture(scope="module")
-def routes(app: FastAPI) -> dict[Key, APIRoute]:
-    return {key: route for route in served_routes(app) for key in keys(route)}
+def apps() -> dict[str, FastAPI]:
+    return {
+        surface: create_deployed_app(make_settings(**(PRODUCTION | {"surface": surface})))
+        for surface in SURFACES
+    }
+
+
+@pytest.fixture(scope="module")
+def schema(apps: dict[str, FastAPI]) -> dict[str, Any]:
+    """Both apps' OpenAPI documents in one: their paths and component schemas, merged. A path or a
+    component both name must be the same in both (the shared probes)."""
+    merged: dict[str, Any] = {"paths": {}, "components": {"schemas": {}}}
+    for app in apps.values():
+        document = app.openapi()
+        for section, found in (
+            (merged["paths"], document["paths"]),
+            (merged["components"]["schemas"], document.get("components", {}).get("schemas", {})),
+        ):
+            for name, item in found.items():
+                assert section.setdefault(name, item) == item, name
+    return merged
+
+
+@pytest.fixture(scope="module")
+def routes(apps: dict[str, FastAPI]) -> dict[Key, APIRoute]:
+    return {
+        key: route for app in apps.values() for route in served_routes(app) for key in keys(route)
+    }
+
+
+class SurfaceClients:
+    """One `TestClient` per surface; `request` sends to the app that serves the path."""
+
+    def __init__(self, clients: dict[str, TestClient]) -> None:
+        self._clients = clients
+
+    def request(self, method: str, path: str, **kwargs: Any) -> httpx2.Response:
+        return self._clients[surface_of(path)].request(method, path, **kwargs)
+
+    def opened(self) -> list[str]:
+        """Every business transaction either app opened (each app's `ScriptedDatabase`)."""
+        return [
+            business
+            for client in self._clients.values()
+            for business in client.app.state.database.opened  # type: ignore[attr-defined]
+        ]
 
 
 @pytest.fixture
-def client(app: FastAPI) -> Iterator[TestClient]:
-    with TestClient(app, base_url="https://testserver") as client:
-        app.state.database = ScriptedDatabase()  # no lookup may run: any statement fails
-        yield client
+def client(apps: dict[str, FastAPI]) -> Iterator[SurfaceClients]:
+    with ExitStack() as stack:
+        clients = {
+            surface: stack.enter_context(TestClient(app, base_url="https://testserver"))
+            for surface, app in apps.items()
+        }
+        for app in apps.values():
+            app.state.database = ScriptedDatabase()  # no lookup may run: any statement fails
+        yield SurfaceClients(clients)
 
 
 def session_keys(routes: dict[Key, APIRoute]) -> list[Key]:
@@ -186,15 +246,15 @@ def session_keys(routes: dict[Key, APIRoute]) -> list[Key]:
 # ── The inventory itself ─────────────────────────────────────────────────────────────────────
 
 
-def test_the_inventory_is_every_route_the_app_documents(
-    app: FastAPI, routes: dict[Key, APIRoute]
+def test_the_inventory_is_every_route_the_apps_document(
+    schema: dict[str, Any], routes: dict[Key, APIRoute]
 ) -> None:
-    schema = {
-        (method.upper(), path) for path, item in app.openapi()["paths"].items() for method in item
+    documented = {
+        (method.upper(), path) for path, item in schema["paths"].items() for method in item
     }
 
-    assert set(routes) - PAGE_ROUTES == schema
-    assert set(routes) >= PAGE_ROUTES and not PAGE_ROUTES & schema
+    assert set(routes) - PAGE_ROUTES == documented
+    assert set(routes) >= PAGE_ROUTES and not PAGE_ROUTES & documented
     # PR 1's three widget and three staff routes, PR 2a's three widget routes, PR 2b's two,
     # PR 3a's four (the hand-off queue), PR 3b's four (extraction review and the upload) and M9
     # PR 6's one (the admin metrics).
@@ -224,14 +284,14 @@ def test_exactly_the_seven_header_routes_depend_on_the_header(routes: dict[Key, 
 
 @pytest.mark.parametrize("key", sorted(HEADER_ROUTES), ids=" ".join)
 def test_in_production_each_header_route_refuses_before_any_business_work(
-    client: TestClient, key: Key
+    client: SurfaceClients, key: Key
 ) -> None:
     method, path = key
 
     response = client.request(method, concrete(path), headers={"X-Business-Id": "sunrise-clinic"})
 
     assert (response.status_code, response.json()) == (400, {"detail": REFUSED_ENVIRONMENT})
-    assert client.app.state.database.opened == []  # type: ignore[attr-defined]
+    assert client.opened() == []
 
 
 # ── S1: the session routes ───────────────────────────────────────────────────────────────────
@@ -278,9 +338,8 @@ def body_names(schema: dict[str, Any], operation: dict[str, Any]) -> set[str]:
 
 
 def test_no_session_route_body_names_whom_only_the_session_names(
-    app: FastAPI, routes: dict[Key, APIRoute]
+    schema: dict[str, Any], routes: dict[Key, APIRoute]
 ) -> None:
-    schema = app.openapi()
     for key in session_keys(routes):
         names = body_names(schema, schema["paths"][key[1]][key[0].lower()])
         assert not names & SESSION_NAMES, key
@@ -333,7 +392,7 @@ admin metrics."""
 
 @pytest.mark.parametrize("key", sorted(EVERY_SESSION_ROUTE), ids=" ".join)
 def test_every_session_route_refuses_the_business_header_first(
-    client: TestClient, routes: dict[Key, APIRoute], key: Key
+    client: SurfaceClients, routes: dict[Key, APIRoute], key: Key
 ) -> None:
     # No Origin, no credential and no body: the header is the first thing each route refuses.
     # The message route's clock (`request_started`, noah's PR 2 review) comes first and refuses
@@ -430,9 +489,8 @@ CARRY_THE_CONFIRM_TOKEN: Final[frozenset[Key]] = frozenset(
 
 
 def test_no_staff_route_reaches_the_confirm_service_or_its_token(
-    app: FastAPI, routes: dict[Key, APIRoute]
+    schema: dict[str, Any], routes: dict[Key, APIRoute]
 ) -> None:
-    schema = app.openapi()
     for key in session_keys(routes):
         if not key[1].startswith("/v1/staff/"):
             continue
@@ -530,9 +588,8 @@ def test_no_staff_route_depends_on_confirm_or_writes_to_pending_actions(
 
 
 def test_exactly_the_agent_and_the_widget_message_routes_can_serialize_the_confirm_token(
-    app: FastAPI, routes: dict[Key, APIRoute]
+    schema: dict[str, Any], routes: dict[Key, APIRoute]
 ) -> None:
-    schema = app.openapi()
     carrying = {
         key
         for key in set(routes) - PAGE_ROUTES
@@ -611,7 +668,7 @@ def test_the_body_routes_are_every_session_route_with_a_body(routes: dict[Key, A
 @pytest.mark.parametrize(("content", "status"), UNDECODABLE)
 @pytest.mark.parametrize("key", BODY_ROUTES, ids=" ".join)
 def test_a_body_that_cannot_be_decoded_is_refused_first_typed_and_no_store(
-    client: TestClient, key: Key, content: bytes, status: int
+    client: SurfaceClients, key: Key, content: bytes, status: int
 ) -> None:
     # Zara's review: FastAPI reads the body before the header, the Origin and any lookup, so these
     # come first, and write nothing. The 400 is FastAPI's own HTTPException, typed here.
@@ -629,7 +686,7 @@ def test_a_body_that_cannot_be_decoded_is_refused_first_typed_and_no_store(
         assert response.json() == {"detail": UNREADABLE_REQUEST, "error": "invalid_request"}
     assert response.headers["cache-control"] == "no-store"
     assert "zqxmarker" not in response.text and "sunrise-clinic" not in response.text
-    assert client.app.state.database.opened == []  # type: ignore[attr-defined]
+    assert client.opened() == []
 
 
 # ── One 401 ──────────────────────────────────────────────────────────────────────────────────
@@ -664,7 +721,7 @@ def credentials(kind: str) -> dict[str, str]:
 
 
 def test_every_session_route_gives_the_same_401_before_any_lookup(
-    client: TestClient, routes: dict[Key, APIRoute]
+    client: SurfaceClients, routes: dict[Key, APIRoute]
 ) -> None:
     needing = {
         key
@@ -689,4 +746,4 @@ def test_every_session_route_gives_the_same_401_before_any_lookup(
             answers.append(response)
 
     assert len({response.content for response in answers}) == 1  # one body, byte for byte
-    assert client.app.state.database.opened == []  # type: ignore[attr-defined]
+    assert client.opened() == []

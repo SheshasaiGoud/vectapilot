@@ -148,6 +148,7 @@ def test_production_refuses_the_route_before_anything_is_read(
         corpus_dir=CORPUS_DIR,
         public_origin="https://api.vectapilot.example",  # production needs one (M8 PR 1)
         trace_store="on",  # a deployed environment needs it (M10 PR 5, P1)
+        surface="widget",  # a deployed app names its one surface (M10 PR 9, D7 (a))
         health_handoff_only_acknowledged=True,  # D18: agent_router is off
     )
     response, store, provider = post(settings=settings)

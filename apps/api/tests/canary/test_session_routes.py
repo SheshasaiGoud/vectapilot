@@ -2,8 +2,9 @@
 Integration only, under tests/canary/ so the canary gate's no-skip rule covers them.
 
 `test_sessions.py` runs the auth dependencies on probe routes; this file runs the routes a browser
-calls, against Postgres as the app role and the real Redis limiter (session creation's window;
-staff login has none, step B3), on two planted businesses (`test_sessions.plant`, with migration
+calls, against Postgres as the app role and the real Redis limiter (session creation's windows;
+staff login's client window and the staff activity window since M10 PR 9, D19 (b), D12 (a)), on
+two planted businesses (`test_sessions.plant`, with migration
 0008's bait):
 
 - **Writes land in their own business only:** a new customer session and a staff login each add
@@ -23,6 +24,10 @@ staff login has none, step B3), on two planted businesses (`test_sessions.plant`
 - **A disabled member's link** (B1's proposal, tightened by zara's review): it is used up, the
   login is the one 401 with no cookie, and no session row is added.
 - **An expired link** (zara's review): the same 401 bytes, the link still unused, no session row.
+- **The activity window** (M10 PR 9, D12 (a)): a login whose window cannot be opened is a typed
+  503 and Postgres rolls back both the link's use and the session; a session idle past
+  `staff_idle_timeout_seconds` is the one 401 on the real stack (its Redis on the isolated
+  database, `tests/redis_isolation`).
 
 Every planted business is removed afterwards (`sessions.SESSION_UPROOT`, which also removes the
 sessions these routes add).
@@ -61,7 +66,9 @@ from vectapilot_api.auth.dependencies import UNAUTHORIZED
 from vectapilot_api.auth.tokens import make_token, token_sha256
 from vectapilot_api.config import Settings
 from vectapilot_api.db import business_transaction
+from vectapilot_api.guards.fake_limiter import FakeLimiter
 from vectapilot_api.main import create_app
+from vectapilot_api.redteam.limiter import isolated_redis_url
 from vectapilot_api.staff.owner import issue_link
 
 pytestmark = [integration, pytest.mark.anyio]
@@ -127,7 +134,9 @@ def widget_file(business_id: str) -> dict[str, Any]:
 
 
 @contextmanager
-def served(*business_ids: str) -> Iterator[TestClient]:
+def served(
+    *business_ids: str, limiter: FakeLimiter | None = None, **extra: Any
+) -> Iterator[TestClient]:
     """The real app as the app role (Settings from the environment, as CI), with a widget file and
     a `retail` corpus manifest per planted business, and the API's origin set. The folders this
     file does not need are switched off, so a developer's `.env` cannot change the app."""
@@ -147,9 +156,10 @@ def served(*business_ids: str) -> Iterator[TestClient]:
             guard_config_dir=None,
             public_origin=ORIGIN,
             session_lookup_timeout_seconds=LOOKUP_TIMEOUT_S,
-            **REAL_REDIS_BOUNDS,  # a loaded CI runner (tests/canary/widget.py); test-only
+            **(REAL_REDIS_BOUNDS | extra),  # a loaded CI runner (tests/canary/widget.py)
         )
-        with TestClient(create_app(settings), base_url="https://testserver") as client:
+        app = create_app(settings, limiter=limiter)
+        with TestClient(app, base_url="https://testserver") as client:
             yield client
 
 
@@ -539,3 +549,42 @@ async def test_two_parallel_logins_with_one_link_open_exactly_one_session(
     [winner] = [response for response in responses if response.status_code == 204]
     assert token_sha256(staff_cookie(winner)) in new[0]
     assert await link_used(owner_engine, a.business_id, link)
+
+
+# ── M10 PR 9: the staff activity window (D12 (a)) ────────────────────────────────────────────
+
+
+async def test_a_login_whose_activity_window_cannot_open_rolls_back_the_link_and_session(
+    planted: tuple[Planted, Planted], owner_engine: AsyncEngine
+) -> None:
+    a, _ = planted
+    link = bait_token(a.business_id, Purpose.LINK)
+    before = await rows(owner_engine, a.business_id)
+
+    # Redis fails at the window (FakeLimiter), after the link's use and the insert ran in Postgres.
+    with served(a.business_id, limiter=FakeLimiter(activity="raise")) as client:
+        response = login(client, link)
+
+    assert response.status_code == 503 and response.json()["error"] == "limits_unavailable"
+    assert "set-cookie" not in response.headers
+    assert not await link_used(owner_engine, a.business_id, link)  # rolled back: still usable
+    assert await rows(owner_engine, a.business_id) == before  # no session row
+
+
+async def test_an_idle_staff_session_is_the_one_401_on_the_real_stack(
+    planted: tuple[Planted, Planted],
+) -> None:
+    a, _ = planted
+    link = bait_token(a.business_id, Purpose.LINK)
+    redis_url = isolated_redis_url(str(Settings().redis_url.get_secret_value()))
+
+    with served(a.business_id, staff_idle_timeout_seconds=1, redis_url=redis_url) as client:
+        cookie = staff_cookie(login(client, link))
+        active = me(client, cookie)
+        await asyncio.sleep(1.3)  # past the 1 s idle window (a test value, not the proposal)
+        idle = me(client, cookie)
+        again = me(client, cookie)
+
+    assert active.status_code == 200
+    assert (idle.status_code, idle.json()) == (401, UNAUTHORIZED_BODY)
+    assert (again.status_code, again.json()) == (401, UNAUTHORIZED_BODY)  # never recreated

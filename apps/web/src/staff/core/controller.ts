@@ -283,10 +283,12 @@ export class DashboardController {
     this.#patch({ announcements: { ...this.#state.announcements, polite } });
   }
 
+  /** `poll`: a request no member made (M10 PR 9), which only checks the idle window. */
   async #call(
     method: "GET" | "POST",
     path: string,
     body?: unknown,
+    poll = false,
   ): Promise<{ result: HttpResult; current: boolean }> {
     const epoch = this.#epoch;
     const result = await request(this.#deps.fetch, this.#deps.timers, {
@@ -295,6 +297,7 @@ export class DashboardController {
       body,
       timeoutMs: REQUEST_TIMEOUT_MS,
       signal: this.#lifetime.signal,
+      poll,
     });
     const current = epoch === this.#epoch && result.kind !== "aborted";
     if (current && result.kind === "response" && result.status === 401) {
@@ -341,7 +344,8 @@ export class DashboardController {
    * start, which keeps the problem as it was said (no new alert every 10 s, as Z1's polls). */
   async #loadMe(how: "member" | "auto"): Promise<void> {
     const seq = ++this.#meSeq;
-    const { result, current } = await this.#call("GET", paths.me());
+    // The automatic retry is no member's request: it only checks the idle window (M10 PR 9).
+    const { result, current } = await this.#call("GET", paths.me(), undefined, how === "auto");
     if (!current || seq !== this.#meSeq) return; // a 401 signed out; a newer read is out
     const me = result.kind === "response" && result.status === 200 ? parseMe(result.body) : null;
     if (me === null) {
@@ -354,7 +358,8 @@ export class DashboardController {
     this.#stopStartRetry();
     this.#patch({ phase: "ready", me, startProblem: null });
     this.#startPolling();
-    await this.#loadQueue("first");
+    // After the automatic retry, the first page is no member's request either (M10 PR 9).
+    await this.#loadQueue("first", { poll: how === "auto" });
   }
 
   /** One automatic read of who is signed in, a poll interval after the last one failed: one
@@ -439,12 +444,12 @@ export class DashboardController {
 
   /** Reads a page of the queue; true when this call (or the first-page load it handed over to)
    * applied a page, so a caller says "reloaded" only when it was (the pre-ship review). */
-  async #loadQueue(which: "first" | "more", { quiet = false } = {}): Promise<boolean> {
+  async #loadQueue(which: "first" | "more", { quiet = false, poll = false } = {}): Promise<boolean> {
     const queue = this.#state.queue;
     const cursor = which === "more" ? queue.nextCursor : null;
     const seq = ++this.#queueSeq;
     this.#patch({ queue: { ...queue, loading: which, error: null } });
-    const { result, current } = await this.#call("GET", paths.queue(queueQueryOf(queue, cursor)));
+    const { result, current } = await this.#call("GET", paths.queue(queueQueryOf(queue, cursor)), undefined, poll);
     if (!current || seq !== this.#queueSeq) return false;
     const now = this.#state.queue;
     if (result.kind === "response" && result.status === 422 && which === "more") {
@@ -580,7 +585,10 @@ export class DashboardController {
     try {
       const queue = state.queue;
       const seq = this.#queueSeq;
-      const { result, current } = await this.#call("GET", paths.queue(queueQueryOf(queue, null)));
+      // The 10 s poll is no member's request: it only checks the idle window (M10 PR 9), so an
+      // open dashboard left alone signs out; its 401 shows the signed-out state (`#call`).
+      const poll = paths.queue(queueQueryOf(queue, null));
+      const { result, current } = await this.#call("GET", poll, undefined, true);
       // A load that started meanwhile (a claim's or resolve's own refresh, a filter, a reload) is
       // newer than this answer: never let an older page replace it (mutation review).
       if (!current || seq !== this.#queueSeq) return;

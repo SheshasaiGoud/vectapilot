@@ -10,10 +10,12 @@
   to `public_origin`; the widget page is served by the API, D2 (a)); the body model (closed); the
   business
   has an enabled widget and offers `ui_language`; the per-business creation window in Redis
-  (`RouteSlug.SESSION`), failing closed (a 429 with the guidance of a health business, or a typed
-  503); then one insert under the business's RLS with `expires_at` from the database's clock
-  (P1). The token is made here (`auth.tokens.make_token`) and returned once; only its hash is
-  stored. A business with a widget file but no registry row is the same 404.
+  (`RouteSlug.SESSION`) and, in the same script, the client's own (M10 PR 9, D19 (b): a
+  short-lived hash of its IP address, `guards.clients`; never the address), failing closed (a 429
+  with the guidance of a health business, or a typed 503); then one insert under the business's
+  RLS with `expires_at` from the database's clock (P1). The token is made here
+  (`auth.tokens.make_token`) and returned once; only its hash is stored. A business with a widget
+  file but no registry row is the same 404.
 - **`DELETE /v1/widget/session`**: "End chat" (S18): revokes the bearer's own session. 204 also
   when it was revoked a moment earlier (the lookup found it live); the next request is the one
   401.
@@ -47,6 +49,7 @@ from vectapilot_api.auth.store import (
 )
 from vectapilot_api.auth.tokens import make_token, parse_token
 from vectapilot_api.config import WIDGET_CLIENT_MARGIN_SECONDS, Settings
+from vectapilot_api.guards.clients import ClientHasher, get_client_hasher
 from vectapilot_api.guards.limits import GuardRefused, Limiter, RefusalKind, limited_response
 from vectapilot_api.guards.types import DecidedBy, RouteSlug
 from vectapilot_api.kb.types import KbError
@@ -119,8 +122,8 @@ async def widget_config(
     responses={
         **_ERROR_RESPONSES,
         429: {
-            "description": "the business's creation window is full: `{detail, error,"
-            " retry_after_seconds, guidance}` with `Retry-After`"
+            "description": "the business's or the client's creation window is full: `{detail,"
+            " error, retry_after_seconds, guidance}` with `Retry-After`"
         },
     },
 )
@@ -129,6 +132,7 @@ async def create_session(
     request: Request,
     widgets: Annotated[WidgetRegistry, Depends(get_widgets)],
     limiter: Annotated[Limiter, Depends(get_limiter)],
+    hasher: Annotated[ClientHasher, Depends(get_client_hasher)],
 ) -> SessionCreated | JSONResponse:
     """A new customer session for `business_id`'s widget (module docstring)."""
     widget = _enabled(widgets, body.business_id)
@@ -136,8 +140,9 @@ async def create_session(
         raise _error(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "language_not_offered", LANGUAGE_NOT_OFFERED
         )
+    client = hasher.of(request, widget.business_id)
     try:
-        await limiter.admit(widget.business_id, RouteSlug.SESSION)
+        await limiter.admit(widget.business_id, RouteSlug.SESSION, client=client)
     except GuardRefused as refused:
         if refused.kind is RefusalKind.LIMIT:
             return limited_response(refused, widget.guidance if widget.health else ())

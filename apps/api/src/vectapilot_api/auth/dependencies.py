@@ -6,8 +6,15 @@
   session row only.
 - **`require_staff(role)`** (every `/v1/staff/*` route, D4 (a)): the staff cookie
   (`cookies.read_staff_cookie`), a staff session of an enabled member whose role may use `role`
-  (P2), read on every request. A route depends on exactly one `StaffAccess`, whose `role` the
-  route inventory reads.
+  (P2), read on every request, and still active (M10 PR 9, D12 (a)): its activity window in Redis
+  (`guards.limits`, opened at login) is renewed by a request a member made, and a session idle past
+  `staff_idle_timeout_seconds` is the one 401 for the rest of its life. A request carrying
+  `X-VP-Poll` (`POLL_HEADER`, any value: the dashboard's automatic reads, shesha 2026-12-16) only
+  checks that the window is still open and never renews it, so an open dashboard left alone signs
+  out. The marker can only take renewal away: a request that sends it falsely loses its own
+  renewal and nothing else, and one that leaves it off is a member's request, as before. Logout
+  (`require_staff_to_revoke`) skips the window: revoking a session is always safe, idle or not. A
+  route depends on exactly one `StaffAccess`, whose `role` the route inventory reads.
 - **`require_same_origin`** (S5's CSRF dependency, on every non-GET staff route, login included):
   `Origin` equal to `public_origin` (absent is refused), `Sec-Fetch-Site: same-origin` when sent,
   and a body only as `application/json`. Origin is the control on a bodiless request (claim,
@@ -29,21 +36,23 @@ refusal writes nothing. Then:
    disabled member. The customer's 401 adds `WWW-Authenticate: Bearer` (RFC 9110 §11.6.1); the
    staff 401, from a cookie, does not.
 3. A lookup that cannot run (Postgres down or slower than `session_lookup_timeout_seconds`) → 503
-   `session_store_unavailable` (S14), never a 500 and never a pass.
+   `session_store_unavailable` (S14), never a 500 and never a pass. For a staff session, an
+   activity window Redis cannot renew or read (down, or slower than
+   `guard_redis_timeout_seconds`) is the same 503: fail closed (D3 (a)), never a pass.
 4. A staff member whose role may not use the route → 403 `role_refused`.
 CSRF answers 403 `cross_site_refused` (Origin, Sec-Fetch-Site) and 415 `json_only` (a body that is
 not JSON) or, on the upload, `pdf_only` (a request that is not one PDF).
 
 **Never logged** (S3): a token, its hash, a cookie or an `Authorization` value is never put in a
 log record or an exception message here. A 503 logs `session_lookup_unavailable` with the error's
-class name only.
+class name only (for a Redis refusal, `GuardRefused.error_type`: the class name it carries).
 """
 
 import asyncio
 import logging
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
-from typing import Final
+from typing import Final, Literal
 
 from fastapi import Request, status
 from sqlalchemy.exc import SQLAlchemyError
@@ -61,6 +70,7 @@ from vectapilot_api.auth.tokens import InvalidToken, ParsedToken, parse_token
 from vectapilot_api.business import BUSINESS_HEADER
 from vectapilot_api.config import Settings
 from vectapilot_api.db import Database
+from vectapilot_api.guards.limits import GuardRefused, get_activity
 from vectapilot_api.kb.types import KbError
 from vectapilot_api.trace.context import bind_business, bind_customer_session, span
 from vectapilot_api.trace.types import SpanName, SpanStatus
@@ -128,7 +138,10 @@ def _parsed(token: str | None) -> ParsedToken | None:
 def store_unavailable(error: Exception) -> KbError:
     """S14's typed 503 for a session statement that could not run (`error`'s class name is
     logged, never its text). The caller raises it outside its `except`, so nothing is chained."""
-    logger.warning(LOOKUP_UNAVAILABLE, extra={"reason": type(error).__name__})
+    reason = type(error).__name__
+    if isinstance(error, GuardRefused) and error.error_type is not None:
+        reason = error.error_type  # zara's PR 9 review: which Redis failure, a class name only
+    logger.warning(LOOKUP_UNAVAILABLE, extra={"reason": reason})
     return _refused(
         status.HTTP_503_SERVICE_UNAVAILABLE, "session_store_unavailable", SESSION_STORE_UNAVAILABLE
     )
@@ -171,15 +184,35 @@ async def get_customer_session(request: Request) -> CustomerSession:
     raise failure  # outside the `except`: nothing (and no message) is chained to it
 
 
+POLL_HEADER: Final = "x-vp-poll"
+"""M10 PR 9 (shesha 2026-12-16): the dashboard's marker on a request no member made (its 10 s
+queue poll, its automatic retry of who is signed in), sent as `X-VP-Poll: 1` by
+`apps/web/src/staff/api/client.ts`. Its presence, whatever its value, means "check, do not
+renew"."""
+
+
 class StaffAccess:
     """A dependency: the request's staff session, whose member's role may use `role` (P2). Made
-    by `require_staff`, one per role, so a route's role is `dependency.role`."""
+    by `require_staff`, one per role, so a route's role is `dependency.role`. `activity`: "use"
+    (renew, or check for a marked poll) or "skip" (logout only, `require_staff_to_revoke`)."""
 
-    def __init__(self, role: StaffRole) -> None:
+    def __init__(self, role: StaffRole, *, activity: Literal["use", "skip"] = "use") -> None:
         self.role = role
+        self.activity = activity
 
     def __repr__(self) -> str:
+        if self.activity == "skip":
+            return f"require_staff_to_revoke({self.role.value!r})"
         return f"require_staff({self.role.value!r})"
+
+    async def _active(self, request: Request, session: StaffSession) -> bool:
+        """The activity window's answer for this request (module docstring)."""
+        if self.activity == "skip":
+            return True
+        activity = get_activity(request)
+        if POLL_HEADER in request.headers:
+            return await activity.check_activity(session.business_id, session.session_id)
+        return await activity.renew_activity(session.business_id, session.session_id)
 
     async def __call__(self, request: Request) -> StaffSession:
         refuse_business_header(request)
@@ -187,6 +220,7 @@ class StaffAccess:
         token = _parsed(read_staff_cookie(request, settings=settings))
         if token is None:
             raise unauthorized(bearer=False)
+        active = False
         try:
             # M9 PR 3 (O4, zara Z8): the lookup's span, its status only, nothing of the member.
             async with span(SpanName.SESSION_LOOKUP) as lookup:
@@ -194,10 +228,15 @@ class StaffAccess:
                     session = await find_staff_session(connection, token)
                 if session is None:
                     lookup.mark(SpanStatus.REFUSED)
-        except (OSError, SQLAlchemyError) as error:  # TimeoutError is an OSError
+                else:
+                    # M10 PR 9 (D12 (a)): asked only for a live session; never recreated.
+                    active = await self._active(request, session)
+                    if not active:
+                        lookup.mark(SpanStatus.REFUSED)
+        except (OSError, SQLAlchemyError, GuardRefused) as error:  # TimeoutError is an OSError
             failure = store_unavailable(error)
         else:
-            if session is None:
+            if session is None or not active:
                 raise unauthorized(bearer=False)
             # M9 PR 1 (O4, zara Z8): the request's trace names the business only, never the
             # member or the staff session. Never raises.
@@ -209,12 +248,20 @@ class StaffAccess:
 
 
 _STAFF_ACCESS: Final = {role: StaffAccess(role) for role in StaffRole}
+_REVOKE_ACCESS: Final = StaffAccess(StaffRole.REVIEWER, activity="skip")
 
 
 def require_staff(role: StaffRole) -> StaffAccess:
     """The dependency for a staff route that requires `role`: `Depends(require_staff(...))`. The
     same object per role, so FastAPI resolves it once per request."""
     return _STAFF_ACCESS[role]
+
+
+def require_staff_to_revoke() -> StaffAccess:
+    """Logout's dependency (zara's PR 9 review): any live staff session, idle or not, without
+    touching its activity window: ending a session is always safe, and an idle member must still
+    be able to sign out."""
+    return _REVOKE_ACCESS
 
 
 def _has_body(request: Request) -> bool:

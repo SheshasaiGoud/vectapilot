@@ -31,7 +31,11 @@ DEFAULTS: Final[dict[str, Any]] = {
     "customer_session_lifetime_seconds": 12 * 60 * 60,  # P1
     "staff_session_lifetime_seconds": 8 * 60 * 60,  # P1
     "staff_link_lifetime_seconds": 15 * 60,  # P1
+    "staff_idle_timeout_seconds": 30 * 60,  # D12 (a): a proposal, not a measurement (M10 PR 9)
     "session_limit_business_per_minute": 60,
+    "session_limit_client_per_minute": 10,  # D19 (b) placeholders (M10 PR 9)
+    "staff_login_limit_client_per_minute": 5,
+    "surface": None,  # D7 (a): both surfaces unless set (M10 PR 9)
     "session_lookup_timeout_seconds": 2.0,
     "cookie_insecure_dev": False,
     "cors_dev_origins": (),

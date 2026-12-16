@@ -12,7 +12,9 @@ Integration only, on the isolated logical database with unique business ids
 with the rest of `tests/canary/`.
 """
 
+import uuid
 from collections.abc import AsyncIterator
+from typing import Final
 
 import pytest
 from redis.asyncio import Redis
@@ -20,7 +22,9 @@ from redis.asyncio import Redis
 from tests.conftest import integration
 from tests.redis_isolation import isolated_redis, unique_business
 from vectapilot_api.guards import limits
+from vectapilot_api.guards.clients import ClientHasher
 from vectapilot_api.guards.limits import (
+    CLIENT_SEGMENT_PREFIX,
     GuardRefused,
     LimitPolicy,
     RedisLimiter,
@@ -32,9 +36,18 @@ from vectapilot_api.guards.types import RouteSlug
 
 pytestmark = [pytest.mark.anyio, integration]
 
-POLICY = LimitPolicy(business=Window(3, 60), customer=Window(2, 60), budget_micro_usd=1_000)
+POLICY = LimitPolicy(
+    business=Window(3, 60),
+    customer=Window(2, 60),
+    budget_micro_usd=1_000,
+    # M10 PR 9 (D19 (b)): the per-client windows, staff login's alone.
+    clients={RouteSlug.SESSION: Window(3, 60), RouteSlug.STAFF_LOGIN: Window(3, 60)},
+    client_only=frozenset({RouteSlug.STAFF_LOGIN}),
+)
 CUSTOMER = "cust-001"
 """The same reference in both businesses: its hash must still differ (G9)."""
+CLIENT_ADDRESS = "192.0.2.44"
+"""One client in both businesses (M10 PR 9): `ClientHasher` gives it a hash per business."""
 
 
 @pytest.fixture
@@ -59,11 +72,29 @@ async def refused(call: object) -> RefusalKind | None:
     return None
 
 
+HASHER: Final = ClientHasher()
+"""One process key for the whole module, so one client's hash per business stays the same."""
+
+
+def client_of(business: str) -> str:
+    """`CLIENT_ADDRESS`'s hash in `business` (a different hash per business, G9)."""
+    return HASHER.hash(business, CLIENT_ADDRESS)
+
+
 async def exhaust_limits(built: RedisLimiter, business: str) -> bool:
-    """Fill A's business window and its customer's window on every route; True once each is
+    """Fill A's business window and its customer's window on every route, and the client's
+    window on a route that counts clients only (M10 PR 9: staff login); True once each is
     refused (the positive control: A really is exhausted)."""
     exhausted = True
     for route in RouteSlug:
+        if route in POLICY.client_only:
+            client = client_of(business)
+            for _ in range(POLICY.clients[route].limit):
+                await built.admit(business, route, client=client)
+            exhausted &= await refused(built.admit(business, route, client=client)) is (
+                RefusalKind.LIMIT
+            )
+            continue
         for _ in range(POLICY.customer.limit):
             await built.admit(business, route, CUSTOMER)
         for _ in range(POLICY.business.limit - POLICY.customer.limit):
@@ -77,6 +108,11 @@ async def b_is_untouched_by_limits(built: RedisLimiter, redis: Redis, b: str) ->
     if await keys_of(redis, b):
         return False
     for route in RouteSlug:
+        if route in POLICY.client_only:  # the same client, hashed for B: a window of its own
+            for _ in range(POLICY.clients[route].limit):
+                if await refused(built.admit(b, route, client=client_of(b))) is not None:
+                    return False
+            continue
         for _ in range(POLICY.customer.limit):
             if await refused(built.admit(b, route, CUSTOMER)) is not None:
                 return False
@@ -153,13 +189,23 @@ def keys_without_a_business(keys: list[str]) -> list[str]:
 async def arrange_every_kind_of_key(built: RedisLimiter, businesses: list[str]) -> None:
     for business in businesses:
         for route in RouteSlug:
-            await built.admit(business, route, CUSTOMER)
+            if route in POLICY.client_only:  # M10 PR 9: staff login counts its client only
+                await built.admit(business, route, client=client_of(business))
+            else:
+                await built.admit(business, route, CUSTOMER)
         await built.reserve(business, 1)
+        await built.open_activity(business, uuid.uuid4())  # M10 PR 9: a staff activity window
 
 
 async def customer_segments(redis: Redis, business: str) -> set[str]:
     keys = await keys_of(redis, business)
-    return {key.rsplit(":", 1)[1] for key in keys if ":rl:" in key and not key.endswith(":all")}
+    return {
+        segment
+        for key in keys
+        if ":rl:" in key and not key.endswith(":all")
+        for segment in [key.rsplit(":", 1)[1]]
+        if not segment.startswith(CLIENT_SEGMENT_PREFIX)
+    }
 
 
 async def test_k_004_every_vp_key_has_a_business_segment(redis: Redis) -> None:
@@ -167,9 +213,12 @@ async def test_k_004_every_vp_key_has_a_business_segment(redis: Redis) -> None:
     await arrange_every_kind_of_key(limiter(redis), businesses)
 
     keys = await vp_keys(redis)
-    # Positive control: every kind of key exists for both: 5 routes x 2 windows + 1 budget.
+    # Positive control: every kind of key exists for both: every route but staff login x 2
+    # windows, staff login's client window, 1 budget and 1 staff activity window (M10 PR 9).
     assert {key_business(key) for key in keys} == set(businesses)
-    assert len(keys) == 2 * (2 * len(RouteSlug) + 1)
+    assert len(keys) == 2 * (2 * (len(RouteSlug) - 1) + 1 + 1 + 1)
+    assert sum(":idle:" in key for key in keys) == 2
+    assert sum(f":rl:staff_login:{CLIENT_SEGMENT_PREFIX}" in key for key in keys) == 2
     assert keys_without_a_business(keys) == []
     # The same reference in two businesses never shares a customer segment (G9's hash).
     a_hashes = await customer_segments(redis, businesses[0])

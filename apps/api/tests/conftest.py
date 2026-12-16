@@ -103,14 +103,21 @@ TEST_SETTINGS_FIELDS: Final[dict[str, Any]] = {
     # M8 PR 1 (ADR 0019). No origin: every Origin-checked route refuses unless a test sets one
     # (TestClient's own is `http://testserver`, which `auth.origins` refuses; tests use https).
     "public_origin": None,
+    # M10 PR 9 (D7 (a)): both surfaces, as `make up`; a deployed app names one.
+    "surface": None,
     "widget_config_dir": None,
     "ui_dir": None,
     "customer_session_lifetime_seconds": 43_200,
     "staff_session_lifetime_seconds": 28_800,
+    "staff_idle_timeout_seconds": 1_800,
     "staff_link_lifetime_seconds": 900,
     # Far above test volume, as the guard limits above; `test_session_settings.py` pins the
     # defaults.
     "session_limit_business_per_minute": 100_000,
+    # M10 PR 9 (D19 (b)): far above test volume too. Every TestClient request comes from one
+    # client (`testclient`), so each test file's businesses share one client window.
+    "session_limit_client_per_minute": 100_000,
+    "staff_login_limit_client_per_minute": 100_000,
     "session_lookup_timeout_seconds": 2.0,
     "cookie_insecure_dev": False,
     "cors_dev_origins": (),
@@ -250,11 +257,32 @@ def no_trace_writer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "trace_sink", lambda settings, counts: discard)
 
 
+TEST_PROXY_TRUST: Final = "10.0.0.0/8"
+"""The proxies a deployed test process trusts (M10 PR 9, D19 (b)): a test value, never the
+platform's (which PR 14 reads on the day [to verify])."""
+
+
+def trusted_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A deployed API refuses to start unless uvicorn's proxy trust is a decision (M10 PR 9,
+    `proxy`): the test process names `TEST_PROXY_TRUST` and nothing else of uvicorn's."""
+    from vectapilot_api.proxy import (
+        FORWARDED_ALLOW_VARIABLES,
+        PROXY_HEADERS_VARIABLE,
+        SOCKET_VARIABLES,
+    )
+
+    for name in (*FORWARDED_ALLOW_VARIABLES, *SOCKET_VARIABLES, PROXY_HEADERS_VARIABLE):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("FORWARDED_ALLOW_IPS", TEST_PROXY_TRUST)
+
+
 @pytest.fixture
 def deployed_process(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
-    """The process a deployed app starts in, for tests: no owner URL, no trace writer task."""
+    """The process a deployed app starts in, for tests: no owner URL, no trace writer task, and
+    a trusted proxy named (M10 PR 9)."""
     without_owner_url(monkeypatch)
     no_trace_writer(monkeypatch)
+    trusted_proxy(monkeypatch)
     return monkeypatch
 
 

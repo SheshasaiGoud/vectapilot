@@ -8,7 +8,9 @@ script reloaded after a NOSCRIPT.
 """
 
 import asyncio
+import uuid
 from collections.abc import AsyncIterator
+from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 
 import pytest
@@ -28,7 +30,9 @@ from vectapilot_api.guards.limits import (
     RedisLimiter,
     RefusalKind,
     Window,
+    activity_key,
     budget_key,
+    client_rate_key,
     rate_key,
 )
 from vectapilot_api.guards.types import RouteSlug
@@ -257,3 +261,105 @@ async def test_a_turn_that_meets_the_cap_mid_way_is_refused_before_its_next_call
 
     assert len(provider.calls) == 1
     assert tally.refused == 1
+
+
+# ── M10 PR 9: per-client windows and the staff activity window (D19 (b), D12 (a)) ────────────
+
+CLIENT_POLICY = LimitPolicy(
+    business=Window(100, 60),
+    customer=Window(100, 60),
+    budget_micro_usd=1,
+    routes={RouteSlug.SESSION: Window(10, 60)},
+    clients={RouteSlug.SESSION: Window(3, 60), RouteSlug.STAFF_LOGIN: Window(2, 60)},
+    client_only=frozenset({RouteSlug.STAFF_LOGIN}),
+)
+
+
+async def test_a_client_over_its_window_spends_none_of_the_businesss(redis: Redis) -> None:
+    business = unique_business()
+    built = limiter(redis, CLIENT_POLICY)
+    one, others = "a" * 16, [f"{n:016x}" for n in range(20)]
+
+    first = await asyncio.gather(
+        *(built.admit(business, RouteSlug.SESSION, client=one) for _ in range(20)),
+        return_exceptions=True,
+    )
+    assert sum(result is None for result in first) == 3
+    assert await count(redis, rate_key(business, RouteSlug.SESSION)) == 3  # only the 3 admitted
+    assert await count(redis, client_rate_key(business, RouteSlug.SESSION, one)) == 3
+
+    # 20 other clients at once: the business's window has 7 left, and only those count.
+    second = await asyncio.gather(
+        *(built.admit(business, RouteSlug.SESSION, client=c) for c in others),
+        return_exceptions=True,
+    )
+    assert sum(result is None for result in second) == 7
+    assert await count(redis, rate_key(business, RouteSlug.SESSION)) == 10
+
+
+async def test_staff_login_writes_its_client_window_and_no_business_window(redis: Redis) -> None:
+    business = unique_business()
+    built = limiter(redis, CLIENT_POLICY)
+    client = "b" * 16
+
+    await built.admit(business, RouteSlug.STAFF_LOGIN, client=client)
+    await built.admit(business, RouteSlug.STAFF_LOGIN, client=client)
+    with pytest.raises(GuardRefused) as refused:
+        await built.admit(business, RouteSlug.STAFF_LOGIN, client=client)
+    await built.admit(business, RouteSlug.STAFF_LOGIN, client="c" * 16)  # another client: its own
+
+    assert refused.value.kind is RefusalKind.LIMIT
+    keys = sorted([key.decode() async for key in redis.scan_iter(match=f"vp:{business}:*")])
+    assert keys == sorted(
+        client_rate_key(business, RouteSlug.STAFF_LOGIN, c) for c in (client, "c" * 16)
+    )
+    assert not await redis.exists(rate_key(business, RouteSlug.STAFF_LOGIN))
+
+
+async def test_the_activity_window_expires_and_a_renewal_never_brings_it_back(
+    redis: Redis,
+) -> None:
+    business = unique_business()
+    built = limiter(redis, replace(CLIENT_POLICY, staff_idle_s=1))
+    session = uuid.uuid4()
+
+    await built.open_activity(business, session)
+    assert 0 < await redis.pttl(activity_key(business, session)) <= 1_000
+    assert await built.renew_activity(business, session) is True
+
+    await asyncio.sleep(1.2)
+    assert await built.renew_activity(business, session) is False
+    assert await built.renew_activity(business, session) is False  # still gone: never recreated
+    assert not await redis.exists(activity_key(business, session))
+    assert await built.renew_activity(business, uuid.uuid4()) is False  # never opened
+
+
+async def test_a_renewal_restarts_the_idle_clock(redis: Redis) -> None:
+    business = unique_business()
+    built = limiter(redis, replace(CLIENT_POLICY, staff_idle_s=2))
+    session = uuid.uuid4()
+
+    await built.open_activity(business, session)
+    await asyncio.sleep(1.2)
+    assert await built.renew_activity(business, session) is True
+    assert await redis.pttl(activity_key(business, session)) > 1_500  # a full window again
+
+
+async def test_a_poll_reads_the_window_and_never_extends_it(redis: Redis) -> None:
+    # shesha 2026-12-16: a dashboard poll checks (PTTL) and never renews, so the clock keeps
+    # running; a member's request (PEXPIRE) restarts it; a poll on an expired window is closed.
+    business = unique_business()
+    built = limiter(redis, replace(CLIENT_POLICY, staff_idle_s=2))
+    session = uuid.uuid4()
+
+    await built.open_activity(business, session)
+    await asyncio.sleep(1.2)
+    assert await built.check_activity(business, session) is True
+    assert 0 < await redis.pttl(activity_key(business, session)) < 1_000  # not extended
+
+    assert await built.renew_activity(business, session) is True
+    assert await redis.pttl(activity_key(business, session)) > 1_500  # a member's request
+
+    await asyncio.sleep(2.2)
+    assert await built.check_activity(business, session) is False
+    assert not await redis.exists(activity_key(business, session))  # a poll never recreates it

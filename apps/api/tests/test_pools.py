@@ -17,7 +17,7 @@ import pytest
 from fastapi.testclient import TestClient
 from pydantic import ValidationError
 
-from tests.conftest import TEST_SETTINGS_FIELDS, make_settings, without_owner_url
+from tests.conftest import TEST_SETTINGS_FIELDS, make_settings, trusted_proxy, without_owner_url
 from tests.deployed import DEPLOYED, deployed_settings
 from vectapilot_api.config import (
     CONNECTION_BUDGET_RULE,
@@ -30,8 +30,10 @@ from vectapilot_api.main import create_app
 
 @pytest.fixture(autouse=True)
 def no_owner_url(monkeypatch: pytest.MonkeyPatch) -> None:
-    """CI's `api` job sets the owner URL for the whole job; a deployed API refuses it (R5)."""
+    """CI's `api` job sets the owner URL for the whole job; a deployed API refuses it (R5). A
+    deployed API also needs uvicorn's proxy trust named (M10 PR 9, `proxy`)."""
     without_owner_url(monkeypatch)
+    trusted_proxy(monkeypatch)
 
 
 DEFAULTS: Final = {

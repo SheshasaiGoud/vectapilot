@@ -175,10 +175,23 @@ describe("signed out and the login page", () => {
   });
 
   test("the login page has nothing to type (3.3.8)", () => {
-    for (const phase of ["starting", "no_link", "logging_in", "done", "link_refused", "try_again", "unknown", "failed"] as const) {
+    for (const phase of ["starting", "no_link", "logging_in", "done", "link_refused", "try_again", "rate_limited", "unknown", "failed"] as const) {
       const markup = renderToStaticMarkup(createElement(LoginView, { state: { phase, businessId: "sunrise-clinic" }, retry: noop }));
       assert.ok(!/<(input|textarea|select)\b/.test(markup), phase);
     }
+  });
+
+  test("a full sign-in window (429, M10 PR 9): neutral words, no numbers, Try again off until the wait passes", () => {
+    const view = (waiting: boolean) =>
+      renderToStaticMarkup(createElement(LoginView, { state: { phase: "rate_limited", businessId: "sunrise-clinic", waiting }, retry: noop }));
+    const waiting = view(true);
+    assert.ok(waiting.includes("Too many sign-in attempts from this network. Wait a minute, then use Try again."));
+    assert.ok(waiting.includes('role="alert"'));
+    assert.match(waiting, /<button[^>]*disabled=""[^>]*>Try again<\/button>/);
+    const status = /<p id="vp-login-status"[^>]*>([^<]*)<\/p>/.exec(waiting)?.[1] ?? "";
+    assert.ok(!/[0-9]/.test(status.replace(/&#x?[0-9a-f]+;/gi, "")), "no limit or seconds shown");
+    assert.doesNotMatch(view(false), /<button[^>]* disabled=""/);
+    assert.match(view(false), /<button[^>]*>Try again<\/button>/);
   });
 });
 

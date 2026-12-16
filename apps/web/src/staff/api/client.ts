@@ -12,9 +12,17 @@
  * - `redirect: "error"`: a redirect is never followed.
  * - `cache: "no-store"`: masked messages, guidance and replies never sit in the HTTP cache (S9).
  * - A body is always JSON (`Content-Type: application/json`, S5); claim and logout send none.
+ * - `poll: true` adds `X-VP-Poll: 1` (`POLL_HEADER`; M10 PR 9, shesha 2026-12-16): a request no
+ *   member made (the 10 s queue poll, the automatic retry of who is signed in). The API then only
+ *   checks the session's idle window and never renews it, so a dashboard left open signs out
+ *   after the idle timeout; a member's own requests never carry it. It can only take renewal
+ *   away, never grant anything (`apps/api/src/vectapilot_api/auth/dependencies.py`).
  */
 
 export type FetchLike = (input: string, init: RequestInit) => Promise<Response>;
+
+/** The marker on a request no member made (module docstring); the API reads `x-vp-poll`. */
+export const POLL_HEADER = "X-VP-Poll";
 
 export interface Timers {
   setTimeout(callback: () => void, ms: number): unknown;
@@ -35,6 +43,8 @@ export interface RequestOptions {
   timeoutMs: number;
   body?: unknown;
   signal?: AbortSignal;
+  /** An automatic read (module docstring): sends `POLL_HEADER`. */
+  poll?: boolean;
 }
 
 export async function request(
@@ -54,6 +64,7 @@ export async function request(
   }, options.timeoutMs);
 
   const headers: Record<string, string> = { Accept: "application/json" };
+  if (options.poll === true) headers[POLL_HEADER] = "1";
   const init: RequestInit = {
     method: options.method,
     headers,

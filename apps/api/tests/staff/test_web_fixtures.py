@@ -96,7 +96,11 @@ from pydantic import BaseModel, ConfigDict, Field, StrictStr, ValidationError
 from tests.auth.fakes import BUSINESS as METRICS_BUSINESS
 from tests.staff.test_metrics import NOW as METRICS_NOW
 from tests.staff.test_metrics import metrics_row_sets
+from tests.widget.test_web_fixtures import RateLimited
 from vectapilot_api.auth import dependencies as auth_dependencies
+from vectapilot_api.auth.dependencies import POLL_HEADER
+from vectapilot_api.guards import types as guard_types
+from vectapilot_api.guards.limits import RATE_LIMITED, RATE_LIMITED_DETAIL
 from vectapilot_api.intents.policy import Priority
 from vectapilot_api.kb.errors import INVALID_REQUEST
 from vectapilot_api.opsreport import traffic as ops_traffic
@@ -192,6 +196,7 @@ _SESSION_STORE: Final = _raised_in(auth_dependencies, "session_store_unavailable
 _ROLE: Final = _raised_in(auth_dependencies, "role_refused")
 _CROSS_SITE: Final = _raised_in(auth_dependencies, "cross_site_refused")
 _JSON_ONLY: Final = _raised_in(auth_dependencies, "json_only")
+_LOGIN_LIMITS: Final = _raised_in(guard_types, "limits_unavailable")  # M10 PR 9: DecidedBy
 _QUEUE_STORE: Final = _raised_in(staff_queue, "handoff_store_unavailable")
 _REVIEW_STORE: Final = _raised_in(staff_review, "extraction_store_unavailable")
 _QUEUE_CURSOR: Final = _raised_in(staff_queue, "invalid_cursor")
@@ -232,7 +237,7 @@ ROUTE_CODES: Final[dict[tuple[str, str], dict[int, frozenset[str]]]] = {
         401: _UNAUTHORIZED,
         403: _CROSS_SITE,
         415: _JSON_ONLY,
-        503: _SESSION_STORE,
+        503: _SESSION_STORE | _LOGIN_LIMITS,
     },
     ("POST", "/v1/staff/logout"): _WRITE,
     ("GET", "/v1/staff/me"): _READ,
@@ -485,6 +490,18 @@ def _model(cls: type[BaseModel]) -> Callable[[Mapping[str, Any], str, str], None
     return check
 
 
+def _check_limited(case: Mapping[str, Any], method: str, path: str) -> None:
+    """`guards.limits.limited_response`'s 429 (M10 PR 9: staff login's client window), with the
+    widget guard's model and a matching `Retry-After`; a staff route never sends guidance."""
+    body = RateLimited.model_validate_json(_body(case), strict=True)
+    assert (body.detail, body.error) == (RATE_LIMITED_DETAIL, RATE_LIMITED)
+    assert case.get("headers", {}).get("Retry-After") == str(body.retry_after_seconds)
+    assert body.guidance == [], "a staff route's 429 carries no guidance"
+    assert (method, path) in LIMITED_ROUTES, f"{method} {path} never answers 429"
+
+
+LIMITED_ROUTES: Final = frozenset({("POST", "/v1/staff/login")})
+"""The staff routes with a window (M10 PR 9: login's per-client one, D19 (b))."""
 ERROR_STATUSES: Final = frozenset({400, 401, 403, 404, 409, 415, 422, 503})
 CHECKS: Final[dict[str, tuple[Callable[[Mapping[str, Any], str, str], None], frozenset[int]]]] = {
     "StaffMe": (_model(StaffMe), frozenset({200})),
@@ -497,6 +514,7 @@ CHECKS: Final[dict[str, tuple[Callable[[Mapping[str, Any], str, str], None], fro
     "StaffMetricsResponse": (_check_metrics, frozenset({200})),
     "TypedError": (_check_typed, ERROR_STATUSES),
     "ClosedValidation": (_check_closed_422, frozenset({422})),
+    "RateLimited": (_check_limited, frozenset({429})),
 }
 
 
@@ -545,7 +563,7 @@ def check_case(route_line: str, case: Mapping[str, Any]) -> None:
     assert case["status"] in declared_statuses(route), (
         f"{route_line} never answers {case['status']}"
     )
-    if name not in ("TypedError", "ClosedValidation"):
+    if name not in ("TypedError", "ClosedValidation", "RateLimited"):  # error bodies
         assert route.response_model is not None and route.response_model.__name__ == name, (
             f"{route_line} answers {getattr(route.response_model, '__name__', None)}, not {name}"
         )
@@ -1415,3 +1433,14 @@ def test_the_guard_refuses_drifted_queue_rules(which: str, old: str, new: str) -
         routes_source = routes_source.replace(old, new)
     with pytest.raises(AssertionError):
         check_queue_rules(types_source, routes_source)
+
+
+CLIENT_TS: Final = WEB_DIR / "src" / "staff" / "api" / "client.ts"
+
+
+def test_the_dashboards_poll_marker_is_the_one_the_api_reads() -> None:
+    # M10 PR 9 (shesha 2026-12-16): the header the dashboard's polls send must be the one
+    # `require_staff` reads (HTTP header names are case-insensitive), or every poll would renew.
+    match = re.search(r'export const POLL_HEADER = "([^"]+)";', CLIENT_TS.read_text("utf-8"))
+    assert match is not None
+    assert match.group(1).lower() == POLL_HEADER

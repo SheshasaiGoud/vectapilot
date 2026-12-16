@@ -45,6 +45,7 @@ LOCAL_ONLY: Final[dict[str, frozenset[str]]] = {
     "config.CORS_DEV_ENVIRONMENTS": frozenset({"local"}),
     "config.PLAIN_TRANSPORT_ENVIRONMENTS": LOCAL,  # M10 PR 6: no TLS only here
     "config.UNLIMITED_ROLE_ENVIRONMENTS": LOCAL,  # M10 PR 6: no role timeouts only here
+    "config.BOTH_SURFACES_ENVIRONMENTS": LOCAL,  # M10 PR 9: both surfaces in one app only here
     "business.HEADER_ENVIRONMENTS": LOCAL,
     "trace.purge.PURGE_ENVIRONMENTS": LOCAL,
     "extraction.purge.PURGE_ENVIRONMENTS": LOCAL,

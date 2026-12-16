@@ -14,6 +14,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 from vectapilot_api.auth.origins import Origin, is_loopback_http
 from vectapilot_api.embeddings.catalog import EmbeddingsProvider
 from vectapilot_api.gateway.types import OpaqueId, RetryPolicy, Seconds
+from vectapilot_api.proxy import proxy_trust_problems
 from vectapilot_api.retrieval.fusion import RRF_K
 from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
 from vectapilot_api.transport import postgres_tls_problem, redis_pool_problem, redis_tls_problem
@@ -22,6 +23,9 @@ Environment = Literal["local", "test", "ci", "staging", "production"]
 """Where the process runs. `staging` and `production`, and any environment added later, are
 refused by every local-only path (`business.HEADER_ENVIRONMENTS` and the other allowlists; one
 named exception, `tools.sandbox.SANDBOX_RESET_ENVIRONMENTS`, D11)."""
+Surface = Literal["widget", "staff"]
+"""M10 PR 9 (D7 (a)): what one API process serves (`surfaces.include_surface`): the customer
+widget's routes and page, or the staff dashboard's routes and pages."""
 
 LOCAL_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 """The environments without customers (M10 R6): an unmarked database belongs to one of them
@@ -52,6 +56,11 @@ UNLIMITED_ROLE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 `idle_in_transaction_session_timeout` and a `CONNECTION LIMIT`. An allowlist: everywhere else
 provisioning sets them, and only provisioning (never a migration: M9 D19's reason, the harness's
 connections inside M3's window stay untouched)."""
+BOTH_SURFACES_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""M10 PR 9 (D7 (a)): where `surface` may be unset, so one process mounts both surfaces on one
+`public_origin` (`make up`, the tests, CI: D12 (b)'s single origin, kept as a local seam). An
+allowlist: every other environment, deployed or added later, names its one surface
+(`require_deployed_settings`), so each surface is its own app on its own origin."""
 MODEL_STRICT_ENVIRONMENTS: Final = frozenset({"production"})
 """M10 PR 7 (ananya M4) [proposal]: a chunk embedded by another model than the configured one
 fails the deploy preflight here; staging warns (it runs the fake embedder)."""
@@ -152,10 +161,19 @@ DEPLOYED_LIMITS: Final = (
     "session_limit_business_per_minute",
     "handoff_poll_limit_session_per_minute",
     "handoff_poll_limit_business_per_minute",
+    "session_limit_client_per_minute",
+    "staff_login_limit_client_per_minute",
+    "staff_idle_timeout_seconds",
 )
 """D18 (a): the limits and the budget whose defaults are placeholders (M7 PR 5, M8 PR 1, M8
-PR 2's hand-off polls: zara's PR 5 review, S6). A deployed `create_app` refuses each one the
+PR 2's hand-off polls: zara's PR 5 review, S6; M10 PR 9's per-client windows, D19 (b), and the
+staff idle timeout, D12 (a), zara's PR 9 review). A deployed `create_app` refuses each one the
 platform spec does not set explicitly."""
+SURFACE_REQUIRED: Final = (
+    "surface (VECTAPILOT_SURFACE) must be 'widget' or 'staff' outside local, test and ci (D7 (a)):"
+    " each surface is its own app on its own origin"
+)
+"""M10 PR 9's startup refusal: fixed text, the setting's name only."""
 DEPLOYED_SIZING: Final = ("db_connection_budget", "db_api_instances")
 """M10 PR 6 (D16 (a)): the two numbers only the platform knows, the plan's connection budget and
 how many API processes share it. Their defaults describe the local stack, so a deployed
@@ -600,8 +618,19 @@ class Settings(VectaPilotSettings):
     staff request's `Origin` with it, and session creation too. Required in production
     (`require_public_origin`, `create_app` only: the MCP server and the CLIs never serve a
     session), and https there. None elsewhere means no `Origin` matches: those routes answer 403.
-    Under D12 (b) the widget and the dashboard share it; separate origins are an M10
-    requirement."""
+    Under D7 (a) (M10 PR 9) each surface is its own app with its own `public_origin`: the
+    widget app's is the one its page may connect to, the staff app's the one its CSRF check
+    compares; only with `surface` unset (local, test and ci) do both share one (D12 (b)). The
+    staff app's value is the origin a one-time login link must open: PR 8's owner CLI reads it as
+    `VECTAPILOT_STAFF_PUBLIC_ORIGIN` (the owner's machine, never the API), and the two must be
+    the same origin."""
+    surface: Surface | None = None
+    """`VECTAPILOT_SURFACE` (M10 PR 9, D7 (a)): `widget` mounts the customer side (the widget's
+    routes and page, and the header routes, a local, test and ci seam refused elsewhere by
+    `business.HEADER_ENVIRONMENTS`); `staff` mounts the dashboard's routes and pages. Each
+    surface's routes are a 404 on the other (`surfaces`). Unset mounts both, allowed only in
+    `BOTH_SURFACES_ENVIRONMENTS`: a deployed `create_app` refuses it (`require_deployed_settings`).
+    The probes and the build's static assets are on both."""
     widget_config_dir: Path | None = None
     """`VECTAPILOT_WIDGET_CONFIG_DIR`: the folder of per-business widget files
     (`data/widget/businesses/<business_id>.json`, read-only under compose). Optional: without it no
@@ -620,7 +649,15 @@ class Settings(VectaPilotSettings):
     absolute lifetime, set by the database's clock. At most migration 0008's 24 hours."""
     staff_session_lifetime_seconds: int = Field(default=28_800, gt=0, le=86_400)
     """`VECTAPILOT_STAFF_SESSION_LIFETIME_SECONDS` [P1: 8 hours]: a staff session's absolute
-    lifetime (no idle timeout in M8: logout revokes). At most migration 0008's 24 hours."""
+    lifetime. At most migration 0008's 24 hours. Beside it, `staff_idle_timeout_seconds`."""
+    staff_idle_timeout_seconds: int = Field(default=1_800, gt=0, le=86_400)
+    """`VECTAPILOT_STAFF_IDLE_TIMEOUT_SECONDS` [D12 (a): 30 minutes, a proposal, not a
+    measurement] (M10 PR 9): a staff session with no request for this long is refused (the one
+    401) for the rest of its life, beside the absolute lifetime. Kept in Redis, not in a column
+    (`guards.limits`' activity window: opened at login, renewed by every request a member makes).
+    The dashboard's automatic reads carry `X-VP-Poll` and only check the window (shesha
+    2026-12-16), so an open dashboard left alone signs out too. At most
+    `staff_session_lifetime_seconds`; set explicitly on a deployed environment (D18)."""
     staff_link_lifetime_seconds: int = Field(default=900, gt=0, le=3_600)
     """`VECTAPILOT_STAFF_LINK_LIFETIME_SECONDS` [P1: 15 minutes]: a one-time login link's lifetime
     (the owner CLI writes it). At most migration 0008's hour."""
@@ -629,7 +666,19 @@ class Settings(VectaPilotSettings):
     new customer sessions per business per minute (S14: the per-business creation window, in
     Redis, failing closed): `POST /v1/widget/sessions` (`RouteSlug.SESSION`). Staff login has no
     window (step B3, zara's review): one keyed by a caller-written token prefix would only be a
-    lockout switch; the link's 256 bits and single use are the control until M10's edge limits."""
+    lockout switch; the link's 256 bits and single use are the control. M10 PR 9 (D19 (b)) adds
+    the per-client windows below; this one stays the business's ceiling."""
+    session_limit_client_per_minute: int = Field(default=10, ge=1, le=100_000)
+    """`VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE` [proposal: 10, a placeholder, unmeasured]
+    (M10 PR 9, D19 (b)): new customer sessions per client per business per minute, the client
+    named by a short-lived hash of its IP address (`guards.clients`), checked in the same Redis
+    script as the business's window, so a client over its own window spends none of the
+    business's. At most `session_limit_business_per_minute`."""
+    staff_login_limit_client_per_minute: int = Field(default=5, ge=1, le=100_000)
+    """`VECTAPILOT_STAFF_LOGIN_LIMIT_CLIENT_PER_MINUTE` [proposal: 5, a placeholder, unmeasured]
+    (M10 PR 9, D19 (b)): staff logins per client per business (the link's prefix) per minute,
+    by the same client hash. The only login window: still no per-business one, which anyone
+    could fill to lock a business's staff out (step B3)."""
     session_lookup_timeout_seconds: float = Field(default=2.0, gt=0, le=10, allow_inf_nan=False)
     """`VECTAPILOT_SESSION_LOOKUP_TIMEOUT_SECONDS` [proposal: 2 s, a safety bound, not a
     measurement]: one session lookup's limit, the role check and the transaction included. Past
@@ -887,6 +936,15 @@ class Settings(VectaPilotSettings):
                 "handoff_poll_limit_session_per_minute must be <="
                 " handoff_poll_limit_business_per_minute"
             )
+        if self.session_limit_client_per_minute > self.session_limit_business_per_minute:
+            problems.append(
+                "session_limit_client_per_minute must be <= session_limit_business_per_minute"
+            )
+        if self.staff_idle_timeout_seconds > self.staff_session_lifetime_seconds:
+            problems.append(
+                "staff_idle_timeout_seconds must be <= staff_session_lifetime_seconds (D12: the"
+                " idle timeout sits beside the absolute lifetime)"
+            )
         return problems
 
     def _pool_problems(self) -> list[str]:
@@ -1073,7 +1131,7 @@ class Settings(VectaPilotSettings):
         decide (M10 PR 5; D18 (a), P1, R5). Only `create_app` calls it: an owner command run on
         a deployed stack serves nothing, so none of these applies to it. One error per rule, fixed
         text naming settings only (R7); nothing outside `DEPLOYED_ENVIRONMENTS`, but for the
-        transport rule, which has its own allowlist (below).
+        transport and surface rules, which have their own allowlists (below).
 
         - D18: each of `DEPLOYED_LIMITS` set explicitly (any source but a default: in
           `model_fields_set`), even to its default's value: the platform spec decides it.
@@ -1087,8 +1145,15 @@ class Settings(VectaPilotSettings):
           nothing else (S1; S3, decided by shesha 2026-12-11: the API's own URL too, PR 14
           mounts the CA file), and the Redis URLs are `rediss://` with a password and no query
           key but `db` (S2), so redis-py's certificate checks stay on (`transport`).
+        - D7 (a), M10 PR 9, outside `BOTH_SURFACES_ENVIRONMENTS` (its own allowlist): `surface`
+          names one surface (`SURFACE_REQUIRED`).
+        - D19 (b), M10 PR 9 (zara's review): uvicorn's proxy trust is a decision, read from the
+          process environment as uvicorn reads it (`proxy.proxy_trust_problems`): set, never
+          `*` or every address, not loopback only, no Unix socket, proxy headers on.
         """
         errors = self._transport_errors()
+        if self.surface is None and self.environment not in BOTH_SURFACES_ENVIRONMENTS:
+            errors.append((PydanticCustomError("surface_required", SURFACE_REQUIRED), "surface"))
         if self.environment in DEPLOYED_ENVIRONMENTS:
             errors += self._deployed_errors()
         if not errors:
@@ -1117,6 +1182,8 @@ class Settings(VectaPilotSettings):
             errors.append(
                 (PydanticCustomError("owner_url_in_api", OWNER_URL_REFUSED), "environment")
             )
+        for problem in proxy_trust_problems(os.environ):  # M10 PR 9 (D19 (b)): `proxy`
+            errors.append((PydanticCustomError("proxy_trust", problem), "environment"))
         return errors
 
     def _transport_errors(self) -> list[tuple[PydanticCustomError, str]]:

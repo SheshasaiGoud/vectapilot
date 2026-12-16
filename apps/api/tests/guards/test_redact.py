@@ -18,6 +18,7 @@ import contextlib
 import io
 import json
 import logging
+import re
 import subprocess
 import sys
 import uuid
@@ -29,6 +30,7 @@ import pytest
 from fastapi import FastAPI
 from pydantic import TypeAdapter
 from starlette.routing import Route
+from uvicorn.protocols.utils import get_client_addr, get_path_with_query_string
 
 from tests.conftest import make_settings
 from tests.gateway.test_gateway import Harness, request
@@ -47,6 +49,7 @@ from vectapilot_api.guards.locales import MASK_CAP
 from vectapilot_api.guards.normalize import clean
 from vectapilot_api.guards.pii import SQUEEZED_OUT
 from vectapilot_api.guards.redact import (
+    CLIENT_FIELD,
     EXCEPTION_LINES,
     FIELD_CAP,
     ID_FORMATS,
@@ -863,39 +866,36 @@ def test_route_template_reads_the_route_then_the_endpoint_then_gives_up() -> Non
     ("args", "message"),
     [
         (("127.0.0.1:5123", "GET", f"/v1/{MARK}?q={MARK}", "1.1", 404), "GET [unmatched]"),
-        (("[::1]:5123", "POST", "/v1/x", "1.1", 200), None),
-        (("::1:5123", "POST", "/v1/x", "1.1", 200), '::1:5123 - "POST [unmatched] HTTP/1.1" 200'),
-        (("", "POST", "/v1/x", "2", 200), ' - "POST [unmatched] HTTP/2" 200'),
+        (("[::1]:5123", "POST", "/v1/x", "1.1", 200), '- - "POST [unmatched] HTTP/1.1" 200'),
+        (("::1:5123", "POST", "/v1/x", "1.1", 200), '- - "POST [unmatched] HTTP/1.1" 200'),
+        (("", "POST", "/v1/x", "2", 200), '- - "POST [unmatched] HTTP/2" 200'),
         (("127.0.0.1:5123", "+919999999999", "/v1/x", "1.1", 405), f'"{OTHER} [unmatched]'),
         (("127.0.0.1:5123", "GET", "/v1/x", MARK, 200), f"HTTP/{OTHER}"),
-        ((f"{MARK}:5123", "GET", "/", "1.1", 200), REDACTION_FAILED),
-        (("127.0.0.1:port", "GET", "/", "1.1", 200), REDACTION_FAILED),
-        ((None, "GET", "/", "1.1", 200), REDACTION_FAILED),
+        ((f"{MARK}:5123", "GET", "/", "1.1", 200), '- - "GET [unmatched] HTTP/1.1" 200'),
+        (("127.0.0.1:port", "GET", "/", "1.1", 200), '- - "GET [unmatched] HTTP/1.1" 200'),
+        ((None, "GET", "/", "1.1", 200), '- - "GET [unmatched] HTTP/1.1" 200'),
     ],
 )
-def test_the_access_line_writes_only_checked_fields(
-    args: tuple[object, ...], message: str | None
-) -> None:
+def test_the_access_line_writes_only_checked_fields(args: tuple[object, ...], message: str) -> None:
     record = access(*args)
 
     assert AccessLine().filter(record) is True
 
     written = record.getMessage()
     assert MARK not in written and "9999" not in written
-    if message is not None:
-        assert message in written
-    else:
-        assert written.startswith(REDACTION_FAILED)  # `[::1]` is not how uvicorn writes it
+    assert message in written
+    # M10 PR 9 (zara's review): the client field is always `-`, never an address.
+    assert written.startswith(f'{CLIENT_FIELD} - "')
+    assert "127.0.0.1" not in written and "::1" not in written
 
 
 @pytest.mark.parametrize(
     ("args", "written"),
     [
-        (("", "POST", "/v1/x", "2", 200), f' - "POST {UNMATCHED} HTTP/2" 200'),
-        # A port of Devanagari digits: `str.isdigit` alone would let the whole field through.
+        (("", "POST", "/v1/x", "2", 200), f'- - "POST {UNMATCHED} HTTP/2" 200'),
         (
             ("127.0.0.1:" + "\u096f" * 10, "GET", "/", "1.1", 200),
-            f'{REDACTION_FAILED} - "GET {UNMATCHED} HTTP/1.1" 200',
+            f'- - "GET {UNMATCHED} HTTP/1.1" 200',
         ),
     ],
 )
@@ -1099,3 +1099,39 @@ def test_the_app_installs_the_redacting_formatter() -> None:
     assert isinstance(handler.formatter, RedactingJsonFormatter)
     middleware: object = app.user_middleware[0].cls
     assert middleware is RequestScope
+
+
+IPV4_LITERAL: Final = re.compile(r"(?<![0-9])[0-9]{1,3}(?:\.[0-9]{1,3}){3}(?![0-9])")
+IPV6_LITERAL: Final = re.compile(r"[0-9A-Fa-f]{0,4}:[0-9A-Fa-f]{0,4}:[0-9A-Fa-f:.]*")
+
+
+@pytest.mark.usefixtures("restored")
+@pytest.mark.parametrize(
+    "client",
+    [("203.0.113.9", 40_000), ("2001:db8::7", 40_000), ("::ffff:198.51.100.77", 1), ("::1", 8)],
+)
+def test_a_real_uvicorn_access_record_holds_no_client_address(
+    client: tuple[str, int], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # M10 PR 9 (zara's review, D19 (b)): the record uvicorn itself builds (`h11_impl`'s call, with
+    # its own `get_client_addr`), through the app's logging, never shows the client's address.
+    out = io.StringIO()
+    monkeypatch.setattr(sys, "stdout", out)
+    configure_logging("INFO", redact=True)
+    scope: Any = {"client": client, "path": "/healthz", "query_string": b""}
+
+    logging.getLogger("uvicorn.access").info(
+        '%s - "%s %s HTTP/%s" %d',
+        get_client_addr(scope),
+        "GET",
+        get_path_with_query_string(scope),
+        "1.1",
+        200,
+    )
+
+    [line] = out.getvalue().splitlines()
+    record = json.loads(line)
+    assert record["message"] == f'{CLIENT_FIELD} - "GET [unmatched] HTTP/1.1" 200'
+    assert client[0] not in line
+    rest = json.dumps({key: value for key, value in record.items() if key != "time"})
+    assert IPV4_LITERAL.search(rest) is None and IPV6_LITERAL.search(rest) is None
