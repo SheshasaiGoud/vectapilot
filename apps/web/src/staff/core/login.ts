@@ -21,9 +21,11 @@
  * second `start()` (React's dev remount after a `dispose()`) logs in no second time: the first
  * request already went, and a second would find the link used (zara's PR 5 review). The token is
  * kept for one "Try again" when the answer says the link was not used (a 503: the login is one
- * transaction, so a session that could not be stored leaves the link unused) or when the answer
- * never came; it is dropped as soon as the link is used or refused, or an answer arrives after the
- * page was disposed. Never
+ * transaction, so a session that could not be stored leaves the link unused), when this network's
+ * sign-in window is full (a 429, M10 PR 9: checked before the link is read, so it is unused too;
+ * "Try again" stays disabled until the answer's `retry_after_seconds` has passed, and no number
+ * is shown), or when the answer never came; it is dropped as soon as the link is used or refused,
+ * or an answer arrives after the page was disposed. Never
  * in Web Storage, the DOM, the console or the title (S18).
  */
 
@@ -45,6 +47,7 @@ export type LoginPhase =
   | "done"
   | "link_refused"
   | "try_again"
+  | "rate_limited"
   | "unknown"
   | "failed";
 
@@ -52,6 +55,17 @@ export interface LoginState {
   phase: LoginPhase;
   /** The business the link names (the token's own prefix, not a secret: S3). */
   businessId: string | null;
+  /** `rate_limited` only: true until the answer's `Retry-After` has passed ("Try again" is off). */
+  waiting?: boolean;
+}
+
+/** When a 429's body carries no usable `retry_after_seconds` (never expected: the fixture guard
+ * pins the API's body), wait a minute, the window's length [proposal]. */
+const FALLBACK_WAIT_S = 60;
+
+function retryAfterSeconds(body: unknown): number {
+  const value = typeof body === "object" && body !== null ? (body as Record<string, unknown>).retry_after_seconds : null;
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= 3600 ? value : FALLBACK_WAIT_S;
 }
 
 export interface LoginDeps {
@@ -85,6 +99,8 @@ export class LoginController {
   #started = false;
   /** False after `dispose()`: an answer that arrives then changes nothing (the page went). */
   #live = true;
+  /** The wait after a 429 (M10 PR 9). */
+  #waitTimer: unknown = null;
 
   constructor(deps: LoginDeps) {
     this.#deps = deps;
@@ -126,10 +142,12 @@ export class LoginController {
     this.#live = false;
   }
 
-  /** Only when the answer says the link was not used, or no answer came. */
+  /** Only when the answer says the link was not used (after a 429, once its wait has passed),
+   * or no answer came. */
   retry(): void {
-    const { phase, businessId } = this.#state;
-    if ((phase !== "try_again" && phase !== "unknown") || this.#token === null) return;
+    const { phase, businessId, waiting } = this.#state;
+    const allowed = phase === "try_again" || phase === "unknown" || (phase === "rate_limited" && waiting !== true);
+    if (!allowed || this.#token === null) return;
     void this.#login(businessId);
   }
 
@@ -158,8 +176,20 @@ export class LoginController {
       this.#deps.goTo(DASHBOARD_PATH);
       return;
     }
+    // 503: nothing could be checked or stored, so the link is unused and may be retried.
     if (result.status === 503) {
       this.#set({ phase: "try_again", businessId });
+      return;
+    }
+    // 429 (M10 PR 9): this network's sign-in window is full, checked before the link is read, so
+    // the link is unused; "Try again" waits until `Retry-After` has passed (no number is shown).
+    if (result.status === 429) {
+      if (this.#waitTimer !== null) this.#deps.timers.clearTimeout(this.#waitTimer);
+      this.#set({ phase: "rate_limited", businessId, waiting: true });
+      this.#waitTimer = this.#deps.timers.setTimeout(() => {
+        this.#waitTimer = null;
+        if (this.#state.phase === "rate_limited") this.#set({ ...this.#state, waiting: false });
+      }, retryAfterSeconds(result.body) * 1000);
       return;
     }
     this.#token = null;

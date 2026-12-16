@@ -53,11 +53,11 @@ scope, which `RequestScope` (a pure ASGI middleware that screens nothing and cha
 puts in a context variable: uvicorn writes the access line inside the request's task, after
 routing, so the filter reads the route the router put in the scope. Also [proposal]: a method
 outside the standard ones is `[other]` (h11 accepts any token, so `+919876543210` is a valid
-method), as is an unknown HTTP version, and a client address that is not an IP and a port
-(`--proxy-headers` copies it from `X-Forwarded-For`) is `[redaction_failed]`.
+method), as is an unknown HTTP version. The client address is never written (M10 PR 9, zara's
+review): once uvicorn trusts the platform's proxy it is the customer's own address, which no log
+line holds (D19 (b)), so the field is always `-` (`CLIENT_FIELD`).
 """
 
-import ipaddress
 import json
 import logging
 import re
@@ -488,16 +488,11 @@ class AccessLine(DropQueryString):
         return True
 
 
+CLIENT_FIELD: Final = "-"
+"""What the access line writes for the client, always (module docstring)."""
+
+
 def _client(client: object) -> str:
-    """`host:port` as uvicorn writes it, or `""` without a client; else `[redaction_failed]`."""
-    if client == "":
-        return ""
-    if isinstance(client, str):
-        host, _, port = client.rpartition(":")
-        if port.isascii() and port.isdigit():
-            try:
-                ipaddress.ip_address(host)
-            except ValueError:
-                return REDACTION_FAILED
-            return client
-    return REDACTION_FAILED
+    """Never the address uvicorn passes (module docstring): `-`, whatever it is."""
+    del client
+    return CLIENT_FIELD

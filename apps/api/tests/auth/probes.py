@@ -18,6 +18,7 @@ from vectapilot_api.auth.dependencies import (
 )
 from vectapilot_api.auth.store import CustomerSession, StaffRole, StaffSession
 from vectapilot_api.config import Settings
+from vectapilot_api.guards.fake_limiter import FakeLimiter
 from vectapilot_api.main import create_app
 
 CUSTOMER_PROBE: Final = "/probe/customer"
@@ -47,8 +48,10 @@ def staff_echo(session: StaffSession) -> dict[str, str]:
     }
 
 
-def probe_app(settings: Settings) -> FastAPI:
-    app = create_app(settings)
+def probe_app(settings: Settings, limiter: FakeLimiter | None = None) -> FastAPI:
+    """The app with the probe routes. M10 PR 9: a staff lookup also renews the session's activity
+    window, so the app's Redis is `FakeLimiter` (an active window unless a test scripts one)."""
+    app = create_app(settings, limiter=limiter or FakeLimiter())
 
     @app.get(CUSTOMER_PROBE)
     async def customer(

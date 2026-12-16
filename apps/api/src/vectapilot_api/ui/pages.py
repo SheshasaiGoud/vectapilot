@@ -15,6 +15,13 @@ scripts, styles and fonts live under `_next/static/`. Served here, and nothing e
 - **`GET /_next/static/{path}`** → the build's static assets, and **`GET /icon.svg`**, the one
   top-level file a page links.
 
+**One router per surface** (M10 PR 9, D7 (a); `surfaces`): `widget_router` holds the widget page,
+`staff_router` the dashboard's pages and `asset_router` the assets, which every surface serves
+(both builds' pages link them). The other surface's pages are the router's own 404 there. Each
+surface is its own app with its own `public_origin`, so the widget page's `connect-src` names the
+widget app's origin, and the dashboard's `'self'` is the staff app's origin, where no widget route
+exists.
+
 **Headers** (S9; on these routes only, never on an existing one, S13). Every page gets
 `Content-Security-Policy: default-src 'none'; script-src 'self' 'unsafe-inline'; style-src 'self'
 'unsafe-inline'; connect-src ...; img-src 'self' data:; font-src 'self'; base-uri 'none';
@@ -59,7 +66,9 @@ from fastapi.responses import FileResponse, JSONResponse
 from vectapilot_api.widget.config import WidgetRegistry
 from vectapilot_api.widget.router import get_widgets
 
-router = APIRouter(include_in_schema=False)
+widget_router = APIRouter(include_in_schema=False)
+staff_router = APIRouter(include_in_schema=False)
+asset_router = APIRouter(include_in_schema=False)
 
 WIDGET_PAGE: Final = "widget.html"
 STAFF_PAGE: Final = "staff.html"
@@ -173,7 +182,7 @@ def _served(ui: UiFiles | None, parts: Sequence[str], headers: dict[str, str]) -
     return FileResponse(found, headers=dict(headers))
 
 
-@router.get("/widget/{business_id}")
+@widget_router.get("/widget/{business_id}")
 def widget_page(
     business_id: str,
     request: Request,
@@ -188,13 +197,13 @@ def widget_page(
     return _served(ui, (WIDGET_PAGE,), headers)
 
 
-@router.get("/staff/")
+@staff_router.get("/staff/")
 def staff_home(request: Request) -> Response:
     """The dashboard's page, never framed."""
     return _served(ui_of(request), (STAFF_PAGE,), STAFF_HEADERS)
 
 
-@router.get("/staff/{page}")
+@staff_router.get("/staff/{page}")
 def staff_page(page: str, request: Request) -> Response:
     """Another dashboard page (`/staff/login`), never framed."""
     if not PAGE_NAME.fullmatch(page):
@@ -202,13 +211,13 @@ def staff_page(page: str, request: Request) -> Response:
     return _served(ui_of(request), (STAFF_FOLDER, f"{page}.html"), STAFF_HEADERS)
 
 
-@router.get("/_next/static/{asset:path}")
+@asset_router.get("/_next/static/{asset:path}")
 def static_asset(asset: str, request: Request) -> Response:
     """One of the build's scripts, styles or fonts."""
     return _served(ui_of(request), (*ASSETS, *asset.split("/")), COMMON_HEADERS)
 
 
-@router.get("/icon.svg")
+@asset_router.get("/icon.svg")
 def icon(request: Request) -> Response:
     """The icon the pages link."""
     return _served(ui_of(request), (ICON,), COMMON_HEADERS)

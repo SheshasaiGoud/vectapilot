@@ -17,15 +17,12 @@ from redis.asyncio import Redis
 from vectapilot_api import __version__
 from vectapilot_api.actions.confirm import ConfirmService
 from vectapilot_api.actions.pending import PendingActionStore
-from vectapilot_api.actions.router import router as actions_router
 from vectapilot_api.agent.llm import build_agent_gateway
 from vectapilot_api.agent.loop import run_turn
 from vectapilot_api.agent.profiles import AgentProfile, build_profiles, business_types
-from vectapilot_api.agent.router import router as agent_router
 from vectapilot_api.agent.routing import ClassifierRouter, IntentRouter, load_router_model
 from vectapilot_api.agent.service import AgentService, AnswerSource, ProposalStore
 from vectapilot_api.agent.types import LoopLimits
-from vectapilot_api.answer.router import router as answer_router
 from vectapilot_api.answer.service import ANSWER_ALIAS, AnswerService, RagConfig
 from vectapilot_api.business import HEADER_ENVIRONMENTS
 from vectapilot_api.cache.config import (
@@ -54,7 +51,6 @@ from vectapilot_api.embeddings.factory import build_embedder
 from vectapilot_api.embeddings.runner import EmbeddingRunner, batch_deadline_s
 from vectapilot_api.extraction.extractor import FieldExtractor, build_extraction_gateway
 from vectapilot_api.extraction.files import load_extraction_dir
-from vectapilot_api.extraction.router import router as extraction_router
 from vectapilot_api.extraction.service import ExtractionService, page_reader
 from vectapilot_api.extraction.store import PostgresExtractionStore
 from vectapilot_api.gateway.catalog import load_catalog
@@ -70,6 +66,7 @@ from vectapilot_api.guards.budget import (
     build_budgeted_agent_gateway,
     build_budgeted_gateway,
 )
+from vectapilot_api.guards.clients import ClientHasher
 from vectapilot_api.guards.config import load_guard_dir
 from vectapilot_api.guards.document import ExtractionGuard
 from vectapilot_api.guards.executor import screening_profiles
@@ -83,21 +80,15 @@ from vectapilot_api.guards.search import ScreeningSearchService
 from vectapilot_api.guards.selftest import SelftestStatus, run_selftest
 from vectapilot_api.guards.store import ScreeningProposalStore
 from vectapilot_api.guards.types import RouteSlug
-from vectapilot_api.health import router as health_router
 from vectapilot_api.intents.fallback import IntentFallback, LLMIntentFallback
 from vectapilot_api.intents.policy import HEALTH_TYPES, BusinessType
 from vectapilot_api.kb.errors import install_error_handlers
-from vectapilot_api.kb.router import router as kb_router
 from vectapilot_api.kb.service import KbService
 from vectapilot_api.kb.store import PostgresKbStore
 from vectapilot_api.log import configure_logging
-from vectapilot_api.retrieval.router import router as search_router
 from vectapilot_api.retrieval.search import RetrievalConfig, SearchService
 from vectapilot_api.staff.metrics import METRICS_CONCURRENCY, MetricsGate
-from vectapilot_api.staff.metrics import router as staff_metrics_router
-from vectapilot_api.staff.queue import router as staff_queue_router
-from vectapilot_api.staff.review import router as staff_review_router
-from vectapilot_api.staff.router import router as staff_router
+from vectapilot_api.surfaces import include_surface
 from vectapilot_api.tools.config import ToolsConfig
 from vectapilot_api.tools.executor import TransactionSource
 from vectapilot_api.tools.files import load_tools_dir
@@ -109,17 +100,12 @@ from vectapilot_api.trace.sink import install_record_sink, uninstall_record_sink
 from vectapilot_api.trace.types import TraceSink, discard
 from vectapilot_api.trace.writer import TraceStore, TraceWriter, open_trace_store
 from vectapilot_api.ui.pages import load_ui
-from vectapilot_api.ui.pages import router as pages_router
 from vectapilot_api.widget.config import (
     WEAK_EVIDENCE_HANDOFF_REFUSED,
     WidgetConfigError,
     WidgetRegistry,
     load_widget_dir,
 )
-from vectapilot_api.widget.confirm import router as widget_confirm_router
-from vectapilot_api.widget.feedback import router as widget_feedback_router
-from vectapilot_api.widget.messages import router as widget_messages_router
-from vectapilot_api.widget.router import router as widget_router
 
 logger = logging.getLogger("vectapilot_api")
 GUARDS_NOT_CONFIGURED: Final = "guards_not_configured"
@@ -302,6 +288,8 @@ def create_app(
     (production) on the self-test's `matcher_unavailable` or with a tool enabled
     (`vectapilot_api.deployed`); it serves no `/docs`, `/redoc` or `/openapi.json` (P2), and its
     engines refuse a database marked for another environment (`db.check_deployment_on_connect`).
+    It also names its one surface (M10 PR 9, D7 (a)): `settings.surface` mounts the widget's or
+    the staff's routes only (`surfaces`); unset mounts both, in local, test and ci only.
     """
     settings = settings or Settings()  # values come from the environment
     if matcher is not None and settings.environment not in GUARD_OFF_ENVIRONMENTS:
@@ -758,33 +746,11 @@ def create_app(
     app.state.ui = ui
     # M9 PR 6 (zara's review): one gate per app, as one pool per app.
     app.state.metrics_gate = MetricsGate(METRICS_CONCURRENCY)
-    app.include_router(health_router)
-    app.include_router(kb_router)
-    app.include_router(search_router)
-    app.include_router(answer_router)
-    app.include_router(actions_router)
-    app.include_router(agent_router)
-    app.include_router(extraction_router)
-    # M8 PR 1 (ADR 0019): the widget's and the staff's session routes. Identity from the session
-    # only (S1), `no-store` on every response (S9, `auth.http.SessionRoute`).
-    app.include_router(widget_router)
-    # M8 PR 2 (ADR 0019, S6): the widget's message and hand-off routes, on the same guard and
-    # service objects as `/v1/agent` (its dependency functions), with no unguarded branch.
-    app.include_router(widget_messages_router)
-    # M8 PR 2b (ADR 0019, S6): widget confirm, on the confirm route's own service and limits with
-    # no unguarded branch, and feedback on the session's own turns.
-    app.include_router(widget_confirm_router)
-    app.include_router(widget_feedback_router)
-    app.include_router(staff_router)
-    # M8 PR 3 (ADR 0019, D7 (a)): the staff hand-off queue; no staff route reaches the confirm
-    # service or writes to `pending_actions` (ADR 0016 W2).
-    app.include_router(staff_queue_router)
-    # M8 PR 3b (ADR 0017, ADR 0019): extraction review and the admin upload (guarded only).
-    app.include_router(staff_review_router)
-    # M9 PR 6 (ADR 0020 decision 6, D9 (a), D20 (a)): the admin metrics, PR 4's reader without cost.
-    app.include_router(staff_metrics_router)
-    # M8 PR 2b (D2 (a), S9, S13): the product pages from `ui_dir`, their headers on them only.
-    app.include_router(pages_router)
+    # M10 PR 9 (D19 (b)): the per-client windows' key, in this process's memory only.
+    app.state.client_hasher = ClientHasher()
+    # M10 PR 9 (D7 (a)): only `settings.surface`'s routes and pages (both when unset: local, test
+    # and ci only), in the order M8 and M9 added them (`surfaces`).
+    include_surface(app, settings.surface)
     install_error_handlers(app)
     # M9 PR 1 (ADR 0020, O3, O7, O8, P7): the root span of every request but the probes, inside
     # `RequestScope` (added first, so it runs after it). It never changes a message, and with

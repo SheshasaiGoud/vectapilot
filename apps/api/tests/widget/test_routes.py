@@ -208,7 +208,10 @@ def test_a_new_session_returns_its_token_once_and_stores_only_its_hash(
         "lifetime_s": 43_200,
     }
     assert token not in str(params)
-    assert served.limiter.calls == [LimiterCall("admit", business_id, RouteSlug.SESSION)]
+    # M10 PR 9 (D19 (b)): the client's window too, in the same call (never the address).
+    assert served.limiter.calls == [
+        LimiterCall("admit", business_id, RouteSlug.SESSION, customered=False, clientele=True)
+    ]
 
 
 def test_every_session_gets_a_fresh_token() -> None:

@@ -10,7 +10,7 @@ from typing import Any, Final
 import pytest
 from fastapi import FastAPI
 
-from tests.conftest import make_settings, no_trace_writer, without_owner_url
+from tests.conftest import make_settings, no_trace_writer, trusted_proxy, without_owner_url
 from tests.tools.helpers import SANDBOX_DIR
 from vectapilot_api import main
 from vectapilot_api.config import Settings
@@ -28,6 +28,7 @@ STAGING: Final[dict[str, Any]] = {
     "redis_url": TLS_REDIS_URL,
     "public_origin": ORIGIN,  # a deployed environment needs one, https (M8 PR 1, M10 PR 5)
     "trace_store": "on",  # P1
+    "surface": "widget",  # M10 PR 9 (D7 (a)): a deployed app names its one surface
 }
 """Staging as D3 (a) requires it: the fakes (the test default) and no paid opt-in."""
 PRODUCTION: Final[dict[str, Any]] = {
@@ -41,6 +42,7 @@ PRODUCTION: Final[dict[str, Any]] = {
     "voyage_api_key": "not-a-real-key",
     "public_origin": ORIGIN,
     "trace_store": "on",
+    "surface": "widget",
 }
 DEPLOYED: Final[dict[str, dict[str, Any]]] = {"staging": STAGING, "production": PRODUCTION}
 
@@ -56,6 +58,7 @@ def create_deployed_app(settings: Settings, **seams: Any) -> FastAPI:
     with pytest.MonkeyPatch.context() as patch:
         without_owner_url(patch)
         no_trace_writer(patch)
+        trusted_proxy(patch)  # M10 PR 9: uvicorn's proxy trust, named (`proxy`)
         return main.create_app(settings, **seams)
 
 

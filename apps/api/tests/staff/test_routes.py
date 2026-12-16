@@ -1,8 +1,9 @@
 """Staff login, logout and who-am-I without a database or Redis (M8 PR 1; S1, S3, S5, S9, S14,
 D4 (a)): `POST /v1/staff/login`, `POST /v1/staff/logout` and `GET /v1/staff/me` on the real app
-with `ScriptedDatabase` and `FakeLimiter` (which no staff route may call: staff login has no
-window, step B3). Against Postgres, the link race and the cookie's round trip included:
-`tests/canary/test_session_routes.py`."""
+with `ScriptedDatabase` and `FakeLimiter` (staff login has no per-business window, step B3; since
+M10 PR 9 it has a per-client one and opens the session's activity window:
+`test_idle_and_login_limits.py`). Against Postgres, the link race and the cookie's round trip
+included: `tests/canary/test_session_routes.py`."""
 
 from types import SimpleNamespace
 from typing import Final, Literal
@@ -31,7 +32,8 @@ from vectapilot_api.auth.dependencies import (
 from vectapilot_api.auth.http import UNKNOWN_KEY
 from vectapilot_api.auth.store import INSERT_SESSION, REVOKE_SESSION, USE_LOGIN_LINK
 from vectapilot_api.auth.tokens import parse_token, token_sha256
-from vectapilot_api.guards.fake_limiter import FakeLimiter
+from vectapilot_api.guards.fake_limiter import FakeLimiter, LimiterCall
+from vectapilot_api.guards.types import RouteSlug
 
 LOGIN: Final = "/v1/staff/login"
 LOGOUT: Final = "/v1/staff/logout"
@@ -101,7 +103,10 @@ def test_a_link_opens_a_new_staff_session_in_one_transaction() -> None:
         "lifetime_s": 28_800,  # P1: 8 hours
     }
     assert token not in str(insert_params) and LINK not in str(insert_params)
-    assert served.limiter.calls == []  # no login window (step B3): Redis is never asked
+    # M10 PR 9 (D19 (b)): the client's window only, never a per-business one (step B3).
+    assert served.limiter.calls == [
+        LimiterCall("admit", BUSINESS, RouteSlug.STAFF_LOGIN, customered=False, clientele=True)
+    ]
 
 
 def test_a_cookie_the_browser_already_holds_is_ignored_and_replaced() -> None:
@@ -257,17 +262,23 @@ def test_the_business_header_on_login_is_a_400() -> None:
     assert served.limiter.calls == []
 
 
-@pytest.mark.parametrize("limit", ["refuse", "raise"], ids=["a full window", "Redis down"])
-def test_a_login_never_asks_redis(limit: Literal["refuse", "raise"]) -> None:
-    # Step B3 (zara's review): no login window. One keyed by the token's business prefix, which
-    # the caller writes, could only lock staff out; the link's 256 bits and single use are the
-    # control. So neither a full window nor Redis being down changes a login.
+@pytest.mark.parametrize(
+    ("limit", "status"), [("refuse", 429), ("raise", 503)], ids=["a full window", "Redis down"]
+)
+def test_a_login_refused_by_its_client_window_never_uses_the_link(
+    limit: Literal["refuse", "raise"], status: int
+) -> None:
+    # Step B3 (zara's review) still holds: no per-business window, which anyone could fill. M10
+    # PR 9 (D19 (b)) adds the client's own window, before any lookup: a full one, or Redis down,
+    # refuses this client's login and leaves the link unused (no transaction is opened).
     with serve(limiter=FakeLimiter(limit=limit)) as served:
-        served.script([used_link()], [inserted()])
+        database = served.script([used_link()], [inserted()])
         response = login(served)
 
-    assert response.status_code == 204, response.text
-    assert served.limiter.calls == []
+    assert response.status_code == status, response.text
+    assert "set-cookie" not in response.headers
+    assert database.opened == []
+    assert [call.route for call in served.limiter.calls] == [RouteSlug.STAFF_LOGIN]
 
 
 @pytest.mark.parametrize(

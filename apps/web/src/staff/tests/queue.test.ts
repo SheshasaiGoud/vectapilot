@@ -207,6 +207,50 @@ describe("the queue", () => {
     assert.equal(d.state().announcements.urgent, "", "nothing new: nothing announced");
   });
 
+  test("the 10 s poll carries X-VP-Poll; the member's own reads and actions never do (M10 PR 9)", async () => {
+    // shesha 2026-12-16: a poll only checks the idle window, so a dashboard left open signs out.
+    const marker = (call: { headers: Record<string, string> }) => call.headers["x-vp-poll"];
+    const d = await openDashboard();
+    assert.deepEqual(d.api.calls.map(marker), [undefined, undefined], "who is signed in, the first page");
+    d.api.always(ROUTE.queue(), fixture("queue", "first-page"));
+    await d.timers.advance(POLL_INTERVAL_MS);
+    assert.equal(d.api.calls.length, 3);
+    assert.equal(marker(d.api.calls[2]), "1", "the poll");
+    await act(() => d.controller.reloadQueue());
+    assert.equal(d.api.calls.length, 4);
+    assert.equal(marker(d.api.calls[3]), undefined, "the member's own reload");
+    d.api.on(ROUTE.handoff(H(3)), fixture("handoff-detail", "decision-open"));
+    await act(() => d.controller.openHandoff(H(3)));
+    assert.equal(marker(d.api.calls.at(-1)!), undefined, "the member opens a hand-off");
+  });
+
+  test("the automatic retry of who is signed in and its first page carry X-VP-Poll; a member's Try again does not (M10 PR 9)", async () => {
+    const marker = (call: { headers: Record<string, string> }) => call.headers["x-vp-poll"];
+    const d = await openDashboard({ me: fixture("me", "session-unavailable"), queue: null });
+    assert.equal(marker(d.api.calls[0]), undefined, "the page's own first read");
+    d.api.on(ROUTE.me, fixture("me", "session-unavailable"));
+    await d.timers.advance(POLL_INTERVAL_MS);
+    assert.equal(marker(d.api.calls[1]), "1", "the automatic retry");
+    d.api.on(ROUTE.me, fixture("me", "reviewer"));
+    d.api.on(ROUTE.queue(), fixture("queue", "first-page"));
+    await act(() => d.controller.retryStart());
+    assert.deepEqual(d.api.calls.slice(2).map(marker), [undefined, undefined], "the member's Try again and its page");
+    const e = await openDashboard({ me: fixture("me", "session-unavailable"), queue: null });
+    e.api.on(ROUTE.me, fixture("me", "reviewer"));
+    e.api.on(ROUTE.queue(), fixture("queue", "first-page"));
+    await e.timers.advance(POLL_INTERVAL_MS);
+    assert.deepEqual(e.api.calls.slice(1).map(marker), ["1", "1"], "the automatic retry and the page it loads");
+  });
+
+  test("a poll's 401 (an idle session) shows the signed-out state, with no new login (M10 PR 9)", async () => {
+    const d = await openDashboard();
+    d.api.on(ROUTE.queue(), fixture("queue", "unauthorized"));
+    await d.timers.advance(POLL_INTERVAL_MS);
+    assert.equal(d.state().phase, "signed_out");
+    assert.equal(d.api.calls.filter((call) => call.path.includes("/login")).length, 0);
+    assert.equal(d.timers.pending(), 0, "nothing keeps polling");
+  });
+
   test("urgent_open rises: announced assertively, counted in the title, reloaded from page 1", async () => {
     const d = await openDashboard();
     const cursor = (body("queue", "first-page") as { next_cursor: string }).next_cursor;

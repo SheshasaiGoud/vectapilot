@@ -228,8 +228,10 @@ class RouteSlug(StrEnum):
     M7's guarded routes; `session` is M8 PR 1's per-business window on creating a customer session
     (S14), `handoff_status` M8 PR 2's windows on a widget session reading its own hand-off (S17:
     per session, failing closed) and `feedback` PR 2b's on a widget session rating its own turns
-    (per session, failing closed); no guard record names any of the three. Staff login has no
-    window (M8 PR 1, step B3)."""
+    (per session, failing closed); no guard record names any of the three. `staff_login` is M10
+    PR 9's (D19 (b)): one window per client (a hash of its IP, `guards.clients`) and, unlike every
+    other route, no per-business window, which anyone could fill (M8 PR 1, step B3); no guard
+    record names it either."""
 
     AGENT = "agent"
     CONFIRM = "confirm"
@@ -239,6 +241,7 @@ class RouteSlug(StrEnum):
     SESSION = "session"
     HANDOFF_STATUS = "handoff_status"
     FEEDBACK = "feedback"
+    STAFF_LOGIN = "staff_login"
 
 
 class Check(StrEnum):

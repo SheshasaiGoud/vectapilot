@@ -137,6 +137,7 @@ from vectapilot_api.intents.policy import BusinessType
 from vectapilot_api.log import JsonFormatter
 from vectapilot_api.main import create_app
 from vectapilot_api.retrieval.router import get_search_service
+from vectapilot_api.surfaces import surface_routers
 from vectapilot_api.tools.config import ToolName
 from vectapilot_api.ui.pages import UiFiles
 from vectapilot_api.widget.messages import STORE_FAILED
@@ -1096,11 +1097,14 @@ def test_every_route_of_the_app_has_its_canary_paths(settings: Settings) -> None
     routes |= {("GET", r.path) for r in app.routes if isinstance(r, Route)}  # docs, openapi
     # The routers `create_app` includes, read directly: a route with `include_in_schema=False`
     # is missing from the schema, and FastAPI wraps included routers so `app.routes` hides it.
-    routers = [router for router in vars(main).values() if isinstance(router, APIRouter)]
+    # M10 PR 9: `surfaces` holds them; unset (as here) mounts every one.
+    routers = list(surface_routers(None))
     # health, kb, search, answer, actions, agent, extraction, widget, widget messages (PR 2a),
-    # widget confirm and widget feedback (PR 2b), staff, the product pages (PR 2b), the staff
-    # hand-off queue (PR 3a), extraction review (PR 3b) and the admin metrics (M9 PR 6)
-    assert len(routers) == 16
+    # widget confirm and widget feedback (PR 2b), staff, the staff hand-off queue (PR 3a),
+    # extraction review (PR 3b), the admin metrics (M9 PR 6), and the product pages (PR 2b), split
+    # by M10 PR 9 into the widget's, the dashboard's and the assets
+    assert len(routers) == len(set(map(id, routers))) == 18
+    assert not [r for r in vars(main).values() if isinstance(r, APIRouter)]  # none left in main
     routes |= {
         (method, route.path)
         for router in routers
@@ -1223,9 +1227,9 @@ def test_with_the_canary_in_the_path_no_line_holds_it(
 
     assert logged.response.status_code == status, logged.response.text
     [access] = logged.access
-    assert json.loads(access)["message"] == (
-        f'127.0.0.1:50000 - "POST {template} HTTP/1.1" {status}'
-    )
+    # M10 PR 9 (zara's review): the client address is never written, only `-`.
+    assert json.loads(access)["message"] == f'- - "POST {template} HTTP/1.1" {status}'
+    assert "127.0.0.1" not in access
     assert [(line, parts_in(line)) for line in logged.lines if parts_in(line)] == []
     assert logged.server_errors == []
 

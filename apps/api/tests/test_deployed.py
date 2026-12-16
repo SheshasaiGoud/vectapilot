@@ -41,6 +41,9 @@ LIMITS: Final = (
     "session_limit_business_per_minute",
     "handoff_poll_limit_session_per_minute",  # zara's PR 5 review, S6
     "handoff_poll_limit_business_per_minute",
+    "session_limit_client_per_minute",  # M10 PR 9, D19 (b)
+    "staff_login_limit_client_per_minute",
+    "staff_idle_timeout_seconds",  # M10 PR 9, D12 (a), zara's review
 )
 """D18's placeholders, written out (`config.DEPLOYED_LIMITS` is the one under test)."""
 SERVED: Final[dict[str, Any]] = {
@@ -178,6 +181,8 @@ def test_each_placeholder_limit_must_be_set_explicitly(
         fields["guard_limit_customer_per_minute"] = 10
     if missing == "handoff_poll_limit_business_per_minute":  # its default (1,200), the same
         fields["handoff_poll_limit_session_per_minute"] = 20
+    if missing == "session_limit_business_per_minute":  # its default (60), the same (M10 PR 9)
+        fields["session_limit_client_per_minute"] = 10
     settings = Settings(_env_file=None, **(fields | DEPLOYED[environment]))
 
     assert refusal(settings) == (
@@ -203,6 +208,9 @@ def test_a_limit_set_to_its_default_value_counts_as_set(
         "session_limit_business_per_minute": 60,
         "handoff_poll_limit_session_per_minute": 20,
         "handoff_poll_limit_business_per_minute": 1_200,
+        "session_limit_client_per_minute": 10,
+        "staff_login_limit_client_per_minute": 5,
+        "staff_idle_timeout_seconds": 1_800,
     }
 
     create_app(deployed_settings("staging", **defaults))  # explicit: the spec decided it

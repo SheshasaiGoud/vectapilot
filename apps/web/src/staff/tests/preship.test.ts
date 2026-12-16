@@ -165,12 +165,12 @@ describe("P2: a poll that is the first good read after a failed first load (Z4)"
 });
 
 describe("P3: the login link and the browser's history", () => {
-  const render = (phase: "try_again" | "unknown" | "done" | "link_refused" | "failed" | "no_link") =>
+  const render = (phase: "try_again" | "rate_limited" | "unknown" | "done" | "link_refused" | "failed" | "no_link") =>
     renderToStaticMarkup(createElement(LoginView, { state: { phase, businessId: "sunrise-clinic" }, retry: noop }));
 
   test("while the link may still be unused, a member on a shared computer is told to finish or abandon the login", () => {
     assert.match(SHARED_COMPUTER, /history keeps the link, which works until it is used or expires/);
-    for (const phase of ["try_again", "unknown"] as const) {
+    for (const phase of ["try_again", "rate_limited", "unknown"] as const) {
       assert.ok(render(phase).includes(SHARED_COMPUTER.replace("'", "&#x27;")), phase);
     }
   });

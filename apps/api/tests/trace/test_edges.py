@@ -76,6 +76,7 @@ from vectapilot_api.auth.dependencies import StaffAccess, get_customer_session
 from vectapilot_api.auth.store import StaffRole, customer_ref_for
 from vectapilot_api.auth.tokens import token_sha256
 from vectapilot_api.evalrun.budget import CapReached
+from vectapilot_api.guards.fake_limiter import FakeLimiter
 from vectapilot_api.guards.limits import GuardRefused, RefusalKind
 from vectapilot_api.guards.screens import GuardFailed, GuardWithheld
 from vectapilot_api.guards.types import DecidedBy, Finding
@@ -752,23 +753,30 @@ def test_a_cancel_is_cancelled_even_among_the_refused_types() -> None:
 LOOKUP_SETTINGS: Final = make_settings(session_lookup_timeout_seconds=0.05)
 
 
-def lookup_request(database: ScriptedDatabase, *, staff: bool) -> Request:
+def lookup_request(
+    database: ScriptedDatabase, *, staff: bool, limiter: FakeLimiter | None = None
+) -> Request:
     header = (
         (b"cookie", f"{staff_cookie_name(LOOKUP_SETTINGS)}={TOKEN}".encode())
         if staff
         else (b"authorization", f"Bearer {TOKEN}".encode())
     )
-    state = SimpleNamespace(settings=LOOKUP_SETTINGS, database=database)
+    # M10 PR 9: a staff lookup also renews its activity window (an active one unless scripted).
+    state = SimpleNamespace(
+        settings=LOOKUP_SETTINGS, database=database, limiter=limiter or FakeLimiter()
+    )
     scope = {"type": "http", "method": "GET", "path": "/", "headers": [header], "query_string": b""}
     return Request(scope | {"app": SimpleNamespace(state=state)})
 
 
-async def looked_up(database: ScriptedDatabase, *, staff: bool) -> tuple[object, Span]:
+async def looked_up(
+    database: ScriptedDatabase, *, staff: bool, limiter: FakeLimiter | None = None
+) -> tuple[object, Span]:
     """What the lookup returned or raised, and its one span."""
     lookup = StaffAccess(StaffRole.REVIEWER) if staff else get_customer_session
     with traced_buffer() as spans:
         try:
-            outcome: object = await lookup(lookup_request(database, staff=staff))
+            outcome: object = await lookup(lookup_request(database, staff=staff, limiter=limiter))
         except KbError as error:
             outcome = error
     [span] = spans
@@ -821,6 +829,29 @@ async def test_the_lookup_span_is_outside_its_bound_and_its_transaction(
 
     assert isinstance(outcome, KbError) and outcome.status_code == 503
     assert (span.status, span.attrs) == (status, {"error_type": error_type})
+
+
+async def test_a_staff_lookup_whose_activity_window_lapsed_ends_refused() -> None:
+    # M10 PR 9 (D12 (a)): the row is found but the session sat idle: the same refused span as no
+    # row, and nothing about which of the two it was.
+    database = ScriptedDatabase(ScriptedConnection([[staff_row()]]))
+    outcome, span = await looked_up(database, staff=True, limiter=FakeLimiter(activity=["idle"]))
+
+    assert isinstance(outcome, KbError) and outcome.status_code == 401
+    assert (span.name, span.status, span.attrs) == (
+        SpanName.SESSION_LOOKUP,
+        SpanStatus.REFUSED,
+        {},
+    )
+
+
+async def test_a_staff_lookup_whose_activity_window_cannot_be_read_ends_error() -> None:
+    database = ScriptedDatabase(ScriptedConnection([[staff_row()]]))
+    outcome, span = await looked_up(database, staff=True, limiter=FakeLimiter(activity="raise"))
+
+    assert isinstance(outcome, KbError) and outcome.status_code == 503
+    assert span.status is SpanStatus.ERROR
+    assert span.attrs == {"error_type": "GuardRefused"}
 
 
 def test_reject_without_a_buffer_counts_nothing() -> None:

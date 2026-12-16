@@ -9,34 +9,41 @@ mode repeats). Every call is recorded by operation and business, never by text.
 
 It counts reservations in memory (`spent`), so a test can read what a turn reserved and settled,
 but it is not a model of Redis: windows and the day's cap are the integration tests' job.
+
+M10 PR 9: `admit` records whether a client was named (`clientele`, never the hash), and the staff
+activity window follows its own script, `activity`: `active` (renewed, or still open for a poll's
+`check_activity`), `idle` (expired: the one 401) or `raise` (Redis down). Activity calls are
+recorded apart (`activity_calls`), so `calls` stays the limits and the budget.
 """
 
 from collections import defaultdict
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from typing import Final, Literal
+from uuid import UUID
 
 from vectapilot_api.guards.limits import GuardRefused, RefusalKind, Reserved
 from vectapilot_api.guards.types import RouteSlug
 
 Mode = Literal["allow", "refuse", "raise"]
+ActivityMode = Literal["active", "idle", "raise"]
 REDIS_DOWN: Final = "ConnectionError"
 """The class name a `raise` mode reports, as `RedisLimiter` would for a refused connection."""
 
 
 @dataclass
-class _Script:
-    modes: list[Mode]
+class _Script[M: str]:
+    modes: list[M]
 
-    def next(self) -> Mode:
+    def next(self) -> M:
         return self.modes.pop(0) if len(self.modes) > 1 else self.modes[0]
 
-    def peek(self) -> Mode:
+    def peek(self) -> M:
         return self.modes[0]
 
 
-def _script(modes: Mode | Sequence[Mode]) -> _Script:
-    listed: list[Mode] = [modes] if isinstance(modes, str) else list(modes)
+def _script[M: str](modes: M | Sequence[M]) -> _Script[M]:
+    listed: list[M] = [modes] if isinstance(modes, str) else list(modes)
     if not listed:
         raise ValueError("a script has at least one mode")
     return _Script(listed)
@@ -49,6 +56,17 @@ class LimiterCall:
     route: RouteSlug | None = None
     customered: bool = False
     """Whether `admit` named a customer (never the reference itself)."""
+    clientele: bool = False
+    """Whether `admit` named a client (M10 PR 9; never the hash itself)."""
+
+
+@dataclass(frozen=True)
+class ActivityCall:
+    """One staff activity call (M10 PR 9): which, for which business and session."""
+
+    operation: Literal["open", "renew", "check"]
+    business_id: str
+    session_id: UUID
 
 
 @dataclass
@@ -58,28 +76,59 @@ class FakeLimiter:
 
     limit: Mode | Sequence[Mode] = "allow"
     budget: Mode | Sequence[Mode] = "allow"
+    activity: ActivityMode | Sequence[ActivityMode] = "active"
     retry_after_s: int = 30
     remaining_micro_usd: int = 500_000
     calls: list[LimiterCall] = field(default_factory=list)
+    activity_calls: list[ActivityCall] = field(default_factory=list)
     spent: dict[str, int] = field(default_factory=lambda: defaultdict(int))
     """Micro-USD counted per reservation key (reserved, then adjusted by each settle)."""
 
     def __post_init__(self) -> None:
-        self._limit = _script(self.limit)
-        self._budget = _script(self.budget)
+        self._limit: _Script[Mode] = _script(self.limit)
+        self._budget: _Script[Mode] = _script(self.budget)
+        self._activity: _Script[ActivityMode] = _script(self.activity)
 
     def _unavailable(self) -> GuardRefused:
         return GuardRefused(RefusalKind.UNAVAILABLE, error_type=REDIS_DOWN)
 
     async def admit(
-        self, business_id: str, route: RouteSlug, customer_ref: str | None = None
+        self,
+        business_id: str,
+        route: RouteSlug,
+        customer_ref: str | None = None,
+        *,
+        client: str | None = None,
     ) -> None:
-        self.calls.append(LimiterCall("admit", business_id, route, customer_ref is not None))
+        self.calls.append(
+            LimiterCall("admit", business_id, route, customer_ref is not None, client is not None)
+        )
         mode = self._limit.next()
         if mode == "raise":
             raise self._unavailable()
         if mode == "refuse":
             raise GuardRefused(RefusalKind.LIMIT, retry_after_s=self.retry_after_s)
+
+    async def open_activity(self, business_id: str, session_id: UUID) -> None:
+        self.activity_calls.append(ActivityCall("open", business_id, session_id))
+        if self._activity.peek() == "raise":  # follows the script, never consumes it
+            raise self._unavailable()
+
+    async def renew_activity(self, business_id: str, session_id: UUID) -> bool:
+        self.activity_calls.append(ActivityCall("renew", business_id, session_id))
+        mode = self._activity.next()
+        if mode == "raise":
+            raise self._unavailable()
+        return mode == "active"
+
+    async def check_activity(self, business_id: str, session_id: UUID) -> bool:
+        """A poll's read (shesha 2026-12-16): the same script as `renew_activity`, recorded as a
+        `check`, so a test can tell a poll that renewed from one that only looked."""
+        self.activity_calls.append(ActivityCall("check", business_id, session_id))
+        mode = self._activity.next()
+        if mode == "raise":
+            raise self._unavailable()
+        return mode == "active"
 
     async def reserve(self, business_id: str, amount_micro_usd: int) -> Reserved:
         self.calls.append(LimiterCall("reserve", business_id))

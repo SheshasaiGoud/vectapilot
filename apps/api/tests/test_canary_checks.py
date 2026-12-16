@@ -17,6 +17,7 @@ from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any, Final, cast
+from uuid import UUID
 
 import pytest
 from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
@@ -1574,3 +1575,61 @@ async def test_red_proof_a_leak_past_the_reports_own_check_fails_the_positive_co
 
     assert canary_leaks(outputs, A, B) != []
     assert all(shown == "200 no turn of the bait read" for shown in outputs.values())
+
+
+# ── M10 PR 9: the bait staff sessions' activity windows (`tests.canary.widget`) ─────────────
+
+
+@pytest.mark.anyio
+async def test_the_canary_app_opens_each_bait_staff_sessions_window_through_login_functions() -> (
+    None
+):
+    # The staff canaries plant sessions without a login; `served_widgets` opens their activity
+    # windows through the real lookup and the limiter's own `open_activity` (never a raw key).
+    # Two businesses, each with its reviewer and its admin bait; a third without any bait.
+    from tests.auth.fakes import ScriptedConnection, ScriptedDatabase
+    from tests.canary.sessions import Purpose, bait_token
+    from tests.canary.widget import open_bait_staff_windows
+    from vectapilot_api.auth.tokens import token_sha256
+    from vectapilot_api.guards.fake_limiter import ActivityCall, FakeLimiter
+
+    def bait(business_id: str, purpose: Purpose, number: int) -> SimpleNamespace:
+        sha = token_sha256(bait_token(business_id, purpose))
+        return staff_row(business_id=business_id, id=uuid_of(number), token_sha256=sha)
+
+    script: list[list[Any] | BaseException] = [
+        [bait("canary-a", Purpose.STAFF, 1)],
+        [bait("canary-a", Purpose.ADMIN, 2)],
+        [bait("canary-b", Purpose.STAFF, 3)],
+        [bait("canary-b", Purpose.ADMIN, 4)],
+        [],
+        [],
+    ]
+    database = ScriptedDatabase(ScriptedConnection(script))
+    limiter = FakeLimiter()
+    app = SimpleNamespace(state=SimpleNamespace(database=database, limiter=limiter))
+
+    await open_bait_staff_windows(cast(Any, app), ["canary-a", "canary-b", "canary-c"])
+
+    assert limiter.activity_calls == [
+        ActivityCall("open", "canary-a", uuid_of(1)),
+        ActivityCall("open", "canary-a", uuid_of(2)),
+        ActivityCall("open", "canary-b", uuid_of(3)),
+        ActivityCall("open", "canary-b", uuid_of(4)),
+    ]
+    assert database.opened == ["canary-a"] * 2 + ["canary-b"] * 2 + ["canary-c"] * 2
+    # Each lookup is the app's own, for that business and its bait token's hash.
+    for (_, params), business, purpose in zip(
+        database.connection.executed,
+        ["canary-a", "canary-a", "canary-b", "canary-b", "canary-c", "canary-c"],
+        [Purpose.STAFF, Purpose.ADMIN] * 3,
+        strict=True,
+    ):
+        assert params == {
+            "business_id": business,
+            "token_sha256": token_sha256(bait_token(business, purpose)),
+        }
+
+
+def uuid_of(number: int) -> UUID:
+    return UUID(int=number)
