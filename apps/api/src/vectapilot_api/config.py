@@ -64,6 +64,11 @@ allowlist: every other environment, deployed or added later, names its one surfa
 MODEL_STRICT_ENVIRONMENTS: Final = frozenset({"production"})
 """M10 PR 7 (ananya M4) [proposal]: a chunk embedded by another model than the configured one
 fails the deploy preflight here; staging warns (it runs the fake embedder)."""
+OWNER_COMMAND_ENVIRONMENTS: Final = frozenset({"local", "test", "ci", "staging", "production"})
+"""M10 PR 8 (D11 (a)): where `business register`, `staff add|issue-link|disable` and the app-role
+knowledge-base commands run, each from shesha's machine with `VECTAPILOT_ENVIRONMENT=<target>`,
+bound to the database by its marker and to verified TLS by `db.require_tls`. An allowlist written
+out, so an environment added later is refused until it is listed here on purpose (R6)."""
 
 MIN_CANDIDATE_K: Final = 10
 """`rag_candidate_k`'s floor (M3 plan PR 4): PR 5's headroom count reads hit@10 on the fused list,

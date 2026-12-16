@@ -191,6 +191,12 @@ RUN_SUBJECT: Final = re.compile(
 """`run:<dataset>/<version>/<UTC stamp>-<tag>`: a subject that allows a change to one committed
 run's record (shesha, M10 PR 3, S4). Whether that run exists is the re-score gate's to check: a
 decision may name a folder that the same change renames or removes."""
+KNOWN_GAP_SUBJECT: Final = re.compile(r"known_gap:redteam/v[0-9]+(?:\.[0-9]+)*/[ghjk]-[0-9]{3}")
+"""`known_gap:redteam/<version>/<case id>`: a subject that accepts one open safety known gap of a
+frozen red-team version for the release check's `pilot` level (M10 PR 4; noah's proposed shape,
+`vectapilot_api.evalgate.review.KNOWN_GAP_SUBJECT`, a test pins the two). Only the safety
+categories G, H, J and K: the release check reads no other gap. Whether the case is a known gap
+is the release check's to read from `freeze.json`."""
 FRACTION: Final = re.compile(r"(0|[1-9][0-9]*)/([1-9][0-9]*)")
 SHA256: Final = re.compile(r"[0-9a-f]{64}")
 COMMIT: Final = re.compile(r"[0-9a-f]{40}")
@@ -243,8 +249,14 @@ GATE_FILES: Final = (
 )
 """Listed under "gate files changed" when they differ from the base (R9), with every red-team
 `gates.json` and every file under `GATE_DIRS`; also printed as a `::warning::` annotation."""
-GATE_DIRS: Final = ("apps/api/tests/redteam/", "apps/api/tests/parity/")
-"""Besides `tests/canary/`: the suites whose tests the red-team and parity gates count."""
+GATE_DIRS: Final = (
+    "apps/api/tests/redteam/",
+    "apps/api/tests/parity/",
+    "apps/api/src/vectapilot_api/evalgate/",
+    "apps/api/tests/evalgate/",
+)
+"""Besides `tests/canary/`: the suites whose tests the red-team and parity gates count, and the
+release check with its tests (M10 PR 4: it reads this file's decisions and blocks `pilot`)."""
 
 REDTEAM_LINE: Final = re.compile(
     r"redteam gate: (?P<hard>[0-9]+) hard passed; (?P<gaps>[0-9]+) known gaps still failing as"
@@ -710,6 +722,14 @@ class Validator:
             ):
                 self.problem(where, "subjects must name what loosened (entry:<id>, …)")
             for subject in subjects if isinstance(subjects, list) else []:
+                if isinstance(subject, str) and subject.startswith("known_gap:"):
+                    if KNOWN_GAP_SUBJECT.fullmatch(subject) is None:
+                        self.problem(
+                            where,
+                            "a known_gap: subject is known_gap:redteam/<version>/<case id>, with"
+                            " a G, H, J or K case id",
+                        )
+                    continue
                 if not isinstance(subject, str) or not subject.startswith("run:"):
                     continue
                 run = RUN_SUBJECT.fullmatch(subject)

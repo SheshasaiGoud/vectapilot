@@ -5,16 +5,24 @@ Reseeds one business's sandbox from `<config dir>/<business_id>/seed.json`, as t
 deletes that business's sandbox rows and pending actions, inserts the seed, and leaves
 `tool_audit` alone (`sandbox.reset_sandbox`). One transaction: on any error nothing changes.
 
+**Audited** (M10 PR 8, D11 (a); `owner.audit`, migration 0015): one `owner_audit` row per reset,
+`{"slots": n, "bookings": m, "orders": k}` in the reset's own transaction, or a failed row in a
+transaction of its own after the rollback (the command fails closed if that row cannot be
+written). A reset refused by its environment (production) is audited as refused when the owner URL
+names a database this environment may write. The actor is `VECTAPILOT_OWNER_ACTOR`, self-asserted,
+required on staging (`local` in local, test and ci).
+
 The config dir is `--config-dir`, else `VECTAPILOT_TOOLS_CONFIG_DIR`, else the nearest
 `data/sandbox` at or above the current directory (the repository's). The whole folder is
 validated first, as the API does at startup, so a reset never seeds a business the API would
 refuse.
 
-**Refused** (exit 1, before any connection): an environment outside `local`, `test`, `ci` and
-`staging` (`SANDBOX_RESET_ENVIRONMENTS`, D11 (a)), or none (`VECTAPILOT_ENVIRONMENT` has no
-default here, unlike the API's `local`: this command holds the owner's credential, so a shell
+**Refused** (exit 1): an environment outside `local`, `test`, `ci` and `staging`
+(`SANDBOX_RESET_ENVIRONMENTS`, D11 (a); audited as above), or none (`VECTAPILOT_ENVIRONMENT` has
+no default here, unlike the API's `local`: this command holds the owner's credential, so a shell
 that only has an owner URL must not pass the guard by saying nothing [PR 1 review, diego and
-zara]); no owner URL; a business with no folder; an invalid folder. A database error prints its
+zara]); before any connection, an invalid business id, no actor on staging, no owner URL, a
+business with no folder, an invalid folder. A database error prints its
 type and SQLSTATE only, never its text (a key's values would be in it). Exit codes: 0 reset · 1
 refused or failed · 2 invalid arguments.
 
@@ -33,14 +41,27 @@ from typing import Final, TextIO
 
 from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
+from sqlalchemy.ext.asyncio import AsyncConnection
 
-from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
+from vectapilot_api.config import Environment, MigrationSettings
 from vectapilot_api.db import (
     DeploymentMismatch,
     InvalidBusinessId,
-    business_transaction,
     create_command_engine,
     parse_business_id,
+)
+from vectapilot_api.owner.audit import (
+    ACTOR_INVALID,
+    ACTOR_REQUIRED,
+    AuditUnwritten,
+    Done,
+    OwnerActorSettings,
+    RecordRefusal,
+    audited,
+    error_name,
+    invalid_fields,
+    record_refusal_now,
+    transactions,
 )
 from vectapilot_api.tools.config import ToolsConfigError
 from vectapilot_api.tools.files import load_tools_dir
@@ -56,11 +77,13 @@ DEFAULT_DIR: Final = Path("data", "sandbox")
 """The repository's sandbox folder, relative to the repository root."""
 
 
-class ToolsCliSettings(VectaPilotSettings):
-    """What the command reads besides the owner URL: the environment (required) and the config
-    dir."""
+RESET_REFUSED: Final = "the sandbox reset runs only in local, test, ci and staging"
 
-    environment: Environment
+
+class ToolsCliSettings(OwnerActorSettings):
+    """What the command reads besides the owner URL: the environment (required), the actor and
+    the config dir."""
+
     tools_config_dir: Path | None = None
 
 
@@ -79,23 +102,39 @@ def owner_url() -> str | None:
         return None
 
 
-async def reset_with_owner(url: str, seed: SandboxSeed, environment: Environment) -> ResetCounts:
+async def reset_with_owner(
+    url: str, seed: SandboxSeed, environment: Environment, *, actor: str
+) -> ResetCounts:
     """`reset_sandbox` in one owner transaction for the seed's business (committed on success),
-    on an engine that refuses a database marked for another environment (M10 PR 5)."""
+    audited (`owner.audit.audited`), on an engine that checks the URL's transport and refuses a
+    database marked for another environment (M10 PR 5, PR 6)."""
     engine = create_command_engine(url, environment=environment)
+
+    async def body(connection: AsyncConnection) -> Done[ResetCounts]:
+        counts = await reset_sandbox(connection, seed)
+        return Done(
+            counts, {"slots": counts.slots, "bookings": counts.bookings, "orders": counts.orders}
+        )
+
     try:
-        async with business_transaction(engine, seed.business_id) as connection:
-            return await reset_sandbox(connection, seed)
+        return await audited(
+            transactions(engine),
+            business_id=seed.business_id,
+            command="sandbox-reset",
+            actor=actor,
+            body=body,
+            refusals=(SandboxRefused,),  # its own guard: audited as refused
+        )
     finally:
         await engine.dispose()
 
 
-Reset = Callable[[str, SandboxSeed, Environment], ResetCounts]
-"""(the owner's URL, the seed, the command's own environment) -> the counts."""
+Reset = Callable[[str, SandboxSeed, Environment, str], ResetCounts]
+"""(the owner's URL, the seed, the command's own environment, the actor) -> the counts."""
 
 
-def run_reset(url: str, seed: SandboxSeed, environment: Environment) -> ResetCounts:
-    return asyncio.run(reset_with_owner(url, seed, environment))
+def run_reset(url: str, seed: SandboxSeed, environment: Environment, actor: str) -> ResetCounts:
+    return asyncio.run(reset_with_owner(url, seed, environment, actor=actor))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -119,6 +158,7 @@ def main(
     settings: Callable[[], ToolsCliSettings] = ToolsCliSettings,
     url: Callable[[], str | None] = owner_url,
     reset: Reset = run_reset,
+    refusal: RecordRefusal = record_refusal_now,
     cwd: Callable[[], Path] = Path.cwd,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -134,15 +174,33 @@ def main(
     try:
         cli_settings = settings()
     except ValidationError as error:
-        if any(e["loc"][:1] == ("environment",) for e in error.errors()):
+        fields = invalid_fields(error)
+        if "environment" in fields:
             return refuse("set VECTAPILOT_ENVIRONMENT to local, test, ci or staging")
+        if "owner_actor" in fields:
+            return refuse(ACTOR_INVALID)
         return refuse("VECTAPILOT_TOOLS_CONFIG_DIR is not valid")
-    if cli_settings.environment not in SANDBOX_RESET_ENVIRONMENTS:
-        return refuse("the sandbox reset runs only in local, test, ci and staging")
+    environment = cli_settings.environment
     try:
         business_id = parse_business_id(arguments.business)
     except InvalidBusinessId:
         return refuse("--business is not a valid business id")
+    actor = cli_settings.actor()
+    if actor is None:
+        return refuse(ACTOR_REQUIRED)
+    if environment not in SANDBOX_RESET_ENVIRONMENTS:
+        owner = url()
+        if owner is None:
+            return refuse(
+                f"{RESET_REFUSED}; not audited: VECTAPILOT_MIGRATION_DATABASE_URL is not set"
+            )
+        try:
+            refusal(owner, environment, business_id, "sandbox-reset", actor)
+        except DeploymentMismatch as mismatch:
+            return refuse(f"{RESET_REFUSED}; not audited: {mismatch}")
+        except AuditUnwritten as unwritten:
+            return refuse(f"{RESET_REFUSED}; and {unwritten}")
+        return refuse(f"{RESET_REFUSED} (owner_audit row written)")
     directory = arguments.config_dir or cli_settings.tools_config_dir or find_sandbox_dir(cwd())
     if directory is None:
         return refuse("no --config-dir, no VECTAPILOT_TOOLS_CONFIG_DIR and no data/sandbox found")
@@ -157,15 +215,16 @@ def main(
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
     seed = businesses[business_id].seed
     try:
-        counts = reset(owner, seed, cli_settings.environment)
+        counts = reset(owner, seed, environment, actor)
     except SandboxRefused as error:
         return refuse(str(error))
     except DeploymentMismatch as error:
         return refuse(str(error))
+    except AuditUnwritten as unwritten:
+        print(f"sandbox reset failed, nothing changed: {unwritten}", file=stderr)
+        return 1
     except (SQLAlchemyError, OSError) as error:
-        state = getattr(getattr(error, "orig", None), "sqlstate", None)
-        detail = type(error).__name__ + (f" (SQLSTATE {state})" if state else "")
-        print(f"sandbox reset failed, nothing changed: {detail}", file=stderr)
+        print(f"sandbox reset failed, nothing changed: {error_name(error)}", file=stderr)
         return 1
     print(
         f"sandbox reset: {business_id}: {counts.slots} slots, {counts.bookings} bookings,"

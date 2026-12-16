@@ -1,5 +1,11 @@
 """M5 PR 1: the sandbox reset against real Postgres, on the owner's connection. Integration only.
 
+M10 PR 8 adds the deployed owner (D10 (a), D34 (a): the reset runs on staging): a scratch role with
+NOSUPERUSER, NOBYPASSRLS and CREATEROLE that owns every business table, inside one rolled-back
+transaction. There FORCE RLS, not only each statement's clause, keeps the reset inside its
+business: the reset and its owner_audit row work, B is untouched, and even a DELETE that lost its
+clause cannot reach B (the red proof drops FORCE on that table and B's orders go).
+
 The owner is the bootstrap superuser locally and in CI (ADR 0009, "Limit"): RLS never applies to
 it, so only each statement's own `business_id = :business_id` keeps a reset inside its business.
 Here: resetting A leaves every other row of every business table byte-for-byte the same (B's
@@ -16,13 +22,16 @@ from typing import Final
 
 import pytest
 from sqlalchemy import text
-from sqlalchemy.ext.asyncio import AsyncEngine
+from sqlalchemy.ext.asyncio import AsyncConnection, AsyncEngine
 
+from tests.canary.catalog import all_business_tables
 from tests.conftest import integration
+from tests.owner.audit_db import AuditRow, audit_rows, become_scratch_owner, set_business
 from tests.tools import sandbox_db
 from tests.tools.helpers import copy_sandbox
 from tests.tools.sandbox_db import PAWS_SEED, fingerprint, fresh_engine, owner_url, seeded
 from vectapilot_api.db import business_transaction
+from vectapilot_api.owner.audit import AuditEntry, record
 from vectapilot_api.tools import cli, sandbox
 from vectapilot_api.tools.sandbox import SandboxRefused, reset_sandbox
 
@@ -131,18 +140,39 @@ async def test_a_reset_of_a_leaves_every_other_row_byte_for_byte_unchanged(
         async with owner.connect() as connection:
             before = await fingerprint(connection, except_reset_rows_of=a.business_id)
 
-        await cli.reset_with_owner(owner_url(), a, "test")  # the command's own path, committed
+        # The command's own path, committed, audited (M10 PR 8).
+        await cli.reset_with_owner(owner_url(), a, "test", actor="test-suite")
 
         async with owner.connect() as connection:
             after = await fingerprint(connection, except_reset_rows_of=a.business_id)
         a_counts = await counts(owner, a.business_id)
         b_counts = await counts(owner, b.business_id)
+        a_audit = await audit_rows(owner, a.business_id)
+        b_audit = await audit_rows(owner, b.business_id)
 
-    assert set(before) >= {*sandbox.RESET_TABLES, "tool_audit", "documents", "chunks", "llm_calls"}
+    assert set(before) >= {
+        *sandbox.RESET_TABLES,
+        "tool_audit",
+        "owner_audit",
+        "documents",
+        "chunks",
+        "llm_calls",
+    }
     assert after == before  # B's sandbox, every M2/M3 table, every audit row
     # The positive control: A's action rows are gone, A's seed is back, A's audit row stays.
     assert a_counts == (*SEEDED, 1)
     assert b_counts == (len(PAWS_SEED.slots), 4, 4, 1, 1, 1)
+    # M10 PR 8: one owner_audit row, A's, in the reset's own transaction; none for B.
+    slots, bookings, orders = SEEDED[:3]
+    assert a_audit == [
+        AuditRow(
+            "sandbox-reset",
+            "ok",
+            "test-suite",
+            {"slots": slots, "bookings": bookings, "orders": orders},
+        )
+    ]
+    assert b_audit == []
 
 
 @pytest.mark.anyio
@@ -196,7 +226,7 @@ async def test_the_reset_refuses_a_connection_for_another_business_or_none(
 async def test_a_reset_is_repeatable(owner: AsyncEngine) -> None:
     async with seeded(owner, "a") as (a,):
         first = await counts(owner, a.business_id)
-        await cli.reset_with_owner(owner_url(), a, "test")
+        await cli.reset_with_owner(owner_url(), a, "test", actor="test-suite")
         second = await counts(owner, a.business_id)
         async with owner.connect() as connection:
             labels = set(
@@ -244,3 +274,104 @@ def test_the_command_resets_a_business_end_to_end(
     assert (code, err.getvalue()) == (0, "")
     assert out.getvalue().startswith(f"sandbox reset: {business}: 12 slots, 3 bookings, 4 orders")
     assert found == (*SEEDED, 0)
+
+
+# ── Under a deployed owner (M10 PR 8) ────────────────────────────────────────────────────────
+
+RESET_COUNT: Final = (
+    "SELECT (SELECT count(*) FROM sandbox_slots WHERE business_id = :b),"
+    " (SELECT count(*) FROM sandbox_bookings WHERE business_id = :b),"
+    " (SELECT count(*) FROM sandbox_orders WHERE business_id = :b),"
+    " (SELECT count(*) FROM owner_audit WHERE business_id = :b)"
+)
+
+
+async def count_as(connection: AsyncConnection, setting: str, business_id: str) -> tuple[int, ...]:
+    """`business_id`'s sandbox rows and audit rows, read with the connection set to `setting`."""
+    await set_business(connection, setting)
+    return tuple((await connection.execute(text(RESET_COUNT), {"b": business_id})).one())
+
+
+async def reset_as_the_deployed_owner(
+    owner: AsyncEngine, *, unforced: str | None = None
+) -> tuple[tuple[int, ...], ...]:
+    """Seed A and B (committed), then in one rolled-back transaction: hand every business table
+    to a scratch deployed owner, reset A as it, write A's audit row, flush the deferred keys.
+    Returns A's and B's counts, each read set to its own business, and B's read set to A."""
+    async with seeded(owner, "a", "b") as (a, b), owner.connect() as connection:
+        try:
+            await connection.begin()
+            if unforced is not None:
+                await connection.exec_driver_sql(
+                    f"ALTER TABLE {unforced} NO FORCE ROW LEVEL SECURITY"
+                )
+            b_before = await count_as(connection, b.business_id, b.business_id)
+            await become_scratch_owner(connection, await all_business_tables(connection))
+            await set_business(connection, a.business_id)
+            counts = await reset_sandbox(connection, a)
+            await record(
+                connection,
+                AuditEntry(
+                    business_id=a.business_id,
+                    actor="test-suite",
+                    command="sandbox-reset",
+                    outcome="ok",
+                    counts={
+                        "slots": counts.slots,
+                        "bookings": counts.bookings,
+                        "orders": counts.orders,
+                    },
+                ),
+            )
+            await connection.exec_driver_sql("SET CONSTRAINTS ALL IMMEDIATE")
+            a_after = await count_as(connection, a.business_id, a.business_id)
+            b_from_a = await count_as(connection, a.business_id, b.business_id)
+            b_after = await count_as(connection, b.business_id, b.business_id)
+        finally:
+            await connection.rollback()
+    return b_before, a_after, b_from_a, b_after
+
+
+@pytest.mark.anyio
+async def test_the_reset_under_a_deployed_owner_stays_inside_its_business(
+    owner: AsyncEngine,
+) -> None:
+    assert await owner_is_superuser(owner), "needs the bootstrap owner to make the scratch role"
+    b_before, a_after, b_from_a, b_after = await reset_as_the_deployed_owner(owner)
+
+    slots, bookings, orders = SEEDED[:3]
+    assert a_after == (slots, bookings, orders, 1)  # the reset and its row, as the deployed owner
+    assert b_from_a == (0, 0, 0, 0)  # FORCE RLS: set to A, the owner sees nothing of B
+    assert b_after == b_before == (slots, bookings, orders, 0)
+
+
+@pytest.mark.anyio
+async def test_under_a_deployed_owner_a_delete_without_its_clause_cannot_reach_b(
+    owner: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unclaused(monkeypatch, "sandbox_orders")
+    b_before, _, _, b_after = await reset_as_the_deployed_owner(owner)
+
+    assert b_after == b_before  # RLS fenced the broken statement
+
+
+@pytest.mark.anyio
+async def test_red_proof_without_force_the_broken_delete_reaches_b(
+    owner: AsyncEngine, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    unclaused(monkeypatch, "sandbox_orders")
+    b_before, _, _, b_after = await reset_as_the_deployed_owner(owner, unforced="sandbox_orders")
+
+    assert b_after[2] == 0 < b_before[2]  # B's orders went with A's
+    assert b_after[:2] == b_before[:2]
+
+
+def unclaused(monkeypatch: pytest.MonkeyPatch, table: str) -> None:
+    """The reset's DELETE on `table` without its business clause (as the M5 red proof)."""
+    clause = " WHERE business_id = :business_id"
+    broken = tuple(
+        text(str(statement).replace(clause, "")) if table in str(statement) else statement
+        for statement in sandbox.DELETES
+    )
+    assert broken != sandbox.DELETES, "the reset's DELETE changed: update this proof"
+    monkeypatch.setattr(sandbox, "DELETES", broken)

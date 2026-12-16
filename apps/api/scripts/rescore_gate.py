@@ -72,6 +72,12 @@ without `run.json` that holds any other file is refused.
 Standalone, like the other gate scripts: standard library only, no project import; the project's
 code runs only in the `summarize` children.
 
+`--json FILE` (M10 PR 4) also writes the same outcome as JSON (`JSON_SCHEMA`: per run its label,
+whether it re-scored byte for byte, `summarize`'s exit code and its staleness codes; the folders not
+re-scored; the ledgers; the problem count, never a problem's text), for the release check
+(`python -m vectapilot_api.evalgate release`), which reads it instead of parsing these lines. A
+file already at that path is deleted first; nothing is written on exit 2.
+
 Exit codes: 0 holds (stale runs included) · 1 refused (each problem printed) · 2 cannot run (git,
 no `--base` or one this checkout lacks, a shallow checkout, `evals/thresholds.json` unreadable,
 the temporary folder not git-ignored or outside the repository, the interpreter cannot start).
@@ -125,6 +131,8 @@ SUMMARY_MD: Final = "summary.md"
 SUMMARY_JSON: Final = "summary.json"
 RAW_RESULTS: Final = frozenset({"results.jsonl", "outcomes.jsonl"})
 """Each harness's raw result file (per case or per session): part of a run's record (S4)."""
+JSON_SCHEMA: Final = "vectapilot.rescore-gate.runs/1"
+"""`--json`'s schema (M10 PR 4): read by `vectapilot_api.evalgate`, which pins it."""
 RECORD_SUBJECT: Final = "run:{label}"
 """A decision's subject that allows a change to one run's record (shesha, S4, 2026-12-11)."""
 DECIDER: Final = "shesha"
@@ -867,6 +875,11 @@ class Row:
     label: str
     rescored: str
     stale: list[str]
+    exit_code: int | None = None
+    """`summarize`'s exit code (None: it did not run or finish); 4 and convoeval's 3 record a
+    leak or an answered red flag, which the `pilot` release level blocks on (M10 PR 4)."""
+    identical: bool = False
+    """Re-scored byte for byte with a "summary written" exit code (no problem for this run)."""
 
 
 @dataclass
@@ -914,6 +927,27 @@ class Outcome:
             f" committed live runs are stale: {names}. Not blocking here; the pilot release level"
             " blocks on it (M10 PR 4)."
         )
+
+    def as_json(self) -> dict[str, object]:
+        """`--json`'s content (module docstring): labels, codes and counts, never a problem's text
+        (a problem names files; the release check prints the count and points here)."""
+        return {
+            "schema": JSON_SCHEMA,
+            "commit": self.commit,
+            "holds": not self.problems,
+            "problems": len(self.problems),
+            "runs": [
+                {
+                    "label": row.label,
+                    "identical": row.identical,
+                    "summarize_exit": row.exit_code,
+                    "stale": list(row.stale),
+                }
+                for row in self.rows
+            ],
+            "not_rescored": [{"label": label, "why": why} for label, why in self.skipped],
+            "ledgers": sorted(self.layout.ledgers),
+        }
 
     def markdown(self) -> str:
         state = "holds" if not self.problems else f"REFUSED ({len(self.problems)} problems)"
@@ -1014,7 +1048,13 @@ def evaluate(repo: Path, base: str, *, python: str = sys.executable) -> Outcome:
                 else "REFUSED"
             )
             outcome.rows.append(
-                Row(folder.label, rescored, stale_reasons(repo, folder.dataset, run, mapped))
+                Row(
+                    folder.label,
+                    rescored,
+                    stale_reasons(repo, folder.dataset, run, mapped),
+                    result.exit_code,
+                    not result.problems,
+                )
             )
     finally:
         shutil.rmtree(scratch_root, ignore_errors=True)
@@ -1031,10 +1071,17 @@ def main(argv: Sequence[str]) -> int:
     parser.add_argument(
         "--base", default="", help="the commit this change is compared with (as the eval gate's)"
     )
+    parser.add_argument(
+        "--json", type=Path, help="also write the outcome as JSON here (the release check reads it)"
+    )
     parser.add_argument("--repo", type=Path, default=REPO_ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
+        if args.json is not None:
+            args.json.unlink(missing_ok=True)  # never leave an older outcome behind
         outcome = evaluate(args.repo, args.base)
+        if args.json is not None:
+            args.json.write_text(json.dumps(outcome.as_json(), indent=2) + "\n", "utf-8")
         if args.summary is not None:
             with args.summary.open("a", encoding="utf-8") as out:
                 out.write(outcome.markdown())

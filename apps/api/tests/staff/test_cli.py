@@ -1,10 +1,12 @@
 """M8 PR 1: `python -m vectapilot_api.staff add|issue-link|disable`, without a database (S5,
 D4 (a), rule 5). The owner's transaction is replaced by a recorder; `test_cli_db.py` runs the real
-one against Postgres."""
+one against Postgres. M10 PR 8 (D11 (a)): the three run on staging and production too, with a
+self-asserted actor for `owner_audit` (required there)."""
 
 import io
 import subprocess
 import sys
+from collections.abc import Callable
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any, Final
@@ -43,15 +45,30 @@ class Recorder:
     def __init__(self, outcome: Outcome = None, error: BaseException | None = None) -> None:
         self.calls: list[tuple[str, Command]] = []
         self.environments: list[str] = []
+        self.actors: list[str] = []
         self.outcome = outcome
         self.error = error
 
-    def __call__(self, url: str, command: Command, environment: str) -> Outcome:
+    def __call__(self, url: str, command: Command, environment: str, actor: str) -> Outcome:
         self.calls.append((url, command))
         self.environments.append(environment)
+        self.actors.append(actor)
         if self.error is not None:
             raise self.error
         return self.outcome
+
+
+class Refusals:
+    """Stands in for `owner.audit.record_refusal_now` (the real one: `test_audit_db.py`)."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.calls: list[tuple[str, str, str, str, str]] = []
+        self.error = error
+
+    def __call__(self, url: str, environment: str, business: str, command: str, actor: str) -> None:
+        self.calls.append((url, environment, business, command, actor))
+        if self.error is not None:
+            raise self.error
 
 
 def run(
@@ -60,6 +77,8 @@ def run(
     public_origin: str | None = ORIGIN,
     url: str | None = OWNER,
     recorder: Recorder | None = None,
+    refusals: Refusals | None = None,
+    template: Callable[[str], bytes | None] | None = None,
     **fields: Any,
 ) -> tuple[int, str, str, Recorder]:
     recording = recorder or Recorder()
@@ -72,10 +91,22 @@ def run(
         settings=lambda: StaffCliSettings.model_validate(values),
         url=lambda: url,
         run=recording,
+        refusal=refusals or Refusals(),
+        template=template or with_origin(ORIGIN),
         out=out,
         err=err,
     )
     return code, out.getvalue(), err.getvalue(), recording
+
+
+def with_origin(origin: str | None) -> Callable[[str], bytes | None]:
+    """A committed template per environment naming `origin` as the staff origin (none: no line)."""
+
+    def template(environment: str) -> bytes:
+        line = f"VECTAPILOT_STAFF_PUBLIC_ORIGIN={origin}\n" if origin is not None else ""
+        return f"VECTAPILOT_ENVIRONMENT={environment}\n{line}".encode()
+
+    return template
 
 
 ADD: Final = ("add", "--business", BUSINESS, "--name", "Synthetic Reviewer", "--role", "reviewer")
@@ -188,17 +219,154 @@ def test_disable_of_no_enabled_member_is_refused() -> None:
     assert "no enabled staff member with that id in this business" in err
 
 
-# ── Refusals before any connection ───────────────────────────────────────────────────────────
+# ── Deployed environments (M10 PR 8, D11 (a)) ────────────────────────────────────────────────
 
 
-@pytest.mark.parametrize("argv", [ADD, ISSUE, DISABLE], ids=["add", "issue-link", "disable"])
-def test_production_is_refused_before_anything_else(argv: tuple[str, ...]) -> None:
-    code, out, err, recorder = run(*argv, environment="production")
+@pytest.mark.parametrize("environment", ["staging", "production"])
+@pytest.mark.parametrize(
+    ("argv", "outcome"),
+    [(ADD, STAFF_ID), (ISSUE, IssuedLink(LINK_TOKEN, EXPIRES)), (DISABLE, True)],
+    ids=["add", "issue-link", "disable"],
+)
+def test_member_commands_run_on_a_deployed_environment_with_an_actor(
+    argv: tuple[str, ...], outcome: Outcome, environment: str
+) -> None:
+    code, _, err, recorder = run(
+        *argv, environment=environment, owner_actor="shesha", recorder=Recorder(outcome)
+    )
+
+    assert (code, err) == (0, "")
+    assert (recorder.environments, recorder.actors) == ([environment], ["shesha"])
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_a_deployed_environment_requires_the_actor(environment: str) -> None:
+    code, out, err, recorder = run(*ADD, environment=environment)
 
     assert (code, out, recorder.calls) == (1, "", [])
-    assert err.endswith(
-        "refused: staff commands run only in local, test and ci (production login is M10's)\n"
+    assert err.startswith("staff add refused: set VECTAPILOT_OWNER_ACTOR on a deployed environment")
+
+
+@pytest.mark.parametrize("environment", ["local", "test", "ci"])
+def test_local_environments_audit_as_local_unless_an_actor_is_set(environment: str) -> None:
+    assert run(*ADD, environment=environment, recorder=(r := Recorder(STAFF_ID)))[0] == 0
+    assert r.actors == ["local"]
+    assert run(*ADD, environment=environment, owner_actor="ci-bot", recorder=(r := Recorder()))[0]
+    assert r.actors == ["ci-bot"]
+
+
+@pytest.mark.parametrize(
+    "actor", ["q", f"{MARKER}@example.com", MARKER.upper(), f"two {MARKER}", MARKER * 5]
+)
+def test_an_actor_that_is_not_a_slug_is_refused_without_its_value(actor: str) -> None:
+    # Never an e-mail (rule: no e-mails in owner_audit): the label is a lowercase slug.
+    code, _, err, recorder = run(*ADD, owner_actor=actor)
+
+    assert (code, recorder.calls) == (1, [])
+    assert err == (
+        "staff add refused: VECTAPILOT_OWNER_ACTOR is 2-40 lowercase letters, digits and single"
+        " hyphens (never an e-mail)\n"
     )
+    assert MARKER not in err.lower()
+
+
+STAGING_TEMPLATE: Final = "deploy/env/staging.env"
+
+
+@pytest.mark.parametrize(
+    ("template", "origin", "message"),
+    [
+        (
+            lambda environment: None,
+            ORIGIN,
+            f"no committed {STAGING_TEMPLATE} at HEAD: a deployed link's origin comes from its"
+            " template",
+        ),
+        (
+            with_origin(None),
+            ORIGIN,
+            f"{STAGING_TEMPLATE} sets no VECTAPILOT_STAFF_PUBLIC_ORIGIN yet (PR 14 writes it): no"
+            " login link on this environment until then",
+        ),
+        (
+            with_origin("http://staff.vectapilot.example"),
+            ORIGIN,
+            f"{STAGING_TEMPLATE}'s VECTAPILOT_STAFF_PUBLIC_ORIGIN must be an https origin",
+        ),
+        (
+            with_origin("https://staff.vectapilot.example"),
+            ORIGIN,
+            f"VECTAPILOT_PUBLIC_ORIGIN differs from {STAGING_TEMPLATE}'s"
+            " VECTAPILOT_STAFF_PUBLIC_ORIGIN",
+        ),
+        (
+            lambda environment: b"VECTAPILOT_ENVIRONMENT=production\n",
+            ORIGIN,
+            f"{STAGING_TEMPLATE}: VECTAPILOT_ENVIRONMENT must name this file's environment",
+        ),
+    ],
+    ids=["no template", "no origin in it", "http in it", "shell differs", "invalid template"],
+)
+def test_a_deployed_link_names_only_the_committed_staff_origin(
+    template: Callable[[str], bytes | None], origin: str, message: str
+) -> None:
+    # zara's PR 8 review, S6: a typo or a stale shell can never send a member to another host.
+    code, out, err, recorder = run(
+        *ISSUE,
+        environment="staging",
+        owner_actor="shesha",
+        public_origin=origin,
+        template=template,
+    )
+
+    assert (code, out, recorder.calls) == (1, "", [])
+    assert err == f"staff issue-link refused: {message}\n"
+
+
+def test_the_committed_staging_template_names_no_staff_origin_yet() -> None:
+    # No real hostname is invented: on staging a link is refused until PR 14 writes the origin.
+    from tests.tools.helpers import REPO_ROOT
+
+    committed = (REPO_ROOT / STAGING_TEMPLATE).read_bytes()
+    code, _, err, recorder = run(
+        *ISSUE, environment="staging", owner_actor="shesha", template=lambda env: committed
+    )
+
+    assert (code, recorder.calls) == (1, [])
+    assert "sets no VECTAPILOT_STAFF_PUBLIC_ORIGIN yet" in err
+
+
+@pytest.mark.parametrize("environment", ["local", "test", "ci"])
+def test_local_links_never_read_a_template(environment: str) -> None:
+    code, _, err, _ = run(
+        *ISSUE,
+        environment=environment,
+        recorder=Recorder(IssuedLink(LINK_TOKEN, EXPIRES)),
+        template=lambda env: pytest.fail("read a template"),
+    )
+
+    assert (code, err) == (0, "")
+
+
+def test_a_deployed_actor_named_local_is_refused() -> None:
+    # zara's PR 8 review, N3: a deployed row must name someone, not the local default.
+    code, _, err, recorder = run(*ADD, environment="production", owner_actor="local")
+
+    assert (code, recorder.calls) == (1, [])
+    assert err.startswith("staff add refused: set VECTAPILOT_OWNER_ACTOR on a deployed environment")
+
+
+def test_a_failed_command_whose_audit_row_is_missing_fails_closed() -> None:
+    from vectapilot_api.owner.audit import AuditUnwritten
+
+    unwritten = AuditUnwritten("OSError, and the failed row could not be written to owner_audit")
+    code, out, err, _ = run(*ADD, recorder=Recorder(error=unwritten))
+
+    assert (code, out) == (1, "")
+    assert err == f"staff add failed, nothing changed: {unwritten}\n"
+
+
+# ── Refusals before any connection ───────────────────────────────────────────────────────────
 
 
 def test_a_missing_environment_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
@@ -209,7 +377,9 @@ def test_a_missing_environment_is_refused(monkeypatch: pytest.MonkeyPatch, tmp_p
     code, _, err, recorder = run(*ADD, environment=None)
 
     assert (code, recorder.calls) == (1, [])
-    assert err == "staff add refused: set VECTAPILOT_ENVIRONMENT to local, test or ci\n"
+    assert err == (
+        "staff add refused: set VECTAPILOT_ENVIRONMENT to local, test, ci, staging or production\n"
+    )
 
 
 @pytest.mark.parametrize(

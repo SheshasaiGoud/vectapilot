@@ -46,7 +46,7 @@ class Recorder:
         self.outcome = outcome
         self.error = error
 
-    def __call__(self, url: str, command: Command, environment: str) -> Outcome:
+    def __call__(self, url: str, command: Command, environment: str, actor: str) -> Outcome:
         self.calls.append((url, command))
         self.environments.append(environment)
         if self.error is not None:
@@ -67,12 +67,26 @@ def repository(root: Path, *, synthetic: bool = True, dataset: bool = True) -> P
     return root
 
 
+class Refusals:
+    """Stands in for `owner.audit.record_refusal_now` (the real one: tests/owner)."""
+
+    def __init__(self, error: BaseException | None = None) -> None:
+        self.calls: list[tuple[str, str, str, str, str]] = []
+        self.error = error
+
+    def __call__(self, url: str, environment: str, business: str, command: str, actor: str) -> None:
+        self.calls.append((url, environment, business, command, actor))
+        if self.error is not None:
+            raise self.error
+
+
 def run(
     *argv: str,
     root: Path,
     environment: str = "local",
     url: str | None = OWNER,
     recorder: Recorder | None = None,
+    refusals: Refusals | None = None,
     git: Callable[[], GitInfo] | None = None,
     **fields: Any,
 ) -> tuple[int, str, str, Recorder]:
@@ -84,6 +98,7 @@ def run(
         settings=lambda: StaffCliSettings.model_validate(values),
         url=lambda: url,
         run=recording,
+        refusal=refusals if refusals is not None else Refusals(),
         git=git or (lambda: GitInfo(root=root, commit=COMMIT, uncommitted_changes=True)),
         clock=lambda: NOW,
         out=out,
@@ -159,12 +174,86 @@ def refused(code: int, out: str, err: str, recorder: Recorder, root: Path) -> st
     return err
 
 
-def test_outside_local_test_and_ci_the_export_is_refused_before_anything(tmp_path: Path) -> None:
-    root = repository(tmp_path)
-    code, out, err, recorder = run(*EXPORT, root=root, environment="production")
+EXPORT_REFUSED: Final = (
+    "export-candidates runs only in local, test and ci: a deployed stack's texts may hold real"
+    " personal data (R11), which the export would pull toward the repository"
+)
 
-    refused(code, out, err, recorder, root)
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_on_a_deployed_environment_the_export_is_refused_and_the_refusal_audited(
+    tmp_path: Path, environment: str
+) -> None:
+    # M10 PR 8 (D11 (a), R11): staging is public, so its texts may hold real personal data; the
+    # export would pull them toward the repository. Nothing is read; one refused row is written.
+    root = repository(tmp_path)
+    refusals = Refusals()
+    code, out, err, recorder = run(
+        *EXPORT, root=root, environment=environment, owner_actor="shesha", refusals=refusals
+    )
+
+    assert refused(code, out, err, recorder, root) == (
+        f"staff export-candidates refused: {EXPORT_REFUSED} (owner_audit row written)\n"
+    )
     assert recorder.calls == []
+    assert refusals.calls == [(OWNER, environment, BUSINESS, "staff-export-candidates", "shesha")]
+
+
+def test_a_deployed_refusal_without_an_owner_url_is_refused_unaudited(tmp_path: Path) -> None:
+    root = repository(tmp_path)
+    refusals = Refusals()
+    code, out, err, recorder = run(
+        *EXPORT, root=root, environment="staging", owner_actor="shesha", url=None, refusals=refusals
+    )
+
+    assert refused(code, out, err, recorder, root) == (
+        f"staff export-candidates refused: {EXPORT_REFUSED}; not audited:"
+        " VECTAPILOT_MIGRATION_DATABASE_URL is not set\n"
+    )
+    assert (recorder.calls, refusals.calls) == ([], [])
+
+
+def test_a_deployed_refusal_on_another_environments_database_is_not_audited(
+    tmp_path: Path,
+) -> None:
+    from vectapilot_api.db import DEPLOYMENT_MISMATCH, DeploymentMismatch
+
+    root = repository(tmp_path)
+    refusals = Refusals(DeploymentMismatch(DEPLOYMENT_MISMATCH))
+    code, out, err, recorder = run(
+        *EXPORT, root=root, environment="staging", owner_actor="shesha", refusals=refusals
+    )
+
+    assert refused(code, out, err, recorder, root) == (
+        f"staff export-candidates refused: {EXPORT_REFUSED}; not audited: {DEPLOYMENT_MISMATCH}\n"
+    )
+
+
+def test_a_deployed_refusal_whose_row_cannot_be_written_says_so(tmp_path: Path) -> None:
+    from vectapilot_api.owner.audit import AuditUnwritten
+
+    root = repository(tmp_path)
+    unwritten = AuditUnwritten("the refused row could not be written to owner_audit: OSError")
+    code, out, err, recorder = run(
+        *EXPORT,
+        root=root,
+        environment="staging",
+        owner_actor="shesha",
+        refusals=Refusals(unwritten),
+    )
+
+    assert refused(code, out, err, recorder, root) == (
+        f"staff export-candidates refused: {EXPORT_REFUSED}; and {unwritten}\n"
+    )
+
+
+def test_a_deployed_refusal_needs_the_actor_first(tmp_path: Path) -> None:
+    root = repository(tmp_path)
+    refusals = Refusals()
+    code, out, err, recorder = run(*EXPORT, root=root, environment="staging", refusals=refusals)
+
+    assert "set VECTAPILOT_OWNER_ACTOR" in refused(code, out, err, recorder, root)
+    assert (recorder.calls, refusals.calls) == ([], [])
 
 
 def test_a_business_that_is_not_synthetic_is_refused_before_any_connection(
@@ -262,11 +351,21 @@ def test_the_purge_outside_its_businesss_transaction_is_refused(tmp_path: Path) 
     assert err == "staff purge-handoffs refused: the purge ran outside its business's transaction\n"
 
 
-def test_the_purge_outside_local_test_and_ci_is_refused(tmp_path: Path) -> None:
-    code, _, err, recorder = run(*PURGE, root=tmp_path, environment="production")
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_the_purge_outside_local_test_and_ci_is_refused_and_audited(
+    tmp_path: Path, environment: str
+) -> None:
+    refusals = Refusals()
+    code, _, err, recorder = run(
+        *PURGE, root=tmp_path, environment=environment, owner_actor="shesha", refusals=refusals
+    )
 
     assert code == 1 and recorder.calls == []
-    assert err.startswith("staff purge-handoffs refused: ")
+    assert err == (
+        "staff purge-handoffs refused: purge-handoffs runs only in local, test and ci until the"
+        " scheduled purge (M10 PR 11, D13) (owner_audit row written)\n"
+    )
+    assert refusals.calls == [(OWNER, environment, BUSINESS, "staff-purge-handoffs", "shesha")]
 
 
 def test_a_database_error_in_the_purge_prints_its_type_and_sqlstate_only(tmp_path: Path) -> None:

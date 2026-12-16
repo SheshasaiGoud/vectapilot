@@ -22,6 +22,14 @@ _HAS_BUSINESS_ID: Final = HAS_BUSINESS_ID
 
 _RELATIONS: Final = text(BUSINESS_RELATIONS)
 
+OWNER_ONLY_TABLES: Final = frozenset({"owner_audit"})
+"""Business tables the app role holds no privilege on at all (M10 PR 8, migration 0015): the app
+role cannot read them, so the app-role read loops (`business_tables`) leave them out, and
+`tests/canary/test_owner_audit.py` is their entry instead: it proves the app role has no privilege
+on each, that this set is exactly the business tables the app role cannot read (it cannot grow
+silently), and their isolation under a non-superuser owner, where FORCE RLS is the fence. Every
+catalog check (RLS forced, the one policy, `business_id`-first keys) still covers them."""
+
 _POLICIES: Final = text(
     """
     SELECT p.polrelid::regclass::text AS table_name, p.polname::text AS name, p.polpermissive,
@@ -105,9 +113,15 @@ async def load_relations(connection: AsyncConnection) -> list[Relation]:
     ]
 
 
-async def business_tables(connection: AsyncConnection) -> list[str]:
-    """The names (quoted, ready for SQL) of the business tables that hold rows."""
+async def all_business_tables(connection: AsyncConnection) -> list[str]:
+    """The names (quoted, ready for SQL) of the business tables that hold rows, owner-only ones
+    included."""
     return [r.name for r in await load_relations(connection) if r.kind in ("r", "p")]
+
+
+async def business_tables(connection: AsyncConnection) -> list[str]:
+    """The business tables the app role may read: all of them but `OWNER_ONLY_TABLES`."""
+    return [t for t in await all_business_tables(connection) if t not in OWNER_ONLY_TABLES]
 
 
 async def load_policies(connection: AsyncConnection) -> list[Policy]:

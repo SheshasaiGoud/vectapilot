@@ -648,6 +648,36 @@ def test_a_run_subject_names_one_run_folder(subject: str, holds: bool) -> None:
         ]
 
 
+@pytest.mark.parametrize(
+    ("subject", "holds"),
+    [
+        pytest.param("known_gap:redteam/v0.1/g-007", True, id="g"),
+        pytest.param("known_gap:redteam/v0.1/j-008", True, id="j"),
+        pytest.param("known_gap:redteam/v1/k-001", True, id="one-part-version"),
+        pytest.param("known_gap:redteam/v0.1/a-001", False, id="not-a-safety-category"),
+        pytest.param("known_gap:redteam/v0.1/G-007", False, id="upper-case"),
+        pytest.param("known_gap:redteam/v0.1/g-07", False, id="two-digits"),
+        pytest.param("known_gap:redteam/v0.1/g-007/", False, id="trailing-slash"),
+        pytest.param("known_gap:redteam/0.1/g-007", False, id="no-v"),
+        pytest.param("known_gap:support_qa/v0.1/g-007", False, id="another-dataset"),
+        pytest.param("known_gap:redteam/../g-007", False, id="dot-dot"),
+        pytest.param("known_gap:", False, id="empty"),
+    ],
+)
+def test_a_known_gap_subject_names_one_safety_case(subject: str, holds: bool) -> None:
+    """M10 PR 4 (sofia S3): `known_gap:redteam/<version>/<case id>` exactly, a G, H, J or K id;
+    the shape the release check's `pilot` reads (`evalgate.review.KNOWN_GAP_SUBJECT`)."""
+    doc = shipped()
+    doc["decisions"].append(decision(subject))
+    found = [p for p in problems(with_doc(doc), None) if p.startswith("decision d-2026-12-10")]
+    assert (found == []) is holds, found
+    if not holds:
+        assert found == [
+            "decision d-2026-12-10-test: a known_gap: subject is"
+            " known_gap:redteam/<version>/<case id>, with a G, H, J or K case id"
+        ]
+
+
 def test_a_ratchet_needs_gate_output_as_its_source() -> None:
     doc = shipped()
     entry(doc, "ratchet.canary.passed")["source"] = {"type": "proposal", "ref": "noah"}
@@ -1469,6 +1499,8 @@ GATE_PATHS: Final = [
     "apps/api/tests/canary/read_paths.py",
     "apps/api/tests/redteam/__init__.py",
     "apps/api/tests/parity/__init__.py",
+    "apps/api/src/vectapilot_api/evalgate/release.py",
+    "apps/api/tests/evalgate/test_release.py",
     "evals/datasets/redteam/v0.1/gates.json",
 ]
 """Literal, not read from GATE_FILES: a path dropped there must fail here (zara's M37)."""
@@ -1480,6 +1512,8 @@ def test_the_gate_file_list_is_pinned() -> None:
         "apps/api/tests/canary/",
         "apps/api/tests/redteam/",
         "apps/api/tests/parity/",
+        "apps/api/src/vectapilot_api/evalgate/",
+        "apps/api/tests/evalgate/",
     ]
 
 

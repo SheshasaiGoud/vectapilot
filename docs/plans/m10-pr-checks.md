@@ -867,6 +867,36 @@ Migration numbers are taken in merge order (0013 onward), as M9's P6 did.
   leak recorded: tooleval, extracteval, convoeval), or convoeval's 3 (a red flag answered), since
   the summary is still reproduced byte for byte; `pilot` reads those exits and blocks on them.
 - **Window:** a new package outside the fenced paths; may merge.
+- **Built (noah, 2026-12-16; proposals where marked, for shesha's review):**
+  `apps/api/src/vectapilot_api/evalgate/` (`release`, `thresholds`, `ledgers`, `review`,
+  `measure`, `handwrites`, `repo`; H1's scaffold `regression.py`, H2's interface `targets.py`).
+  Files only: HEAD's blobs and PR 3's re-score gate as a child process, which gains `--json`
+  (`vectapilot.rescore-gate.runs/1`: per run its label, byte-identical or not, `summarize`'s exit
+  and staleness codes), so its logic is reused, never forked. Exit 0 passed · 1 blocked · 2
+  unreadable, crashed (type name only) or refused (a provider key present in any letter case,
+  even empty [proposal]); nothing is printed before every step, `--summary` included, succeeded;
+  last line `release check: passed (<level>)` or `release check: BLOCKED at <level> (<n>
+  reasons)`. A tracked change blocks both levels (a verdict names a commit), and so does a
+  thresholds file without Tier 0 or without `leaks.canary`; a shallow checkout cannot run (PR 14
+  needs `fetch-depth: 0`). A baseline whose `run.json` records no status blocks `pilot`. The
+  thresholds gate validates the `known_gap:` subject's shape and lists `evalgate/` and its
+  tests under "gate files changed" (sofia's review). `demo` cannot see CI's test gates and says so: the deploy verifies them for
+  the deployed SHA. Counts are read only where a harness's own summary gives them
+  (`measure.py`: support_qa's §6 targets from `summary.json`); every other baseline reads "no
+  reader" and blocks `pilot` until its reader lands with that dataset's first live run. The
+  review record's format and the known-gap decision subject `known_gap:redteam/<version>/<id>`
+  are proposals (`review.py`); the record itself is shesha's. Today: `demo` passes on a clean
+  `main`; `pilot` is blocked (every Tier 1 entry has no baseline, 8 open known gaps, no review
+  record, 2 pending ratchets, 6 pending hand-writes). Not wired into CI: the services-free eval
+  gate job's 10 minutes hold its two child caps (test_eval_gate.py, S3), and a third run of the
+  re-score child does not fit without moving that budget; PR 14 calls it from the deploy.
+- **Decided by shesha, 2026-12-16 (each as recommended):** (1) "no verdict" on a §6 target
+  (below `RATE_MIN_N`) blocks `pilot`, so `pilot` waits for larger eval sets (ledger N1,
+  question 9); `demo` is unaffected. (2) A committed run with a leak exit (4) or convoeval's
+  red-flag exit (3) blocks `pilot` until shesha reviews it and adds a dated `run:<label>`
+  decision; a later clean run does not clear it (sofia's S4; `demo` prints the labels). The
+  review record's format, the 5 s probe timeout and `known_gap:` subjects for G, H, J and K
+  only stay as built.
 
 ## H1 and H2 — `[HAND-WRITE]` (D33 (a), decided 2026-12-09)
 CLAUDE.md rule 2 makes eval metric functions the human's. M10's two candidates:
@@ -1219,6 +1249,50 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   docstring relies on that owner's RLS fence, `tools/sandbox.py:15-18`; CI's owner is the
   superuser) (leo m5); `export-candidates` refuses `staging`; an audit row for a refused command.
 - **Window:** may merge.
+- **Built (diego, 2026-12-16; for zara's review and leo's audit check; proposals where marked):**
+  - `python -m vectapilot_api.owner business register --business <id>` (`owner/`): owner, insert
+    only (`ON CONFLICT DO NOTHING`), for a business whose manifest in the corpus folder names it
+    and says `"synthetic": true`; every environment (`config.OWNER_COMMAND_ENVIRONMENTS`).
+  - `owner_audit`, migration 0015 (head): `business_id`, `id`, `actor`, `command`, `outcome`,
+    `counts` (jsonb, a closed list of keys with whole numbers), `created_at`; CHECKs mirror
+    `owner/audit.py`'s types (a test compares); RLS enabled and forced, the business policy,
+    primary key `(business_id, id)`; a statement trigger `ENABLE ALWAYS` refusing UPDATE, DELETE
+    and TRUNCATE (it fires under `session_replication_role = replica` too); no grant to anyone.
+    No foreign key to `businesses` [proposal], so a refused or failed row can name a business
+    the registry does not hold. `owner_audit.audited` writes the ok row in the command's
+    transaction and the refused or failed row alone after the rollback (`AuditUnwritten`: the
+    command fails closed); another environment's database is never audited. The actor is
+    `VECTAPILOT_OWNER_ACTOR`, a self-asserted slug (never an e-mail), required on staging and
+    production, `local` otherwise.
+  - The staff CLI: `add`, `issue-link` and `disable` run on every environment, audited
+    (on a deployed environment `issue-link` names only the committed template's
+    `VECTAPILOT_STAFF_PUBLIC_ORIGIN`, and the shell's `VECTAPILOT_PUBLIC_ORIGIN` must equal it;
+    no template sets it yet, so links are refused on staging until PR 14 writes the real origin,
+    zara S6; the name is the staff surface's, for PR 9's split origins); `export-candidates` and
+    `purge-handoffs` stay in local, test and ci (`STAFF_DATA_ENVIRONMENTS`), and a deployed
+    refusal writes a refused row. `tools sandbox reset` is audited; its production refusal
+    writes a refused row.
+  - `python -m vectapilot_api.kb ingest|reindex` (`kb/cli.py`, `kb/spend.py`): app role under
+    RLS, the embedder from `deploy/env/<environment>.env` read from HEAD (`deploy/envtemplate.py`,
+    the minimal format [proposal] until PR 14's `deploy-plan`; only `staging.env` exists and
+    names the fake); a paid template needs `--max-usd`, shesha's own key, no TLS variable and the
+    cap typed again (asked last, zara N7); every request reserved before it is sent. No separate
+    `approve`: approval is the manifest's status (ADR 0010). They write no audit row (the app role
+    has no grant). **Tighter than this plan's "from shesha's working copy"** (zara S5; kept by shesha's
+    decision, 2026-12-16): outside local, test and ci the
+    corpus folder must lie inside the repository and every file ingest reads (manifest and
+    documents) must be HEAD's, byte for byte, so a deployed stack only ever serves reviewed,
+    committed files. The template holds only an allowlist of names (environment, the three
+    embedding settings, the staff origin; PR 14 widens it), with the secret-suffix rule under it
+    (zara S1).
+  - zara's review (2026-12-16) applied: S1-S6 and N1, N3, N5-N9 (a command's own guard is
+    audited as `refused`; `local` is refused as a deployed actor; a marker mismatch in
+    `record_refusal` propagates instead of becoming `AuditUnwritten`).
+  - Follow-ups, not in PR 8: **N2**, the template and corpus are read from HEAD, and PR 14 pins
+    that HEAD to the deployed commit; **N4**, left to a later migration as zara's review
+    proposes (0015 stays as reviewed).
+  - Not built: `--token-sha256` (no user under D11 (a)); PR 5's question 8 (an optional
+    `seed.json`) is left to its own change.
 
 ## PR 9 — `m10/split-origins` (diego the API, sofia the UI and platform; zara reviews) · M · after PR 5 · [D7, D12, D19]
 - Under D7 (a): `VECTAPILOT_SURFACE = widget | staff` mounts only that surface's routes and
