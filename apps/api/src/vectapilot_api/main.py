@@ -90,6 +90,7 @@ from vectapilot_api.guards.spend import (
 )
 from vectapilot_api.guards.store import ScreeningProposalStore
 from vectapilot_api.guards.types import RouteSlug
+from vectapilot_api.health import ReadinessCache
 from vectapilot_api.intents.fallback import IntentFallback, LLMIntentFallback
 from vectapilot_api.intents.policy import HEALTH_TYPES, BusinessType
 from vectapilot_api.kb.errors import install_error_handlers
@@ -817,6 +818,8 @@ def create_app(
     app.state.metrics_gate = MetricsGate(METRICS_CONCURRENCY)
     # M10 PR 9 (D19 (b)): the per-client windows' key, in this process's memory only.
     app.state.client_hasher = ClientHasher()
+    # M10 PR 15 (zara N1): `/readyz`'s short-lived result cache, one per app, built here once.
+    app.state.readiness_cache = ReadinessCache()
     # M10 PR 9 (D7 (a)): only `settings.surface`'s routes and pages (both when unset: local, test
     # and ci only), in the order M8 and M9 added them (`surfaces`).
     include_surface(app, settings.surface)

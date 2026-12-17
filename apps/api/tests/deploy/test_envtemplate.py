@@ -54,13 +54,16 @@ def test_staging_is_the_only_committed_template_until_pr_14() -> None:
     assert sorted(p.name for p in (REPO_ROOT / "deploy" / "env").iterdir()) == ["staging.env"]
 
 
-def test_the_allowed_names_are_the_environment_embeddings_and_staff_origin() -> None:
+def test_the_allowed_names_are_the_environment_embeddings_staff_origin_and_windows() -> None:
     assert {
         "VECTAPILOT_ENVIRONMENT",
         "VECTAPILOT_EMBEDDINGS_PROVIDER",
         "VECTAPILOT_EMBEDDINGS_MODEL",
         "VECTAPILOT_EMBEDDINGS_DIMENSION",
         "VECTAPILOT_STAFF_PUBLIC_ORIGIN",
+        # M10 PR 15 (zara S2): the deploy smoke's client window, from the committed template.
+        "VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE",
+        "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE",
     } == ALLOWED_NAMES
     assert not [name for name in ALLOWED_NAMES if name.endswith(SECRET_SUFFIXES)]
     assert parse(f"{BASE}VECTAPILOT_STAFF_PUBLIC_ORIGIN=https://staff.example\n")[

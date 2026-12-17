@@ -13,10 +13,11 @@ module defines the **minimal format** [proposal, M10 PR 8], and only `staging.en
 ignored. No quotes, no spaces around `=`, no `export`, no variable expansion:
 
 - `NAME` is `VECTAPILOT_` and capitals, digits or `_`, each name once, and **one of
-  `ALLOWED_NAMES`** (zara's PR 8 review, S1): the environment, the three embedding settings and
-  the staff surface's origin. PR 14's `deploy-plan` widens the list on purpose, name by name;
-  until then any other name is refused, so a credential under an unexpected name (`..._DSN`,
-  `..._APIKEY`, a webhook with a secret path) cannot be committed here;
+  `ALLOWED_NAMES`** (zara's PR 8 review, S1): the environment, the three embedding settings,
+  the staff surface's origin and (M10 PR 15) the two session-creation windows. PR 14's
+  `deploy-plan` widens the list on purpose, name by name; until then any other name is refused,
+  so a credential under an unexpected name (`..._DSN`, `..._APIKEY`, a webhook with a secret
+  path) cannot be committed here;
 - `value` is plain: letters, digits and `._:/+-`, at most 200 characters (no space, quote, `$`,
   backslash or `@`, so no shell can expand it and no credential-shaped URL fits);
 - **non-secret settings only**, a second layer under the list: a name ending in `_URL`, `_KEY`,
@@ -63,7 +64,16 @@ STAFF_PUBLIC_ORIGIN: Final = "VECTAPILOT_STAFF_PUBLIC_ORIGIN"
 """The staff surface's https origin, which a staff login link names (`staff issue-link`, zara's PR
 8 review, S6). Named for the staff surface because PR 9 splits the origins; no template sets it
 yet (PR 14 writes the real one), so `issue-link` is refused on a deployed environment until then."""
-ALLOWED_NAMES: Final = frozenset({ENVIRONMENT, *EMBEDDING_NAMES, STAFF_PUBLIC_ORIGIN})
+SESSION_LIMIT_CLIENT: Final = "VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE"
+SESSION_LIMIT_BUSINESS: Final = "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE"
+SESSION_LIMIT_NAMES: Final = (SESSION_LIMIT_CLIENT, SESSION_LIMIT_BUSINESS)
+"""M10 PR 15 (zara's review, S2): the session-creation windows (`Settings.session_limit_client_
+per_minute`, `session_limit_business_per_minute`) the deploy smoke's client-window check reads, from
+the same committed file PR 14 renders the platform spec from, so the number the smoke probes is
+the number the stack runs (D18 requires both explicitly on a deployed environment)."""
+ALLOWED_NAMES: Final = frozenset(
+    {ENVIRONMENT, *EMBEDDING_NAMES, STAFF_PUBLIC_ORIGIN, *SESSION_LIMIT_NAMES}
+)
 """Every name a template may hold (module docstring). Widened by PR 14, on purpose."""
 
 

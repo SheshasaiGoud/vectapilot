@@ -17,9 +17,15 @@
       "planned": "Crisis recall against shesha's crisis list, which lives outside every git working copy: a future change reads shesha's recorded attestation (the list's SHA-256 and per-business counts, never the list) and the live run's counts (zara Q1 (a); decided by shesha 2026-12-10: the attestation format is defined in M11 or with the first crisis run)."
     },
     "deploy_smoke": {
-      "gate": null,
-      "paths": null,
-      "planned": "M10 PR 15 (m10/deploy-smoke): the cross-business refusal probe on the target stack, green on the deployed SHA (PR 4's source table)."
+      "gate": "apps/api/src/vectapilot_api/smoke/cli.py",
+      "paths": [
+        "apps/api/src/vectapilot_api/deploy/envtemplate.py",
+        "apps/api/src/vectapilot_api/smoke/",
+        "apps/api/src/vectapilot_api/surfaces.py",
+        "apps/api/tests/smoke/",
+        "data/safety/platform.json",
+        "deploy/env/"
+      ]
     }
   },
   "path_map": {
@@ -1162,7 +1168,7 @@
       },
       "decided_by": "shesha",
       "decided_on": "2026-12-09",
-      "note": "Runs after a deploy, never in a pull request's CI, so it blocks the pilot release level only; PR 15 makes the suite real (gate and paths)."
+      "note": "Runs after a deploy (PR 15's `python -m vectapilot_api.smoke run`, called by PR 14's verify job), never in a pull request's CI, so it blocks the pilot release level only; its count is the smoke's `cross-business probe: <k> leaks in <n> probes` line."
     }
   ]
 }

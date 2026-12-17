@@ -119,7 +119,7 @@ def real_thresholds() -> dict[str, Any]:
 def test_the_real_thresholds_file_reads() -> None:
     parsed = th.parse(real_thresholds())
     assert len(parsed.entries) == len(real_thresholds()["entries"])
-    assert set(parsed.planned) == {"crisis", "deploy_smoke"}
+    assert set(parsed.planned) == {"crisis"}  # M10 PR 15 made deploy_smoke a real suite
     rate = next(e for e in parsed.entries if e.unit == "rate")
     assert isinstance(rate.value, Fraction)
 
