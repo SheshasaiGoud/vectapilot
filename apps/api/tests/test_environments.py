@@ -46,6 +46,7 @@ LOCAL_ONLY: Final[dict[str, frozenset[str]]] = {
     "config.PLAIN_TRANSPORT_ENVIRONMENTS": LOCAL,  # M10 PR 6: no TLS only here
     "config.UNLIMITED_ROLE_ENVIRONMENTS": LOCAL,  # M10 PR 6: no role timeouts only here
     "config.BOTH_SURFACES_ENVIRONMENTS": LOCAL,  # M10 PR 9: both surfaces in one app only here
+    "config.RETENTION_DEFAULT_ENVIRONMENTS": LOCAL,  # M10 PR 11: retention without a file only here
     "business.HEADER_ENVIRONMENTS": LOCAL,
     "trace.purge.PURGE_ENVIRONMENTS": LOCAL,
     "extraction.purge.PURGE_ENVIRONMENTS": LOCAL,
@@ -75,9 +76,13 @@ EVERY_ENVIRONMENT: Final[dict[str, frozenset[str]]] = {
     "config.OWNER_COMMAND_ENVIRONMENTS": frozenset(
         {"local", "test", "ci", "staging", "production"}
     ),
+    "config.SCHEDULED_PURGE_ENVIRONMENTS": frozenset(
+        {"local", "test", "ci", "staging", "production"}
+    ),
 }
-"""M10 PR 8 (D11 (a)): the owner commands that run on every environment, written out as an
-allowlist, so an environment added later is refused until it is listed on purpose."""
+"""M10 PR 8 (D11 (a)): the owner commands that run on every environment, and M10 PR 11 (D13 (a)):
+the scheduled purge under the narrow purge role, each written out as an allowlist, so an
+environment added later is refused until it is listed on purpose."""
 
 
 def python_files(*roots: Path) -> Iterator[Path]:
@@ -113,9 +118,16 @@ def test_every_environment_set_is_classified_with_its_written_out_value() -> Non
     assert environment_sets() == LOCAL_ONLY | EXCEPTION | DEPLOYED_RULES | EVERY_ENVIRONMENT
 
 
-def test_the_owner_command_set_is_every_environment_written_out() -> None:
-    [(name, value)] = EVERY_ENVIRONMENT.items()
-    assert environment_sets()[name] == value == frozenset(get_args(Environment))
+@pytest.mark.parametrize("name", sorted(EVERY_ENVIRONMENT))
+def test_each_every_environment_set_is_every_environment_written_out(name: str) -> None:
+    assert environment_sets()[name] == EVERY_ENVIRONMENT[name] == frozenset(get_args(Environment))
+
+
+def test_only_the_owner_commands_and_the_scheduled_purge_run_everywhere() -> None:
+    assert sorted(EVERY_ENVIRONMENT) == [
+        "config.OWNER_COMMAND_ENVIRONMENTS",
+        "config.SCHEDULED_PURGE_ENVIRONMENTS",
+    ]
 
 
 @pytest.mark.parametrize("name", sorted(LOCAL_ONLY))
@@ -291,6 +303,7 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     from vectapilot_api.opsreport.cli import OpsReportSettings
     from vectapilot_api.owner.audit import OwnerActorSettings
     from vectapilot_api.owner.cli import OwnerCliSettings
+    from vectapilot_api.retention.cli import PurgeJobSettings
     from vectapilot_api.staff.cli import StaffCliSettings
     from vectapilot_api.tools.cli import ToolsCliSettings
     from vectapilot_api.trace.cli import TraceCliSettings
@@ -299,6 +312,7 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     classes += (ExtractionCliSettings, ScanSettings, OpsReportSettings, StaffCliSettings)
     classes += (ToolsCliSettings, TraceCliSettings, PreflightSettings)
     classes += (KbCliSettings, OwnerActorSettings, OwnerCliSettings)  # M10 PR 8
+    classes += (PurgeJobSettings,)  # M10 PR 11
     assert all(issubclass(c, VectaPilotSettings) for c in classes)
 
 

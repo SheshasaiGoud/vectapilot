@@ -537,6 +537,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | E1 | Purge scheduling (ADR 0017:177, 0020, `trace/purge.py:6,44`) | D13, PR 11 | — |
 | E2 | Per-business retention values | PR 11 | — |
 | E3 | Masking at rest and purge for pending actions and tickets (M9 D22, a release blocker) | M11 (with Q4c) | R11 keeps every deployed stack synthetic; it stays a release blocker for real data |
+| E3b | Hand-off text purge on deployed environments (zara S5 on PR 11, a release blocker) | a small PR of its own before M11 | PR 11's purge role deletes, and a hand-off's purge is an UPDATE that NULLs its text columns, so `staff purge-handoffs` stays local, test and ci and M11 cannot take real data without it. zara's design [proposal, not built]: `vectapilot_purge` gets column-level UPDATE on the hand-off text columns only and SELECT on the keys and `expires_at`; a RESTRICTIVE `FOR UPDATE TO vectapilot_purge` policy with `USING (expires_at < now())` and a `WITH CHECK` requiring those text columns IS NULL |
 | E4 | Customer verification (ADR 0019:138) | M11 (with Q4c) | no real customers in M10 |
 | F1 | Owner CLIs "until M10" (staff CLI) | D11, PR 8 | — |
 | F2 | The purges in production | D13, PR 11 | — |
@@ -1451,6 +1452,60 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   test runs as the superuser owner), an expired extraction's fields and reviews are deleted,
   nothing unexpired is, and no other business is touched.
 - **Window:** may merge.
+- **Built (diego, 2026-12-16; for zara's review and noah's check of the metrics route; proposals
+  where marked; migration 0017 lands after PR 10's 0016):**
+  - One `RetentionFor` per app (`retention/config.py`): `create_app` builds it from
+    `VECTAPILOT_RETENTION_CONFIG_DIR` (`data/retention/businesses/<business_id>.json`: span and
+    call days, 1–90, and `m11_window_open`) [proposal: per-business files, as `data/widget/`],
+    puts it on `app.state.retention` and hands the same object to the trace writer; the metrics
+    route's `get_retention` returns it. The API may run without the folder in local, test and ci
+    (M9 D4 (a)'s defaults, the writer's own default function); staging and production refuse to
+    start without it, and the API refuses a file naming a business no corpus manifest configures,
+    or (deployed) a configured business without a file. **The hold fails closed** (zara S1): the
+    scheduled purge needs the folder and the corpus and a file for every configured business in
+    every environment, so a business whose file is missing is never purged by mistake inside an
+    M11 window. A file with a key twice is refused (zara N1). A changed file applies to rows written
+    after a restart. Turns and ratings keep their 90-day column default (open question).
+  - Migration 0017: `vectapilot_purge` (NOLOGIN until provisioned, no SUPERUSER, BYPASSRLS or
+    INHERIT, owns nothing), DELETE on the closed list (the six trace-store tables of
+    `trace.purge` and `extractions`; the fields and review decisions go by cascade), SELECT on
+    the keys and `expires_at` only, and one RESTRICTIVE `purge_sees_expired` policy per listed
+    table, so only the current business's expired rows exist for it. Nothing on `tool_audit`,
+    `owner_audit`, `business_switches`, `handoffs` (their purge is an UPDATE: release blocker E3b)
+    or any other table; a test enumerates every relation's effective privileges (PUBLIC and
+    memberships included, zara S4 (b)). An existing role with SUPERUSER, BYPASSRLS, CREATEROLE,
+    REPLICATION or any membership is refused (zara S3). Reversible; local, test and ci only on
+    the way down.
+  - **Known limit, for the ADR** (zara N5): row-level security hides values, not counts. The purge
+    role can learn per-business counts of unexpired rows (for example through `EXPLAIN ANALYZE`'s
+    row estimates and timings), never a value.
+  - `vectapilot-db-provision` sets the purge role's SCRAM verifier from
+    `VECTAPILOT_PURGE_DATABASE_URL` in the same owner transaction as the app role's: 32
+    characters and `IN DATABASE` limits on deployed databases (`statement_timeout` 60 s,
+    `idle_in_transaction_session_timeout` 30 s, 2 connections [proposals]), the transport rule for
+    its URL, a password different from the app role's and the owner's (zara N3), and the URL
+    required on deployed databases [proposal]; a failure names the role it stopped at (zara N2). A deployed API refuses to start with the purge URL in its environment.
+  - The scheduled purge: `python -m vectapilot_api.retention purge [--dry-run]`, as the purge role
+    only (`SCHEDULED_PURGE_ENVIRONMENTS`: every environment, written out), businesses from the
+    corpus manifests, one business per transaction, a business whose file says
+    `m11_window_open: true` held and reported. One connection checks the role once before any
+    business (zara N4): any other role, one that can skip RLS, is a member of any role, or
+    (deployed) lacks its bounds is one refusal line. On a deployed environment the job refuses to
+    run while its environment holds the owner's or the app's URL, any letter case (zara S2). The
+    owner's `trace purge` and `staff purge-handoffs` stay local, test and ci, and with
+    `VECTAPILOT_RETENTION_CONFIG_DIR` set they read the hold the same way and refuse a held
+    business (zara Q4).
+  - **For PR 14 (the platform schedule entry, written as code there):** a scheduled job running
+    the deploy image's `python -m vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`,
+    `VECTAPILOT_PURGE_DATABASE_URL` (a secret, `ssl=verify-full`),
+    `VECTAPILOT_CORPUS_DIR=/app/data/sample` and
+    `VECTAPILOT_RETENTION_CONFIG_DIR=/app/data/retention`; never the owner's or the app's URL.
+    **Daily** (zara Q5; M9's by-hand cadence was weekly). The role's limits (60 s, 30 s, 2
+    connections) stay proposals until the first staging `--dry-run` is measured; if a backlog
+    after a long M11 hold times out, the purge needs batched deletes (not built). The API's specs
+    gain
+    `VECTAPILOT_RETENTION_CONFIG_DIR` and `VECTAPILOT_CORPUS_DIR`; the release task's spec gains
+    `VECTAPILOT_PURGE_DATABASE_URL` for provisioning.
 
 ## PR 12 — `m10/untraced-errors` (diego; noah reviews) · S–M · Track 2 · [D28 (a)]
 - Count per business the app errors that leave no trace (for example in `trace_drops`); a
@@ -1621,6 +1676,10 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   - **The Voyage key** (M3): deactivating it belongs with the global switch (how: [to verify]).
 - **Staging's life cycle** (R11, D5): start it for a demo or drill, purge its hand-offs and
   extractions after, then pause or destroy it.
+- **The scheduled purge** (PR 11, zara N7, N8): a business removed from the corpus manifests is
+  never purged by the job (its rows stay until an owner purge); an M11 window opens only once
+  the deploy carrying its `m11_window_open: true` is live, so the hold starts at that deploy, not
+  at the merge.
 - **Deploys and in-flight work** (leo m2): a turn cut by SIGTERM hands off or fails per request;
   a confirm cut before COMMIT writes nothing, one cut after COMMIT gives `outcome_unknown` and a
   retry returns the stored result (W9); an action proposed under release N may be confirmed

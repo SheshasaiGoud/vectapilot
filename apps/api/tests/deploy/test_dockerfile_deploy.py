@@ -34,6 +34,7 @@ RUNTIME_COPIES: Final = [
     "data/extraction ./data/extraction",
     "data/safety ./data/safety",
     "data/widget ./data/widget",
+    "data/retention ./data/retention",
     "data/sample ./data/sample",
     "--from=web /src/apps/web/out-ui ./ui",
 ]

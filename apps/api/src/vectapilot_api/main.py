@@ -96,6 +96,7 @@ from vectapilot_api.kb.errors import install_error_handlers
 from vectapilot_api.kb.service import KbService
 from vectapilot_api.kb.store import PostgresKbStore
 from vectapilot_api.log import configure_logging
+from vectapilot_api.retention.config import load_retention
 from vectapilot_api.retrieval.search import RetrievalConfig, SearchService
 from vectapilot_api.staff.metrics import METRICS_CONCURRENCY, MetricsGate
 from vectapilot_api.surfaces import include_surface
@@ -105,7 +106,7 @@ from vectapilot_api.tools.files import load_tools_dir
 from vectapilot_api.trace.context import TraceCounts
 from vectapilot_api.trace.edges import Collaborators, traced
 from vectapilot_api.trace.middleware import TraceRoot
-from vectapilot_api.trace.rows import catalog_prices
+from vectapilot_api.trace.rows import RetentionFor, catalog_prices
 from vectapilot_api.trace.sink import install_record_sink, uninstall_record_sink
 from vectapilot_api.trace.types import TraceSink, discard
 from vectapilot_api.trace.writer import TraceStore, TraceWriter, open_trace_store
@@ -163,10 +164,12 @@ def build_action_services(
 MATCHER_SEAM_REFUSED: Final = "create_app's matcher seam is for tests only (local, test and ci)"
 
 
-def trace_sink(settings: Settings, counts: TraceCounts) -> TraceSink:
+def trace_sink(settings: Settings, counts: TraceCounts, retention: RetentionFor) -> TraceSink:
     """The sink `TraceRoot` hands each finished trace to while `trace_store` is "on" (M9 PR 1, P2):
     the writer (PR 2, D2 (a)), whose bounded queue the app's lifespan drains on its own engine
     (`trace_store_for`). Embedding cost is priced from the embeddings catalog at write time (O10).
+    Each row's retention is its business's, from `retention` (M10 PR 11): the app's one
+    `RetentionFor`, the one the metrics route reads too (`app.state.retention`).
 
     Tests replace this function to read the traces from memory (the never-record canary and the
     trace-on replays of M3's answer path), as `test_fastapi_telemetry` replaces the process-wide
@@ -174,6 +177,7 @@ def trace_sink(settings: Settings, counts: TraceCounts) -> TraceSink:
     lifespan task."""
     return TraceWriter(
         counts=counts,
+        retention=retention,
         prices=catalog_prices(load_embedding_catalog()),
         queue_size=settings.trace_queue_size,
         flush_rows=settings.trace_flush_rows,
@@ -339,6 +343,10 @@ def create_app(
     # Fail fast (M10 PR 5; D18 (a), P1, R5): explicit limits and budget, the trace store on, and
     # no owner URL in a deployed API's environment.
     settings.require_deployed_settings()
+    # Fail fast (M10 PR 11, rule 9): each business's retention from its own file, every file naming
+    # a configured business, and outside local, test and ci a file for every configured business
+    # (RetentionConfigError). One function for the trace writer and the metrics route.
+    retention = load_retention(settings)
     # Fail fast (ADR 0006): an invalid catalog, or an alias whose model has no price, stops the
     # app here, before it serves anything. The answer's alias must exist too (M2 PR 6).
     catalog = load_catalog()
@@ -818,7 +826,10 @@ def create_app(
     # `trace_store = "off"` it hands every trace to the no-op sink (P2).
     # M9 PR 2: with "on", the record sink and the writer (`trace_sink`), started by the lifespan.
     app.state.trace_counts = TraceCounts()
-    sink = trace_sink(settings, app.state.trace_counts) if tracing else discard
+    # M10 PR 11 (M9 close-out item 4): one per-business `RetentionFor`, read by the writer and by
+    # the metrics route (`staff.metrics.get_retention`).
+    app.state.retention = retention
+    sink = trace_sink(settings, app.state.trace_counts, retention) if tracing else discard
     app.state.trace_writer = sink if isinstance(sink, TraceWriter) else None
     app.add_middleware(
         TraceRoot,

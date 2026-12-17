@@ -23,6 +23,7 @@ from vectapilot_api.guards.redact import RequestScope
 from vectapilot_api.main import create_app
 from vectapilot_api.trace.context import TraceCounts
 from vectapilot_api.trace.middleware import TraceRoot
+from vectapilot_api.trace.rows import default_retention
 from vectapilot_api.trace.types import Untraced, discard
 from vectapilot_api.trace.writer import PostgresTraceStore, TraceWriter
 
@@ -85,7 +86,7 @@ def test_the_writer_stores_kb_rows_only_where_the_header_seam_exists(environment
     # seam's business, which exists in local, test and ci only (`business.HEADER_ENVIRONMENTS`).
     settings = make_settings().model_copy(update={"environment": environment})
 
-    writer = main.trace_sink(settings, TraceCounts())
+    writer = main.trace_sink(settings, TraceCounts(), default_retention)
 
     assert isinstance(writer, TraceWriter)
     assert writer._business_level is (environment in HEADER_ENVIRONMENTS)

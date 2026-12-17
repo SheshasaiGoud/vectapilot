@@ -12,7 +12,7 @@ import pytest
 from fastapi import FastAPI
 
 from tests.conftest import make_settings, no_trace_writer, trusted_proxy, without_owner_url
-from tests.tools.helpers import SANDBOX_DIR
+from tests.tools.helpers import CORPUS_DIR, REPO_ROOT, SANDBOX_DIR
 from vectapilot_api import main
 from vectapilot_api.config import Settings
 
@@ -30,6 +30,9 @@ PRODUCTION_SPEND: Final[dict[str, Any]] = {
 """M10 PR 10 (zara's S3, Q7): production with a paid provider allowed needs per-business budgets,
 and refuses a synthetic spend file; this test-only folder's files say `synthetic: false` for the
 fictional businesses the tests serve (its README)."""
+RETENTION_DIR: Final = REPO_ROOT / "data" / "retention"
+"""M10 PR 11 (rule 9): a deployed API needs the retention folder, with a file per business of the
+corpus manifests (the committed sample has both)."""
 STAGING: Final[dict[str, Any]] = {
     "environment": "staging",
     "database_url": TLS_DATABASE_URL,
@@ -37,6 +40,8 @@ STAGING: Final[dict[str, Any]] = {
     "public_origin": ORIGIN,  # a deployed environment needs one, https (M8 PR 1, M10 PR 5)
     "trace_store": "on",  # P1
     "surface": "widget",  # M10 PR 9 (D7 (a)): a deployed app names its one surface
+    "retention_config_dir": RETENTION_DIR,  # M10 PR 11: required when deployed
+    "corpus_dir": CORPUS_DIR,  # the retention files name the manifests' businesses
 }
 """Staging as D3 (a) requires it: the fakes (the test default) and no paid opt-in."""
 PRODUCTION: Final[dict[str, Any]] = {
@@ -52,6 +57,8 @@ PRODUCTION: Final[dict[str, Any]] = {
     "trace_store": "on",
     "surface": "widget",
     **PRODUCTION_SPEND,
+    "retention_config_dir": RETENTION_DIR,
+    "corpus_dir": CORPUS_DIR,
 }
 DEPLOYED: Final[dict[str, dict[str, Any]]] = {"staging": STAGING, "production": PRODUCTION}
 

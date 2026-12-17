@@ -1,0 +1,444 @@
+"""The scheduled purge without a database (M10 PR 11; D13 (a)): the closed list against migration
+0017, the checks before any DELETE, one transaction per business, the M11 hold and the targets
+from configuration. Against Postgres, under the real role: tests/canary/test_purge_role.py."""
+
+import importlib.util
+from collections.abc import AsyncIterator, Mapping
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from pathlib import Path
+from types import ModuleType, SimpleNamespace
+from typing import Any, Final, cast
+
+import pytest
+from sqlalchemy.exc import OperationalError
+from sqlalchemy.ext.asyncio import AsyncConnection
+
+from tests.retention.helpers import corpus_copy, retention_copy, retention_file
+from vectapilot_api.db import PURGE_ROLE
+from vectapilot_api.extraction import purge as extraction_purge
+from vectapilot_api.retention import purge as purge_module
+from vectapilot_api.retention.config import (
+    INCOMPLETE,
+    PURGE_NEEDS_CORPUS,
+    PURGE_NEEDS_FOLDER,
+    RetentionConfigError,
+)
+from vectapilot_api.retention.purge import (
+    CASCADED,
+    NEVER_PURGED,
+    PURGE_REFUSED,
+    PURGE_ROLE_STATEMENTS,
+    PURGE_ROLE_TABLES,
+    ROLE_FACTS,
+    ROLE_REFUSED,
+    ROLE_UNREACHABLE,
+    TIMEOUTS_REFUSED,
+    BusinessResult,
+    Outcome,
+    PurgeRefused,
+    PurgeRoleRefused,
+    PurgeTarget,
+    check_role_once,
+    purge_business,
+    purge_businesses,
+    purge_targets,
+)
+from vectapilot_api.trace import purge as trace_purge
+
+pytestmark = pytest.mark.anyio
+
+API: Final = Path(__file__).resolve().parents[2]
+MIGRATION_0017: Final = API / "migrations" / "versions" / "0017_purge_role.py"
+
+
+def migration_0017() -> ModuleType:
+    spec = importlib.util.spec_from_file_location(MIGRATION_0017.stem, MIGRATION_0017)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def role_row(**changes: Any) -> SimpleNamespace:
+    return SimpleNamespace(
+        **(
+            {
+                "name": PURGE_ROLE,
+                "rolsuper": False,
+                "rolbypassrls": False,
+                "member_of_privileged": False,
+                "member_of_any": False,
+                "owns_relations": False,
+                "statement_timeout": "60s",
+                "idle_timeout": "30s",
+            }
+            | changes
+        )
+    )
+
+
+@dataclass
+class Result:
+    rowcount: int = 0
+    row: SimpleNamespace | None = None
+
+    def one_or_none(self) -> SimpleNamespace | None:
+        return self.row
+
+
+@dataclass
+class ScriptedConnection:
+    """Answers the business setting, the role facts and each DELETE with a row count."""
+
+    business: str | None
+    role: SimpleNamespace | None = field(default_factory=role_row)
+    counts: Mapping[str, int] = field(default_factory=dict)
+    fail_on: str | None = None
+    sent: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
+
+    async def scalar(self, statement: Any) -> str | None:
+        self.sent.append(("current_business", {}))
+        return self.business
+
+    async def execute(self, statement: Any, params: dict[str, Any] | None = None) -> Result:
+        if statement is ROLE_FACTS:
+            self.sent.append(("role_facts", {}))
+            return Result(row=self.role)
+        table = next(t for t, s in PURGE_ROLE_STATEMENTS if s is statement)
+        self.sent.append((table, dict(params or {})))
+        if table == self.fail_on:
+            raise OperationalError("DELETE ...", {}, Exception("boom"))
+        return Result(rowcount=self.counts.get(table, 0))
+
+
+def connection(scripted: ScriptedConnection) -> AsyncConnection:
+    return cast(AsyncConnection, scripted)
+
+
+# ── The closed list ──────────────────────────────────────────────────────────────────────────
+
+
+def test_the_closed_list_is_migration_0017s_and_reuses_the_owners_statements() -> None:
+    module = migration_0017()
+
+    assert PURGE_ROLE_TABLES == module.PURGED_TABLES
+    assert set(module.SELECT_COLUMNS) == set(module.PURGED_TABLES)
+    assert module.PURGE_ROLE == PURGE_ROLE
+    # The very statements the owner's purges send (reused, never copied).
+    assert PURGE_ROLE_STATEMENTS[:-1] == trace_purge.PURGE_STATEMENTS
+    assert PURGE_ROLE_STATEMENTS[-1] == ("extractions", extraction_purge.PURGE)
+
+
+def test_the_list_never_names_an_append_only_table_hand_offs_or_a_cascaded_one() -> None:
+    module = migration_0017()
+    granted = " ".join(module.GRANTS)
+
+    assert {"tool_audit", "owner_audit", "business_switches", "handoffs"} == NEVER_PURGED
+    assert not set(PURGE_ROLE_TABLES) & (NEVER_PURGED | set(CASCADED))
+    for table in (*NEVER_PURGED, *CASCADED):
+        assert f" {table} " not in f"{granted} ", table
+
+
+def test_every_statement_names_its_business_and_only_expired_rows() -> None:
+    for table, statement in PURGE_ROLE_STATEMENTS:
+        sql = statement.text
+        assert sql.split()[:3] == ["DELETE", "FROM", table], table
+        assert "business_id = :business_id" in sql, table
+        assert "expires_at < now()" in sql, table
+
+
+def test_the_migrations_select_grants_cover_what_each_statement_reads() -> None:
+    # A DELETE with a WHERE needs SELECT on the columns it reads: every column a statement names
+    # (`business_id`, `expires_at`, the rating's turn key) is granted, and no value column.
+    module = migration_0017()
+    for table, statement in PURGE_ROLE_STATEMENTS:
+        named = {
+            column
+            for column in ("business_id", "expires_at", "session_id", "trace_id")
+            if column in statement.text
+        }
+        assert named <= set(module.SELECT_COLUMNS[table]), table
+    assert set(module.SELECT_COLUMNS["widget_turns"]) == {
+        "business_id",
+        "session_id",
+        "trace_id",
+        "expires_at",
+    }
+
+
+# ── One business: the checks before any DELETE ───────────────────────────────────────────────
+
+
+async def test_a_business_is_purged_table_by_table_with_its_own_id() -> None:
+    counts = {table: n for n, table in enumerate(PURGE_ROLE_TABLES, start=1)}
+    scripted = ScriptedConnection("paws-and-co", counts=counts)
+
+    purged = await purge_business(connection(scripted), "paws-and-co", timeouts=True)
+
+    assert dict(purged) == counts
+    assert [name for name, _ in scripted.sent] == [
+        "current_business",
+        "role_facts",
+        *PURGE_ROLE_TABLES,
+    ]
+    assert all(params == {"business_id": "paws-and-co"} for _, params in scripted.sent[2:])
+
+
+@pytest.mark.parametrize("business", [None, "", "sunrise-clinic"])
+async def test_another_businesss_transaction_is_refused_before_anything_else(
+    business: str | None,
+) -> None:
+    scripted = ScriptedConnection(business)
+
+    with pytest.raises(PurgeRefused) as refused:
+        await purge_business(connection(scripted), "paws-and-co", timeouts=False)
+
+    assert str(refused.value) == PURGE_REFUSED
+    assert [name for name, _ in scripted.sent] == ["current_business"]
+
+
+@pytest.mark.parametrize(
+    "role",
+    [
+        None,
+        role_row(name="vectapilot"),
+        role_row(name="vectapilot_app"),
+        role_row(rolsuper=True),
+        role_row(rolbypassrls=True),
+        role_row(member_of_privileged=True),
+        role_row(owns_relations=True),
+        role_row(member_of_any=True),  # zara S3: e.g. pg_read_all_data
+    ],
+    ids=[
+        "no-role",
+        "owner",
+        "app",
+        "superuser",
+        "bypassrls",
+        "member",
+        "owner-of-tables",
+        "member-of-any-role",
+    ],
+)
+async def test_any_role_but_the_narrow_purge_role_is_refused_before_a_delete(
+    role: SimpleNamespace | None,
+) -> None:
+    scripted = ScriptedConnection("paws-and-co", role=role)
+
+    with pytest.raises(PurgeRoleRefused) as refused:
+        await purge_business(connection(scripted), "paws-and-co", timeouts=False)
+
+    assert str(refused.value) == ROLE_REFUSED
+    assert [name for name, _ in scripted.sent] == ["current_business", "role_facts"]
+
+
+@pytest.mark.parametrize(
+    "bounds", [{"statement_timeout": "0"}, {"idle_timeout": "0"}], ids=["statement", "idle"]
+)
+async def test_a_deployed_purge_needs_the_roles_provisioned_bounds(bounds: dict[str, str]) -> None:
+    unbounded = ScriptedConnection("paws-and-co", role=role_row(**bounds))
+
+    with pytest.raises(PurgeRoleRefused) as refused:
+        await purge_business(connection(unbounded), "paws-and-co", timeouts=True)
+    # Local, test and ci leave the role unbounded (`UNLIMITED_ROLE_ENVIRONMENTS`).
+    local = ScriptedConnection("paws-and-co", role=role_row(**bounds))
+    await purge_business(connection(local), "paws-and-co", timeouts=False)
+
+    assert str(refused.value) == TIMEOUTS_REFUSED
+    assert [name for name, _ in unbounded.sent] == ["current_business", "role_facts"]
+
+
+# ── Every business: one transaction each ─────────────────────────────────────────────────────
+
+
+@dataclass
+class Transactions:
+    """Per business, a scripted connection; records commits and rollbacks."""
+
+    connections: dict[str, ScriptedConnection]
+    ended: list[tuple[str, str]] = field(default_factory=list)
+
+    @asynccontextmanager
+    async def __call__(self, business_id: str) -> AsyncIterator[AsyncConnection]:
+        try:
+            yield connection(self.connections[business_id])
+        except BaseException:
+            self.ended.append((business_id, "rollback"))
+            raise
+        self.ended.append((business_id, "commit"))
+
+
+def two(**connections: ScriptedConnection) -> Transactions:
+    return Transactions(dict(connections))
+
+
+async def test_each_business_commits_alone_and_a_held_one_is_never_opened() -> None:
+    transactions = two(
+        **{
+            "paws-and-co": ScriptedConnection("paws-and-co", counts={"trace_spans": 2}),
+            "sunrise-clinic": ScriptedConnection("sunrise-clinic"),
+        }
+    )
+    targets = (PurgeTarget("paws-and-co"), PurgeTarget("sunrise-clinic", held=True))
+
+    results = await purge_businesses(transactions, targets, dry_run=False, timeouts=False)
+
+    assert [(r.business_id, r.outcome) for r in results] == [
+        ("paws-and-co", Outcome.PURGED),
+        ("sunrise-clinic", Outcome.HELD),
+    ]
+    assert results[0].counts is not None and results[0].counts["trace_spans"] == 2
+    assert results[1] == BusinessResult("sunrise-clinic", Outcome.HELD)
+    assert transactions.ended == [("paws-and-co", "commit")]
+    assert transactions.connections["sunrise-clinic"].sent == []  # an M11 window: nothing sent
+
+
+async def test_a_dry_run_sends_the_same_statements_and_rolls_each_back() -> None:
+    transactions = two(
+        **{"paws-and-co": ScriptedConnection("paws-and-co", counts={"llm_calls": 4})}
+    )
+
+    [result] = await purge_businesses(
+        transactions, (PurgeTarget("paws-and-co"),), dry_run=True, timeouts=False
+    )
+
+    assert result.outcome is Outcome.DRY_RUN
+    assert result.counts is not None and result.counts["llm_calls"] == 4
+    assert transactions.ended == [("paws-and-co", "rollback")]
+    sent = [name for name, _ in transactions.connections["paws-and-co"].sent]
+    assert sent[2:] == list(PURGE_ROLE_TABLES)
+
+
+async def test_a_failed_business_rolls_back_alone_and_names_its_error_class_only() -> None:
+    transactions = two(
+        **{
+            "paws-and-co": ScriptedConnection("paws-and-co", fail_on="widget_turns"),
+            "sunrise-clinic": ScriptedConnection("sunrise-clinic", counts={"extractions": 1}),
+        }
+    )
+    targets = (PurgeTarget("paws-and-co"), PurgeTarget("sunrise-clinic"))
+
+    failed, purged = await purge_businesses(transactions, targets, dry_run=False, timeouts=False)
+
+    assert (failed.outcome, failed.failure, failed.counts) == (
+        Outcome.FAILED,
+        "OperationalError",
+        None,
+    )
+    assert "boom" not in repr(failed)
+    assert purged.outcome is Outcome.PURGED
+    assert transactions.ended == [("paws-and-co", "rollback"), ("sunrise-clinic", "commit")]
+
+
+async def test_a_wrong_role_stops_the_whole_run() -> None:
+    transactions = two(
+        **{
+            "paws-and-co": ScriptedConnection("paws-and-co", role=role_row(rolsuper=True)),
+            "sunrise-clinic": ScriptedConnection("sunrise-clinic"),
+        }
+    )
+    targets = (PurgeTarget("paws-and-co"), PurgeTarget("sunrise-clinic"))
+
+    with pytest.raises(PurgeRoleRefused):
+        await purge_businesses(transactions, targets, dry_run=False, timeouts=False)
+
+    assert transactions.ended == [("paws-and-co", "rollback")]
+    assert transactions.connections["sunrise-clinic"].sent == []
+
+
+def test_a_failure_detail_carries_the_sqlstate_and_never_the_text() -> None:
+    error = OperationalError("DELETE ...", {}, Exception("secret row value"))
+    error.orig.sqlstate = "57014"  # type: ignore[union-attr]
+
+    assert purge_module.failure_detail(error) == "OperationalError (SQLSTATE 57014)"
+
+
+# ── The businesses from configuration, and the M11 hold ──────────────────────────────────────
+
+
+def test_the_targets_are_the_corpus_businesses_each_held_by_its_own_file(tmp_path: Path) -> None:
+    corpus = corpus_copy(tmp_path / "corpus")
+    folder = retention_copy(
+        tmp_path / "r",
+        {
+            "paws-and-co": retention_file("paws-and-co"),
+            "sunrise-clinic": retention_file("sunrise-clinic", m11_window_open=True),
+        },
+    )
+
+    assert purge_targets(corpus, folder) == (
+        PurgeTarget("paws-and-co", held=False),
+        PurgeTarget("sunrise-clinic", held=True),
+    )
+
+
+def test_a_missing_business_file_refuses_the_purge_everywhere(tmp_path: Path) -> None:
+    # zara S1: the hold fails closed. Even locally, a business without its file could be in an
+    # open M11 window nobody can see, so the purge refuses instead of purging it (flipped from
+    # PR 11's first version, which purged it with the defaults).
+    corpus = corpus_copy(tmp_path / "corpus")
+    folder = retention_copy(
+        tmp_path / "r", {"paws-and-co": retention_file("paws-and-co", m11_window_open=True)}
+    )
+
+    with pytest.raises(RetentionConfigError) as refused:
+        purge_targets(corpus, folder)
+
+    assert str(refused.value) == INCOMPLETE.format(count=1)
+
+
+def test_a_missing_folder_or_corpus_refuses_the_purge_everywhere(tmp_path: Path) -> None:
+    corpus = corpus_copy(tmp_path / "corpus")
+    folder = retention_copy(tmp_path / "r")
+
+    with pytest.raises(RetentionConfigError) as no_folder:
+        purge_targets(corpus, None)
+    with pytest.raises(RetentionConfigError) as no_corpus:
+        purge_targets(None, folder)
+
+    assert str(no_folder.value) == PURGE_NEEDS_FOLDER
+    assert str(no_corpus.value) == PURGE_NEEDS_CORPUS
+    assert len(purge_targets(corpus, folder)) == 2  # positive control: the sample is complete
+
+
+# ── One connection, one role check, before any business (zara N4) ────────────────────────────
+
+
+def connector(scripted: ScriptedConnection | BaseException) -> Any:
+    @asynccontextmanager
+    async def connect() -> AsyncIterator[AsyncConnection]:
+        if isinstance(scripted, BaseException):
+            raise scripted
+        yield connection(scripted)
+
+    return connect
+
+
+async def test_the_role_is_checked_once_on_its_own_connection() -> None:
+    scripted = ScriptedConnection("")
+
+    await check_role_once(connector(scripted), timeouts=True)
+
+    assert [name for name, _ in scripted.sent] == ["role_facts"]  # no DELETE, no business
+
+
+async def test_a_role_that_cannot_log_in_is_one_refusal_naming_its_class_only() -> None:
+    error = OperationalError("connect", {}, Exception("password for vectapilot_purge: secret"))
+    error.orig.sqlstate = "28000"  # type: ignore[union-attr]  # invalid_authorization
+
+    with pytest.raises(PurgeRoleRefused) as refused:
+        await check_role_once(connector(error), timeouts=False)
+
+    assert str(refused.value) == ROLE_UNREACHABLE.format(detail="OperationalError (SQLSTATE 28000)")
+    assert "secret" not in str(refused.value)
+    assert refused.value.__context__ is None
+
+
+async def test_a_refused_role_is_refused_by_the_one_check() -> None:
+    with pytest.raises(PurgeRoleRefused) as refused:
+        await check_role_once(
+            connector(ScriptedConnection("", role=role_row(member_of_any=True))), timeouts=False
+        )
+
+    assert str(refused.value) == ROLE_REFUSED

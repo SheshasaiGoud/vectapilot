@@ -318,8 +318,10 @@ async def test_every_table_has_forced_rls_and_the_business_policy(
             ).all()
             # M9 PR 2 (migration 0012): `llm_calls` also hides expired rows from the app role, a
             # RESTRICTIVE policy (AND-ed: it can only narrow, never open, the business policy).
+            # M10 PR 11 (migration 0017): and shows the purge role expired rows only, another.
             restrictive = {row[4] for row in policies if row[3] == "RESTRICTIVE"}
-            assert restrictive == ({"hidden_at_expiry"} if table == "llm_calls" else set()), table
+            expiring = {"hidden_at_expiry", "purge_sees_expired"}
+            assert restrictive == (expiring if table == "llm_calls" else set()), table
             permissive = [row[:3] for row in policies if row[3] == "PERMISSIVE"]
             assert len(permissive) == 1, table
             command, using, check = permissive[0]

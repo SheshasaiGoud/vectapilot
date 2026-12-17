@@ -4,8 +4,9 @@
 hand-offs, abstentions and server-side latency per kind for a fixed window ending now, read from
 the stored traces. The business comes from the staff session alone (S1); the URL holds only the
 window (S18), a closed choice, never a free `since` (sofia 2). `retention` is the business's span
-retention (`trace.rows.RetentionFor`, D4 (a)'s 14 days for every business until M10): the report
-counts traces by their root span, so a longer window would count only what is left.
+retention (`trace.rows.RetentionFor`: since M10 PR 11 the app's one function, from the business's
+retention file, D4 (a)'s 14 days without one): the report counts traces by their root span, so a
+longer window would count only what is left.
 
 **One implementation** (sofia 2, diego 3 and 4, zara 4): the rows come from PR 4's reader
 (`opsreport.reader.read_report_rows`: the app role, under RLS, one read-only snapshot, every
@@ -72,7 +73,7 @@ from vectapilot_api.opsreport.report import OpsReport, ReportContext, build_repo
 from vectapilot_api.opsreport.rows import DROP_UNITS, ReportRows, ReportWindow, RowShapeError
 from vectapilot_api.opsreport.traffic import ReportInputError
 from vectapilot_api.staff.queue import STORE_FAILED
-from vectapilot_api.trace.rows import RetentionFor, default_retention
+from vectapilot_api.trace.rows import RetentionFor
 
 logger = logging.getLogger("vectapilot_api.staff")
 
@@ -396,9 +397,11 @@ def get_metrics_reader(request: Request) -> MetricsReader:
 
 
 def get_retention(request: Request) -> RetentionFor:
-    """Each business's retention: D4 (a)'s defaults, the trace writer's own default
-    (`trace.rows.default_retention`), until M10's per-business source."""
-    return default_retention
+    """Each business's retention: the app's one `RetentionFor` (`app.state.retention`, M10 PR 11),
+    the very function the trace writer stamps rows with, from each business's retention file
+    (`retention.config`; D4 (a)'s defaults without one)."""
+    retention: RetentionFor = request.app.state.retention
+    return retention
 
 
 Clock = Callable[[], datetime]

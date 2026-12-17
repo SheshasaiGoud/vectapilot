@@ -4,9 +4,14 @@ Purges one business's expired rows as the owner (`VECTAPILOT_MIGRATION_DATABASE_
 in one transaction (`purge.purge_expired_rows`): spans, LLM and embedding calls, stored drops,
 expired turns and their ratings, then M6's extraction purge and M8's hand-off purge. On any error
 nothing changes. `--dry-run` sends the same statements and rolls back, so its counts are what a
-purge would remove. It reads no configuration folder: a business whose files were removed still has
-rows that must expire and go. **Cadence [P4]: weekly, by hand, while the stack is local.** Never
-`tool_audit`.
+purge would remove. Without a retention folder it reads no configuration: a business whose files
+were removed still has rows that must expire and go. **Cadence [P4]: weekly, by hand, while the
+stack is local.** Never `tool_audit`.
+
+**The M11 hold** (M10 PR 11, zara Q4): with `VECTAPILOT_RETENTION_CONFIG_DIR` set, the folder is
+read as the scheduled purge reads it (`retention.config.hold_refusal`: with the corpus, a file for
+every configured business) and a business in an open M11 window is refused, before any
+connection.
 
 **Refused** (exit 1, before any connection): an environment outside `local`, `test` and `ci`, or
 none (`VECTAPILOT_ENVIRONMENT` has no default here, as M6's extraction purge: this command holds
@@ -26,6 +31,7 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from pathlib import Path
 from typing import TextIO
 
 from pydantic import ValidationError
@@ -39,6 +45,7 @@ from vectapilot_api.db import (
     create_command_engine,
     parse_business_id,
 )
+from vectapilot_api.retention.config import hold_refusal
 from vectapilot_api.trace.purge import (
     EXTRACTIONS,
     HANDOFFS,
@@ -51,9 +58,12 @@ from vectapilot_api.trace.purge import (
 
 
 class TraceCliSettings(VectaPilotSettings):
-    """What the command reads besides the owner URL: the environment, required."""
+    """What the command reads besides the owner URL: the environment, required, and the folders
+    that say whether an M11 window holds the business (M10 PR 11)."""
 
     environment: Environment
+    retention_config_dir: Path | None = None
+    corpus_dir: Path | None = None
 
 
 class _DryRun(Exception):
@@ -156,6 +166,9 @@ def main(
         business_id = parse_business_id(arguments.business)
     except InvalidBusinessId:
         return refuse("--business is not a valid business id")
+    held = hold_refusal(cli_settings.retention_config_dir, cli_settings.corpus_dir, business_id)
+    if held is not None:
+        return refuse(held)
     owner = url()
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")

@@ -556,6 +556,7 @@ jobs:
             --env VECTAPILOT_EXTRACTION_CONFIG_DIR=/app/data/extraction \
             --env VECTAPILOT_GUARD_CONFIG_DIR=/app/data/safety \
             --env VECTAPILOT_WIDGET_CONFIG_DIR=/app/data/widget \
+            --env VECTAPILOT_RETENTION_CONFIG_DIR=/app/data/retention \
             --env VECTAPILOT_UI_DIR=/app/ui \
             vectapilot-deploy:ci
           UP=no

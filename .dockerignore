@@ -26,6 +26,7 @@
 !data/extraction
 !data/safety
 !data/widget
+!data/retention
 !data/sample/*/manifest.json
 
 # 3. Never in, whatever step 2 says.

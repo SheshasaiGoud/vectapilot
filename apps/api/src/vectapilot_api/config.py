@@ -72,6 +72,16 @@ OWNER_COMMAND_ENVIRONMENTS: Final = frozenset({"local", "test", "ci", "staging",
 knowledge-base commands run, each from shesha's machine with `VECTAPILOT_ENVIRONMENT=<target>`,
 bound to the database by its marker and to verified TLS by `db.require_tls`. An allowlist written
 out, so an environment added later is refused until it is listed here on purpose (R6)."""
+SCHEDULED_PURGE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci", "staging", "production"})
+"""M10 PR 11 (D13 (a)): where the scheduled purge (`python -m vectapilot_api.retention purge`)
+runs, always as the narrow `vectapilot_purge` role (migration 0017), never as the owner. An
+allowlist written out, so an environment added later is refused until it is listed here on
+purpose (R6). The owner's purges stay local, test and ci (`trace.purge.PURGE_ENVIRONMENTS`)."""
+RETENTION_DEFAULT_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
+"""M10 PR 11 (rule 9): where a business may run on D4 (a)'s retention defaults without a file of
+its own, and the API without `retention_config_dir`. An allowlist: on every other environment the
+API needs the folder, and the scheduled purge a retention file for every configured business
+(each states its own values and whether an M11 window is open)."""
 
 MIN_CANDIDATE_K: Final = 10
 """`rag_candidate_k`'s floor (M3 plan PR 4): PR 5's headroom count reads hit@10 on the fused list,
@@ -229,6 +239,20 @@ OWNER_URL_IN_API: Final = "VECTAPILOT_MIGRATION_DATABASE_URL"
 OWNER_URL_REFUSED: Final = (
     "VECTAPILOT_MIGRATION_DATABASE_URL must not be in the API's environment on a deployed"
     " environment (R5): the owner URL lives only in the release task and in owner commands"
+)
+PURGE_URL_IN_API: Final = "VECTAPILOT_PURGE_DATABASE_URL"
+PURGE_URL_REFUSED: Final = (
+    "VECTAPILOT_PURGE_DATABASE_URL must not be in the API's environment on a deployed environment"
+    " (M10 PR 11, R5's rule): the purge role's URL lives only in the scheduled purge and the"
+    " release task"
+)
+RETENTION_REQUIRED: Final = (
+    "retention_config_dir (VECTAPILOT_RETENTION_CONFIG_DIR) is required on a deployed environment"
+    " (M10 PR 11, rule 9): each business's retention comes from its own file"
+)
+RETENTION_NEEDS_CORPUS: Final = (
+    "corpus_dir (VECTAPILOT_CORPUS_DIR) is required with retention_config_dir: every retention"
+    " file must name a business of the corpus manifests"
 )
 DOTENV_DEPLOYED_REFUSED: Final = (
     "VECTAPILOT_ENVIRONMENT names a deployed environment in a .env file: deployed environments"
@@ -669,6 +693,15 @@ class Settings(VectaPilotSettings):
     surface's routes are a 404 on the other (`surfaces`). Unset mounts both, allowed only in
     `BOTH_SURFACES_ENVIRONMENTS`: a deployed `create_app` refuses it (`require_deployed_settings`).
     The probes and the build's static assets are on both."""
+    retention_config_dir: Path | None = None
+    """`VECTAPILOT_RETENTION_CONFIG_DIR` (M10 PR 11, rule 9): the folder of per-business retention
+    files (`data/retention/businesses/<business_id>.json`, read-only under compose): each
+    business's span and call retention in days and whether an M11 window is open
+    (`retention.config`). Read whole and validated at startup; every file must name a business of
+    the corpus manifests. Optional in local, test and ci (`RETENTION_DEFAULT_ENVIRONMENTS`: D4
+    (a)'s defaults for every business without a file); required on a deployed environment, where
+    every configured business needs its file (`require_deployed_settings`, `create_app`). Needs
+    `corpus_dir`."""
     widget_config_dir: Path | None = None
     """`VECTAPILOT_WIDGET_CONFIG_DIR`: the folder of per-business widget files
     (`data/widget/businesses/<business_id>.json`, read-only under compose). Optional: without it no
@@ -950,6 +983,8 @@ class Settings(VectaPilotSettings):
                 "corpus_dir (VECTAPILOT_CORPUS_DIR) is required with widget_config_dir: each"
                 " business's type and languages come from its corpus manifest"
             )
+        if self.retention_config_dir is not None and self.corpus_dir is None:
+            problems.append(RETENTION_NEEDS_CORPUS)
         if self.ui_dir is not None and self.public_origin is None:
             problems.append(UI_DIR_NEEDS_ORIGIN)
         turn = self.agent_router_timeout_seconds + self.agent_turn_timeout_seconds
@@ -1171,14 +1206,19 @@ class Settings(VectaPilotSettings):
         decide (M10 PR 5; D18 (a), P1, R5). Only `create_app` calls it: an owner command run on
         a deployed stack serves nothing, so none of these applies to it. One error per rule, fixed
         text naming settings only (R7); nothing outside `DEPLOYED_ENVIRONMENTS`, but for the
-        transport and surface rules, which have their own allowlists (below).
+        transport, surface and retention rules, which have their own allowlists (below).
 
         - D18: each of `DEPLOYED_LIMITS` set explicitly (any source but a default: in
           `model_fields_set`), even to its default's value: the platform spec decides it.
         - P1: `trace_store` is "on".
         - R5: `VECTAPILOT_MIGRATION_DATABASE_URL` is not in the process environment at all (in
           any letter case, as pydantic-settings would read it): platforms often inject a database
-          URL into every service, and only the release task and owner commands may hold it.
+          URL into every service, and only the release task and owner commands may hold it. The
+          same for `VECTAPILOT_PURGE_DATABASE_URL` (M10 PR 11): only the scheduled purge and the
+          release task hold the purge role's URL.
+        - M10 PR 11 (rule 9), outside `RETENTION_DEFAULT_ENVIRONMENTS` (its own allowlist):
+          `retention_config_dir` is set (`create_app` then requires a file for every configured
+          business, `retention.config`).
         - D16 (a), M10 PR 6: each of `DEPLOYED_SIZING` set explicitly, as D18's limits.
         - D15 (a'), M10 PR 6, outside `PLAIN_TRANSPORT_ENVIRONMENTS` (its own allowlist, so an
           environment added later needs TLS too): the database URL says `ssl=verify-full` and
@@ -1194,6 +1234,12 @@ class Settings(VectaPilotSettings):
         errors = self._transport_errors()
         if self.surface is None and self.environment not in BOTH_SURFACES_ENVIRONMENTS:
             errors.append((PydanticCustomError("surface_required", SURFACE_REQUIRED), "surface"))
+        if (
+            self.retention_config_dir is None
+            and self.environment not in RETENTION_DEFAULT_ENVIRONMENTS
+        ):
+            refused = PydanticCustomError("retention_required", RETENTION_REQUIRED)
+            errors.append((refused, "retention_config_dir"))
         if self.environment in DEPLOYED_ENVIRONMENTS:
             errors += self._deployed_errors()
         if not errors:
@@ -1221,6 +1267,10 @@ class Settings(VectaPilotSettings):
         if any(name.upper() == OWNER_URL_IN_API for name in os.environ):
             errors.append(
                 (PydanticCustomError("owner_url_in_api", OWNER_URL_REFUSED), "environment")
+            )
+        if any(name.upper() == PURGE_URL_IN_API for name in os.environ):
+            errors.append(
+                (PydanticCustomError("purge_url_in_api", PURGE_URL_REFUSED), "environment")
             )
         for problem in proxy_trust_problems(os.environ):  # M10 PR 9 (D19 (b)): `proxy`
             errors.append((PydanticCustomError("proxy_trust", problem), "environment"))
@@ -1298,10 +1348,37 @@ class MigrationSettings(VectaPilotSettings):
             connection_limit=self.app_connection_limit,
         )
 
+    # ── The purge role (M10 PR 11; D13 (a), migration 0017) ──
+    purge_database_url: Secret[PostgresDsn] | None = None
+    """`VECTAPILOT_PURGE_DATABASE_URL`: the scheduled purge's URL (`vectapilot_purge` and its
+    password). `vectapilot-db-provision` sets that password on the role (its one source, as the
+    API's URL is the app role's) and turns its login on; the scheduled purge connects with it
+    (`retention.cli`). Required to provision a deployed environment (the purges run there under
+    this role, D13 (a)); optional in local, test and ci, where the role then stays NOLOGIN."""
+    purge_statement_timeout_ms: int = Field(default=60_000, ge=1, le=600_000)
+    """`VECTAPILOT_PURGE_STATEMENT_TIMEOUT_MS` [proposal, unmeasured: 60 s, a purge deletes in
+    bulk]: the purge role's `statement_timeout` on a deployed database."""
+    purge_idle_in_transaction_timeout_ms: int = Field(default=30_000, ge=1, le=3_600_000)
+    """`VECTAPILOT_PURGE_IDLE_IN_TRANSACTION_TIMEOUT_MS` [proposal, unmeasured: 30 s, the app
+    role's]: the purge role's `idle_in_transaction_session_timeout` on a deployed database."""
+    purge_connection_limit: int = Field(default=2, ge=1, le=10)
+    """`VECTAPILOT_PURGE_CONNECTION_LIMIT` [proposal: 2]: the purge role's `CONNECTION LIMIT`. The
+    scheduled purge holds one connection at a time (one business per transaction, no pool); the
+    second is headroom for a dry run while a scheduled run is still going."""
+
+    def purge_role_limits(self) -> "AppRoleLimits":
+        """The purge role's three limits (each has a default: a fixed, small workload)."""
+        return AppRoleLimits(
+            statement_timeout_ms=self.purge_statement_timeout_ms,
+            idle_in_transaction_timeout_ms=self.purge_idle_in_transaction_timeout_ms,
+            connection_limit=self.purge_connection_limit,
+        )
+
 
 @dataclass(frozen=True)
 class AppRoleLimits:
-    """What provisioning sets on the app role outside `UNLIMITED_ROLE_ENVIRONMENTS` (D16 (a))."""
+    """What provisioning sets on the app role outside `UNLIMITED_ROLE_ENVIRONMENTS` (D16 (a)), and
+    on the purge role (M10 PR 11): one shape for both."""
 
     statement_timeout_ms: int
     idle_in_transaction_timeout_ms: int

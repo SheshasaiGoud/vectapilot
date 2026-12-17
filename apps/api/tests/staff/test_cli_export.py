@@ -17,8 +17,10 @@ import pytest
 from sqlalchemy.exc import OperationalError
 
 from tests.auth.fakes import BUSINESS
+from tests.retention.helpers import corpus_copy, retention_copy, retention_file
 from tests.staff.rows import current_decision_row, labelled_row
 from vectapilot_api.llm_cli import GitError, GitInfo
+from vectapilot_api.retention.config import HELD
 from vectapilot_api.staff.cli import (
     Command,
     ExportCandidates,
@@ -374,3 +376,30 @@ def test_a_database_error_in_the_purge_prints_its_type_and_sqlstate_only(tmp_pat
 
     assert (code, out) == (1, "")
     assert err == "staff purge-handoffs failed, nothing changed: OperationalError\n"
+
+
+def test_the_purge_of_a_held_business_is_refused_before_any_connection(tmp_path: Path) -> None:
+    # M10 PR 11 (zara Q4): with a retention folder set, an open M11 window holds the purge.
+    corpus = corpus_copy(tmp_path / "corpus")
+    held = retention_copy(
+        tmp_path / "held",
+        {
+            "paws-and-co": retention_file("paws-and-co", m11_window_open=True),
+            "sunrise-clinic": retention_file("sunrise-clinic"),
+        },
+    )
+
+    code, out, err, recorder = run(
+        *PURGE, root=tmp_path, retention_config_dir=held, corpus_dir=corpus
+    )
+    open_code, _, _, opened = run(
+        *PURGE,
+        root=tmp_path,
+        recorder=Recorder(0),
+        retention_config_dir=retention_copy(tmp_path / "open"),
+        corpus_dir=corpus,
+    )
+
+    assert (code, out, recorder.calls) == (1, "", [])
+    assert err == f"staff purge-handoffs refused: {HELD}\n"
+    assert (open_code, opened.calls) == (0, [(OWNER, PurgeHandoffs(BUSINESS))])

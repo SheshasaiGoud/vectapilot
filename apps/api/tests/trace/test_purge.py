@@ -13,14 +13,17 @@ import runpy
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Final
 
 import pytest
 from sqlalchemy import TextClause
 from sqlalchemy.exc import DBAPIError
 
+from tests.retention.helpers import corpus_copy, retention_copy, retention_file
 from vectapilot_api.db import create_command_engine
 from vectapilot_api.extraction import purge as extraction_purge
+from vectapilot_api.retention.config import HELD, INCOMPLETE
 from vectapilot_api.staff import purge as handoff_purge
 from vectapilot_api.trace import cli, purge
 from vectapilot_api.trace.cli import TraceCliSettings, main, report
@@ -359,3 +362,52 @@ def test_python_m_runs_the_command(monkeypatch: pytest.MonkeyPatch) -> None:
         runpy.run_module("vectapilot_api.trace", run_name="__main__")
     assert exited.value.code == 2  # `--business` is required
     assert purge.PURGE_REFUSED == PURGE_REFUSED
+
+
+# ── M10 PR 11 (zara Q4): the M11 hold, when a retention folder is set ────────────────────────
+
+
+def run_with_folder(folder: Path | None, corpus: Path | None) -> tuple[int, str, str, Recorder]:
+    recorder = Recorder()
+    out, err = io.StringIO(), io.StringIO()
+    values = {"environment": "local", "retention_config_dir": folder, "corpus_dir": corpus}
+
+    code = main(
+        ["purge", "--business", BUSINESS],
+        settings=lambda: TraceCliSettings.model_validate(values),
+        url=lambda: OWNER,
+        purge=recorder,
+        out=out,
+        err=err,
+    )
+    return code, out.getvalue(), err.getvalue(), recorder
+
+
+def test_a_held_business_is_refused_before_any_connection(tmp_path: Path) -> None:
+    corpus = corpus_copy(tmp_path / "corpus")
+    held = retention_copy(
+        tmp_path / "held",
+        {
+            "paws-and-co": retention_file("paws-and-co", m11_window_open=True),
+            "sunrise-clinic": retention_file("sunrise-clinic"),
+        },
+    )
+
+    code, out, err, recorder = run_with_folder(held, corpus)
+    open_code, _, _, open_recorder = run_with_folder(retention_copy(tmp_path / "open"), corpus)
+    bare_code, _, _, bare_recorder = run_with_folder(None, None)  # no folder: as in M9
+
+    assert (code, out, recorder.calls) == (1, "", [])
+    assert err == f"trace purge refused: {HELD}\n"
+    assert (open_code, len(open_recorder.calls)) == (0, 1)
+    assert (bare_code, len(bare_recorder.calls)) == (0, 1)
+
+
+def test_an_incomplete_folder_refuses_the_owners_purge_too(tmp_path: Path) -> None:
+    corpus = corpus_copy(tmp_path / "corpus")
+    folder = retention_copy(tmp_path / "r", {"paws-and-co": retention_file("paws-and-co")})
+
+    code, _, err, recorder = run_with_folder(folder, corpus)
+
+    assert (code, recorder.calls) == (1, [])
+    assert err == f"trace purge refused: {INCOMPLETE.format(count=1)}\n"

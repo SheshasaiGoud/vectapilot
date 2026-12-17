@@ -291,6 +291,9 @@ def test_migration_settings_carry_d16s_proposals_and_no_connection_limit() -> No
 
 OWNER_FULL: Final = url("vectapilot", "owner-pw", "?ssl=verify-full")
 APP_TLS: Final = url("vectapilot_app", PASSWORD, "?ssl=verify-full")
+PURGE_PASSWORD: Final = "purge-canary-pw-0123456789abcdef-x"  # noqa: S105 (a test canary)
+PURGE_TLS: Final = url("vectapilot_purge", PURGE_PASSWORD, "?ssl=verify-full")
+"""M10 PR 11: a deployed provision sets the purge role's login too (test_db_provision_purge.py)."""
 
 
 @pytest.mark.parametrize(
@@ -346,14 +349,14 @@ async def test_a_local_provision_refuses_a_remote_host_before_connecting(
 
 
 @pytest.mark.parametrize(
-    ("environment", "owner", "app"),
+    ("environment", "owner", "app", "purge"),
     [
-        ("local", url("vectapilot", "owner-pw"), url("vectapilot_app", PASSWORD)),
-        ("staging", OWNER_FULL, APP_TLS),
+        ("local", url("vectapilot", "owner-pw"), url("vectapilot_app", PASSWORD), None),
+        ("staging", OWNER_FULL, APP_TLS, PURGE_TLS),
     ],
 )
 async def test_an_allowed_transport_reaches_the_provisioning_step(
-    environment: str, owner: str, app: str, monkeypatch: pytest.MonkeyPatch
+    environment: str, owner: str, app: str, purge: str | None, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     seen: list[tuple[str, AppRoleLimits | None]] = []
 
@@ -364,11 +367,12 @@ async def test_an_allowed_transport_reaches_the_provisioning_step(
         environment: str,
         *,
         limits: AppRoleLimits | None = None,
+        purge: object = None,
     ) -> None:
         seen.append((environment, limits))
 
     monkeypatch.setattr(db_provision, "provision_database", provisioned)
-    await provision(owner, app, environment, limits=LIMITS)
+    await provision(owner, app, environment, limits=LIMITS, purge_url=purge)
 
     assert seen == [(environment, LIMITS)]
 
@@ -385,7 +389,13 @@ def test_main_passes_the_limits_from_the_settings(
     seen: list[AppRoleLimits | None] = []
 
     async def provisioned(
-        owner: str, app: str, environment: str = "local", *, limits: AppRoleLimits | None = None
+        owner: str,
+        app: str,
+        environment: str = "local",
+        *,
+        limits: AppRoleLimits | None = None,
+        purge_url: str | None = None,
+        purge_limits: AppRoleLimits | None = None,
     ) -> None:
         seen.append(limits)
 

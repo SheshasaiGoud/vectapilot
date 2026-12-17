@@ -38,6 +38,7 @@ NEEDED_FOLDERS: Final = (
     "data/extraction/",
     "data/safety/",
     "data/widget/",
+    "data/retention/",
 )
 """Everything `apps/api/Dockerfile.deploy` copies from the context, and nothing else."""
 MANIFEST: Final = re.compile(r"data/sample/[^/]+/manifest\.json")
