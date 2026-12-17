@@ -2,7 +2,9 @@
 network; every refusal is exit 2 with one `deploy smoke: refused: ...` line that names rules and
 arguments, never the value given."""
 
+import functools
 from collections.abc import Callable
+from pathlib import Path, PurePosixPath
 from typing import Final
 
 import pytest
@@ -20,9 +22,23 @@ from tests.smoke.stack import (
     template,
 )
 from tests.tools.helpers import REPO_ROOT
-from vectapilot_api.config import Settings
+from vectapilot_api.config import SMOKE_ENVIRONMENTS, Settings
+from vectapilot_api.deploy.envtemplate import (
+    SESSION_LIMIT_BUSINESS,
+    SESSION_LIMIT_CLIENT,
+    committed_template,
+    parse_template,
+    template_path,
+)
+from vectapilot_api.llm_cli import GitInfo
 from vectapilot_api.smoke.cli import main
-from vectapilot_api.smoke.target import Refused, Target, paid_flags, target
+from vectapilot_api.smoke.target import (
+    ENVIRONMENTS,
+    Refused,
+    Target,
+    paid_flags,
+    target,
+)
 
 DEPLOYED_ORIGIN_RULE: Final = (
     "must be an https origin on a public DNS name (letters, digits and hyphens in two or more"
@@ -73,7 +89,6 @@ def refused(
     return capsys.readouterr().out.splitlines()
 
 
-@pytest.mark.parametrize("environment", ["staging", "production"])
 @pytest.mark.parametrize(
     ("widget", "staff", "which"),
     [
@@ -84,9 +99,10 @@ def refused(
     ids=["http", "loopback-ip", "localhost"],
 )
 def test_a_deployed_environment_needs_https_origins_off_loopback(
-    capsys: pytest.CaptureFixture[str], environment: str, widget: str, staff: str, which: str
+    capsys: pytest.CaptureFixture[str], widget: str, staff: str, which: str
 ) -> None:
-    lines = refused(argv(environment, widget, staff), capsys)
+    # Staging only: production is refused before any origin is checked (ledger N9, below).
+    lines = refused(argv("staging", widget, staff), capsys)
 
     assert lines == [f"deploy smoke: refused: {which} {DEPLOYED_ORIGIN_RULE}"]
 
@@ -327,15 +343,103 @@ def test_a_missing_or_incomplete_template_is_refused(
     assert line.startswith(f"deploy smoke: refused: {why}")
 
 
-def test_production_has_no_template_yet_so_the_smoke_refuses_it(
+# ── Where the smoke may run (ledger N9; zara S7 on the runbook draft) ──────────────────────
+
+PRODUCTION_REFUSED: Final = (
+    "deploy smoke: refused: --environment must be local, test, ci or staging: production is"
+    " refused by decision (the M10 plan's ledger N9: the smoke queues urgent hand-offs for staff"
+    " and opens session windows), with or without a committed template, until that ledger row"
+    " changes"
+)
+
+
+class Recorder:
+    """A template reader that records every environment it is asked for."""
+
+    def __init__(self, read: Templates) -> None:
+        self.read = read
+        self.asked: list[str] = []
+
+    def __call__(self, environment: str) -> bytes | None:
+        self.asked.append(environment)
+        return self.read(environment)
+
+
+def production_repo(root: Path) -> Templates:
+    """`committed_template` over a temporary repository whose HEAD holds a valid
+    `deploy/env/production.env` (never the real `deploy/env/`)."""
+    path = root / str(template_path("production"))
+    path.parent.mkdir(parents=True)
+    path.write_bytes(template(environment="production"))
+    info = GitInfo(root=root, commit="0" * 40, uncommitted_changes=False)
+
+    def head_file(base: Path, relative: PurePosixPath) -> bytes | None:
+        found = base / str(relative)
+        return found.read_bytes() if found.is_file() else None
+
+    return functools.partial(committed_template, git=lambda: info, head_file=head_file)
+
+
+def test_production_is_refused_with_no_template(capsys: pytest.CaptureFixture[str]) -> None:
+    templates = Recorder(lambda e: None)
+
+    assert refused(argv("production"), capsys, templates=templates) == [PRODUCTION_REFUSED]
+    assert templates.asked == []  # refused before any template is read
+
+
+def test_production_is_refused_even_with_a_valid_production_template(
+    capsys: pytest.CaptureFixture[str], tmp_path: Path
+) -> None:
+    templates = Recorder(production_repo(tmp_path))
+    # Not vacuous: the template is there, valid, and holds a window the smoke would accept.
+    data = templates.read("production")  # the reader itself, not the recorder
+    assert data is not None
+    values = parse_template(data, environment="production").values
+    assert (values[SESSION_LIMIT_CLIENT], values[SESSION_LIMIT_BUSINESS]) == (
+        str(CLIENT_LIMIT),
+        str(BUSINESS_LIMIT),
+    )
+
+    assert refused(argv("production"), capsys, templates=templates) == [PRODUCTION_REFUSED]
+    assert templates.asked == []
+    with pytest.raises(Refused) as direct:  # and the function itself, not only the command
+        target(
+            environment="production",
+            widget_origin=WIDGET_ORIGIN,
+            staff_origin=STAFF_ORIGIN,
+            businesses=BUSINESSES,
+            client_limit=None,
+            business_limit=None,
+            templates=templates,
+        )
+    assert f"deploy smoke: refused: {direct.value}" == PRODUCTION_REFUSED
+    assert templates.asked == []
+
+
+def test_production_is_refused_before_its_origins_are_checked(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    lines = refused(argv("production"), capsys, templates=lambda e: None)
+    lines = refused(argv("production", "http://127.0.0.1", "ftp://x"), capsys)
 
-    assert lines == [
-        "deploy smoke: refused: no committed deploy/env/production.env at HEAD: on a deployed"
-        " environment the client window comes from its template"
-    ]
+    assert lines == [PRODUCTION_REFUSED]
+
+
+def test_the_allowlist_is_written_out_and_leaves_out_production_only() -> None:
+    assert {"local", "test", "ci", "staging"} == SMOKE_ENVIRONMENTS
+    assert set(ENVIRONMENTS) - SMOKE_ENVIRONMENTS == {"production"}
+
+
+def test_staging_still_runs_from_its_template_with_the_allowlist_in_place() -> None:
+    templates = Recorder(lambda e: template(7, 70) if e == "staging" else None)
+
+    checked = staging(templates)
+
+    assert (checked.environment, checked.client_limit, checked.business_limit) == (
+        "staging",
+        7,
+        70,
+    )
+    assert templates.asked == ["staging"]
 
 
 def test_local_test_and_ci_need_both_limits_as_arguments(

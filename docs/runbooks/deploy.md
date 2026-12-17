@@ -228,11 +228,11 @@ What to know about the smoke:
 - It creates real sessions and **urgent hand-offs** on staging, one per business.
 - A re-run within 60 s fails, because the last run's client window is still open. The hourly key
   rotation can also reset a window mid-run (a false FAIL: run it again after a minute).
-- It refuses production today **only by accident**: production has no committed template yet,
-  and a deployed run needs one. That is not a rule anyone decided. An explicit allowlist of the
-  environments the smoke may run against must be in code before PR 14 writes
-  `deploy/env/production.env` (a ledger row and PR 14's refusal table in the plan;
-  [recommendation, not decided]).
+- It **refuses production by a rule in code** (the plan's ledger N9, built 2026-12-17): the
+  smoke runs only on local, test, ci and staging, and `--environment production` stops with
+  exit 2 and a fixed line naming ledger N9, before any request and whether or not
+  `deploy/env/production.env` exists. Before that change it refused production only because no
+  production template existed. Running it on production needs that ledger row changed first.
 - It needs at least two businesses, and every business must be a health business while H1 is
   pending (a non-health business hands off at `high`, not `urgent`, so the check fails).
 
@@ -1009,8 +1009,10 @@ proposal for shesha.
 7. **D35 (b) before the first real deploy** (section 1). Recommendation: the separate agent token
    comes before the first real deploy, not "later", and more deny patterns are added meanwhile.
    This blocks PR 14's merge.
-8. **An explicit smoke environment allowlist** (4.3). Recommendation: in code before PR 14 writes
-   `deploy/env/production.env`, so production stays refused by a rule, not by a missing file.
+8. **An explicit smoke environment allowlist** (4.3). **Built 2026-12-17** (ledger N9, shesha's
+   choice to build it before PR 14): production is refused by a rule in code, not by a missing
+   file. What stays open: whether the smoke should ever run on production, and in what form
+   (it queues urgent hand-offs for real staff); until shesha decides, it is refused.
 9. **Refuse `SSLKEYLOGFILE` in code** (section 3). Recommendation: `require_tls` refuses a set
    `SSLKEYLOGFILE` outside the plain environments, so a TLS key log can never record an owner
    session (a ledger row; a code change for diego).

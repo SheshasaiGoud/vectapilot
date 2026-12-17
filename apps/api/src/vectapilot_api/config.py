@@ -77,6 +77,11 @@ SCHEDULED_PURGE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci", "staging
 runs, always as the narrow `vectapilot_purge` role (migration 0017), never as the owner. An
 allowlist written out, so an environment added later is refused until it is listed here on
 purpose (R6). The owner's purges stay local, test and ci (`trace.purge.PURGE_ENVIRONMENTS`)."""
+SMOKE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci", "staging"})
+"""M10 ledger N9 (zara S7 on the runbook draft, 2026-12-17): where the deploy smoke
+(`python -m vectapilot_api.smoke run`) may run. Written out, so a new environment is refused until
+it is listed here on purpose (R6); production is left out by decision, whether or not a production
+template exists, because there the smoke would queue urgent hand-offs for real staff."""
 RETENTION_DEFAULT_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 """M10 PR 11 (rule 9): where a business may run on D4 (a)'s retention defaults without a file of
 its own, and the API without `retention_config_dir`. An allowlist: on every other environment the

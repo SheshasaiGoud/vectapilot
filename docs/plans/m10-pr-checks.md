@@ -574,7 +574,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N6 | `kb reindex` against PR 8's follow-up N2 (HEAD pinned to the deployed commit) (sofia's draft, zara's runbook review, 2026-12-17) | PR 14 [proposal for shesha] | a model change is reindex first, then deploy, so the reindex must read the new model from a template the deployed commit does not hold yet. `kb reindex` alone may read a newer `main` template, because it re-embeds stored chunks and reads no corpus file; `kb ingest` stays pinned to the deployed commit |
 | N7 | A per-business row-count command (sofia's draft; zara's runbook review, 2026-12-17) | before PR 17 (diego) [proposal for shesha] | PR 17's restore drill, D20 and a dump and restore compare row counts per business, and no command does it (the preflight counts only chunks). A small read-only owner command, business ids from configuration, counts only, to zara's requirements from that review: read-only, as the owner; business ids from the corpus manifests; one `READ ONLY` transaction per business; the canary's table list imported, never copied; counts only, plus "expired hand-offs still holding text" (so a restore's re-blank can be checked); run on both nodes and print the difference; no psql install; until then the runbook's §10.5 manual way, without a password in any URL |
 | N8 | `SSLKEYLOGFILE` refused outside the plain environments (zara S6 on the runbook draft, 2026-12-17) | a later change (diego) [proposal for shesha] | a TLS key log would let a capture of an owner session be decrypted. `db.require_tls` (and the Redis rule) refuse a set `SSLKEYLOGFILE` outside `PLAIN_TRANSPORT_ENVIRONMENTS`; until then the runbook's §3 unsets it |
-| N9 | An explicit environment allowlist for the deploy smoke (zara S7 on the runbook draft, 2026-12-17) | before PR 14 writes `deploy/env/production.env` [proposal for shesha] | the smoke refuses production today only because no production template exists; the allowlist makes it a rule, and PR 14's refusal table names it |
+| N9 | An explicit environment allowlist for the deploy smoke (zara S7 on the runbook draft, 2026-12-17) | **built 2026-12-17** (sofia, `m10/smoke-allowlist`, shesha's choice to build it before PR 14) | `smoke.target.SMOKE_ENVIRONMENTS` = local, test, ci, staging, written out: production is refused first (exit 2, fixed text naming this row), before any origin check, template read or request, with or without a `deploy/env/production.env`; tests cover no template, a valid production template in a temporary repository, and a mutant that adds production (killed). Production stays refused until this row changes; PR 14's refusal table still names it |
 | N10 | An M11 hold that does not travel with the image (zara B3 on the runbook draft, 2026-12-17) | M11 [proposal for shesha] | the scheduled purge reads `m11_window_open` from the deployed image, so a rollback to an older SHA can close an open window and the next purge deletes held rows. Until then the runbook's §4.4 check and PR 14's refusal |
 
 **Contradictions the sweep found, and how this plan resolves them (decided 2026-12-09 with the D-numbers named):**
@@ -1674,8 +1674,9 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   deploy of an older SHA) whose `data/retention/` closes an M11 window the deployed image holds
   open (`m11_window_open` true → false), unless the purge schedule is suspended first (runbook
   §4.4; ledger N10); and writing `deploy/env/production.env` before the deploy smoke has an
-  explicit environment allowlist in code (ledger N9): today the smoke refuses production only
-  because no production template exists.
+  explicit environment allowlist in code (ledger N9). **N9 built 2026-12-17:** the smoke now
+  refuses production by a rule in code (`config.SMOKE_ENVIRONMENTS`), whether or not a production
+  template exists, so this refusal holds by construction; the table keeps it as a check.
 - **Static tests on the spec and workflows:** no service component carries
   `VECTAPILOT_MIGRATION_DATABASE_URL` and none is bound to the managed database (R5); no workflow
   uses `pull_request_target`, or `workflow_run` with secrets (R1); every job of `deploy.yml` has
@@ -1749,9 +1750,14 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     (`VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE`, `..._BUSINESS_PER_MINUTE`, now on
     `envtemplate.ALLOWED_NAMES`; staging's file sets 10 and 60, the Settings defaults
     [proposal, not a measurement]), the file PR 14 renders the spec from; the two flags are then
-    only an assertion (a mismatch is refused). No template (production today) is refused; on
-    local, test and ci the flags are required. N outside 1–100 [proposal] and M not above N are
-    refused either way.
+    only an assertion (a mismatch is refused). No template is refused; on local, test and ci
+    the flags are required. N outside 1–100 [proposal] and M not above N are refused either way.
+  - **Production is refused by decision (ledger N9, built 2026-12-17):** `--environment` must be
+    one of `config.SMOKE_ENVIRONMENTS` (local, test, ci, staging, written out), checked first in
+    `target()`: exit 2 with fixed text naming ledger N9, before any origin check, template read or
+    request, with or without a committed `deploy/env/production.env`. Before this the smoke
+    refused production only because no production template existed. Staging's template reading
+    is unchanged.
   - **Checks:** both probes on both hosts; the hosts differ; each widget page's CSP
     (`default-src 'none'`, `connect-src` exactly `<widget origin>/v1/widget/`, `frame-ancestors`
     https origins only, never the staff origin compared as normalized origins (N2), every other
