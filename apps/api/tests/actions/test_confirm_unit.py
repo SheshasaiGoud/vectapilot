@@ -335,8 +335,9 @@ async def test_a_confirmed_action_is_marked_and_audited_in_one_transaction(
     reason: WriteFailure | None,
 ) -> None:
     handed = executing(monkeypatch, outcome)
-    # The lock, the mark, FINISH (one row), the audit insert; SET CONSTRAINTS passes through.
-    source = ScriptedSource(script=[[action_row()], marked(), [SimpleNamespace()], []])
+    # The lock, the tool_writes switch (no row: enabled), the mark, FINISH (one row), the audit
+    # insert; SET CONSTRAINTS passes through.
+    source = ScriptedSource(script=[[action_row()], [], marked(), [SimpleNamespace()], []])
 
     response = await confirm(source)
 
@@ -357,6 +358,112 @@ async def test_a_confirmed_action_is_marked_and_audited_in_one_transaction(
     assert source.statements[source.main_statements - 1][0] == "SET CONSTRAINTS ALL IMMEDIATE"
 
 
+# ── The tool_writes switch (M10 PR 10, D17 (a)) ──────────────────────────────────────────────
+
+
+def switch_row(value: str) -> list[Any]:
+    """`READ_TOOL_WRITES`'s row for the business."""
+    return [SimpleNamespace(business_id=BUSINESS, tool_writes=value)]
+
+
+async def test_writes_switched_off_finish_the_action_failed_with_one_audit_row_and_no_write(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    handed = executing(monkeypatch, Executed(BookOutput(booking_id="B-1", slot_id="S-09")))
+    source = ScriptedSource(
+        script=[[action_row()], switch_row("disabled"), marked(), [SimpleNamespace()], []]
+    )
+
+    response = await confirm(source)
+
+    assert handed == []  # `execute` never ran: no write statement at all
+    [read] = source.params_of("SELECT business_id, tool_writes FROM business_switches")
+    assert read["business_id"] == BUSINESS  # bound by ToolScope, inside the one transaction
+    sql = [statement for statement, _ in source.statements[: source.main_statements]]
+    lock = next(i for i, text in enumerate(sql) if "FOR UPDATE" in text)
+    switch = next(i for i, text in enumerate(sql) if "business_switches" in text)
+    mark = next(i for i, text in enumerate(sql) if "SET confirmed_at = now()" in text)
+    assert lock < switch < mark  # after the action lock, before anything is marked
+    [finish] = source.params_of("SET status = :status")
+    assert (finish["status"], finish["failure_reason"]) == ("failed", "writes_disabled")
+    [audit] = source.main_audits()
+    assert source.audits() == [audit] and len(source.transactions) == 1
+    assert (audit["outcome"], audit["kind"], audit["phase"]) == (
+        "writes_disabled",
+        "write",
+        "confirm",
+    )
+    assert response.status is ActionStatus.FAILED
+    assert response.failure_reason is WriteFailure.WRITES_DISABLED
+    assert response.message == FAILURE_MESSAGES[WriteFailure.WRITES_DISABLED]
+    assert [r["outcome"] for r in records(caplog)] == ["writes_disabled"]
+
+
+@pytest.mark.parametrize("rows", [[], switch_row("enabled")], ids=["no row", "enabled"])
+async def test_writes_switched_on_or_never_set_execute_as_before(
+    monkeypatch: pytest.MonkeyPatch, rows: list[Any]
+) -> None:
+    handed = executing(monkeypatch, Executed(BookOutput(booking_id="B-1", slot_id="S-09")))
+    source = ScriptedSource(script=[[action_row()], rows, marked(), [SimpleNamespace()], []])
+
+    response = await confirm(source)
+
+    assert len(handed) == 1 and response.status is ActionStatus.EXECUTED
+
+
+def test_the_confirms_switch_read_and_rule_are_the_switch_modules() -> None:
+    """`actions/` never imports `guards` (G13): its copy of the read and the rule, compared."""
+    from vectapilot_api.actions import confirm as confirm_module
+    from vectapilot_api.guards.switches import READ_TOOL_WRITES, is_enabled
+
+    assert str(confirm_module.READ_TOOL_WRITES) == str(READ_TOOL_WRITES)
+    for value in (None, "enabled", "disabled", "Enabled", ""):
+        rows = [] if value is None else switch_row(value)
+        scope = ToolScope(BUSINESS, "cust-001", CONFIG)
+        enabled = asyncio.run(
+            confirm_module.tool_writes_enabled(RowsConnection([rows]).connection(), scope)
+        )
+        assert enabled is is_enabled(value), value
+
+
+async def test_the_switch_is_never_cached_between_confirms(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Read inside every confirm's own transaction: one service, two confirms, two reads."""
+    executing(monkeypatch, Executed(BookOutput(booking_id="B-1", slot_id="S-09")))
+    source = ScriptedSource(
+        script=[
+            [action_row()],
+            switch_row("enabled"),
+            marked(),
+            [SimpleNamespace()],
+            [],
+        ]
+    )
+    confirms = service(source)
+    first = await confirms.confirm(BUSINESS, ACTION, request(), trace_id=TRACE)
+    source.transactions.clear()
+    source.script.extend(
+        [[action_row()], switch_row("disabled"), marked(), [SimpleNamespace()], []]
+    )
+    second = await confirms.confirm(BUSINESS, ACTION, request(), trace_id=TRACE)
+
+    assert (first.status, second.status) == (ActionStatus.EXECUTED, ActionStatus.FAILED)
+    reads = source.params_of("FROM business_switches")
+    assert len(reads) == 2
+
+
+async def test_a_switch_read_that_fails_rolls_the_attempt_back(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    source = ScriptedSource(script=[[action_row()], operational()])  # the switch read fails
+
+    with pytest.raises(ConfirmFailed):
+        await confirm(source)
+
+    assert not source.sent("SET confirmed_at = now()")
+    [audit] = source.audits()
+    assert audit["outcome"] == "rolled_back"
+
+
 def violation(constraint: str) -> IntegrityError:
     class Cause(Exception):
         def __init__(self, name: str) -> None:
@@ -372,7 +479,7 @@ async def test_a_deferred_key_that_does_not_hold_is_a_bug_never_an_unknown_outco
 ) -> None:
     executing(monkeypatch, Executed(BookOutput(booking_id="B-1", slot_id="S-09")))
     source = ScriptedSource(
-        script=[[action_row()], marked(), [SimpleNamespace()], []],
+        script=[[action_row()], [], marked(), [SimpleNamespace()], []],
         constraints_error=violation("sandbox_bookings_action_fkey"),
     )
 
@@ -408,7 +515,7 @@ def server_timeout(sqlstate: str) -> OperationalError:
 async def test_an_error_before_the_commit_that_is_no_timeout_is_a_rollback(
     error: BaseException, caplog: pytest.LogCaptureFixture
 ) -> None:
-    source = ScriptedSource(script=[[action_row()], error])  # the MARK fails
+    source = ScriptedSource(script=[[action_row()], [], error])  # the MARK fails
 
     with pytest.raises(ConfirmFailed) as caught:
         await confirm(source)
@@ -432,7 +539,7 @@ async def test_a_timeout_before_the_commit_is_an_unknown_outcome_never_not_writt
 ) -> None:
     """W9: the attempt may have waited behind another confirm of the same action that is about
     to commit; "nothing was written" would be true of this attempt only."""
-    source = ScriptedSource(script=[[action_row()], error])  # the MARK times out
+    source = ScriptedSource(script=[[action_row()], [], error])  # the MARK times out
 
     with pytest.raises(OutcomeUnknown) as caught:
         await confirm(source)
@@ -479,7 +586,7 @@ async def test_a_hung_confirm_is_ended_by_the_backstop_as_an_unknown_outcome(
 ) -> None:
     monkeypatch.setattr("vectapilot_api.actions.confirm.WRITE_TIMEOUT_S", 0.01)
 
-    source = ScriptedSource(script=[[action_row()], marked()])
+    source = ScriptedSource(script=[[action_row()], [], marked()])
 
     async def hang(*args: object, **kwargs: object) -> Any:
         await asyncio.sleep(10)
@@ -507,7 +614,7 @@ async def test_a_hung_confirm_is_ended_by_the_backstop_as_an_unknown_outcome(
 async def test_a_failed_audit_after_is_logged_by_type_and_the_answer_stands(
     after_error: BaseException, caplog: pytest.LogCaptureFixture
 ) -> None:
-    source = ScriptedSource(script=[[action_row()], OSError("x")], after_error=after_error)
+    source = ScriptedSource(script=[[action_row()], [], OSError("x")], after_error=after_error)
 
     with pytest.raises(ConfirmFailed):
         await confirm(source)
@@ -531,7 +638,7 @@ def test_the_audit_outcome_names_are_the_confirms() -> None:
 async def test_a_cancelled_confirm_is_logged_and_re_raised_never_audited(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    source = ScriptedSource(script=[[action_row()], marked()])
+    source = ScriptedSource(script=[[action_row()], [], marked()])
 
     async def cancelled(*args: object, **kwargs: object) -> Any:
         raise asyncio.CancelledError
@@ -548,7 +655,7 @@ async def test_a_cancelled_confirm_is_logged_and_re_raised_never_audited(
 async def test_a_bug_is_re_raised_and_audited_as_a_rollback(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    source = ScriptedSource(script=[[action_row()], marked()])
+    source = ScriptedSource(script=[[action_row()], [], marked()])
 
     async def bug(*args: object, **kwargs: object) -> Any:
         raise KeyError("a bug")
@@ -565,7 +672,7 @@ async def test_a_bug_is_re_raised_and_audited_as_a_rollback(
 async def test_no_record_holds_the_token(caplog: pytest.LogCaptureFixture) -> None:
     scripts: list[list[list[Any] | BaseException]] = [
         [[]],
-        [[action_row()], OSError("x")],
+        [[action_row()], [], OSError("x")],
         [[action_row(expired=True)], []],
     ]
     for script in scripts:

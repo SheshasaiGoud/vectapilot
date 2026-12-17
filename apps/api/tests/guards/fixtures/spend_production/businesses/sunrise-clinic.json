@@ -1,0 +1,6 @@
+{
+  "business_id": "sunrise-clinic",
+  "synthetic": false,
+  "review": "Test fixture only: lets the tests start production; the business is fictional.",
+  "daily_budget_usd": "0.50"
+}

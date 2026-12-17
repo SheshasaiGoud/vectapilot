@@ -42,8 +42,11 @@ recreate refuses every staff session alike: staff log in again with a new link).
 dashboard left alone still signs out. Bounded and failing closed like every call here.
 
 **Budgets** (`reserve`, `settle`, `remaining`): per business per UTC day, in integer micro-USD
-rounded up (`micro_usd`). One conditional script reserves (`RESERVE_SCRIPT`: GET, compare with the
-cap passed as ARGV, INCRBY, set the TTL if none), never INCRBY-then-check-then-DECRBY, so the day
+rounded up (`micro_usd`). M10 PR 10 (D17 (a)): each business's cap is its own
+(`LimitPolicy.budget_for`), from its spend file (`guards.spend`) when the spend folder is set;
+without the folder every business gets the one platform value, as before. One conditional
+script reserves (`RESERVE_SCRIPT`: GET, compare with the cap passed as ARGV, INCRBY, set the TTL
+if none), never INCRBY-then-check-then-DECRBY, so the day
 never goes over its cap, even under concurrent requests. A settle adjusts the key captured at
 reservation (`Reserved.key`), so a call that crosses UTC midnight settles the day it reserved on;
 a refund never takes the day below zero (`SETTLE_SCRIPT`).
@@ -132,6 +135,11 @@ class RefusalKind(StrEnum):
     """The business's day's budget cannot cover the call: a `budget` hand-off."""
     UNAVAILABLE = "unavailable"
     """Redis failed, timed out or answered unexpectedly: fail closed (G3)."""
+    OFF = "off"
+    """M10 PR 10 (D17 (a)): paid calls are off for this business: its `paid_calls` switch says
+    `disabled` (`guards.paid_calls`), or the provider answered that its spend limit is reached
+    (`guards.budget.BudgetedGateway`, `error_type` "SpendLimitReached"). A `budget` hand-off
+    with the business's guidance, decided by `paid_calls_off`."""
 
 
 class GuardRefused(Exception):
@@ -161,6 +169,16 @@ def refusal_decision(refused: GuardRefused, *, health: bool, handoff: bool = Tru
     anything else with a typed 503."""
     if refused.kind is RefusalKind.LIMIT:
         return GuardDecision(GuardAction.LIMIT, DecidedBy.LIMIT, guidance=health)
+    if refused.kind is RefusalKind.OFF:
+        # M10 PR 10: no paid call for this business, so a person takes over; the guidance is
+        # shown for every business that has one (D17 (a): "hand-off only, with the business's
+        # guidance"), at the after-the-screen priority as the budget.
+        if not handoff:
+            return GuardDecision(GuardAction.UNAVAILABLE, DecidedBy.PAID_CALLS_OFF)
+        priority = Priority.HIGH if health else Priority.NORMAL
+        return GuardDecision(
+            GuardAction.HANDOFF, DecidedBy.PAID_CALLS_OFF, priority=priority, guidance=True
+        )
     budget = refused.kind is RefusalKind.BUDGET
     if not handoff:
         code = DecidedBy.BUDGET if budget else DecidedBy.LIMITS_UNAVAILABLE
@@ -280,7 +298,14 @@ class LimitPolicy:
     `clients` (M10 PR 9, D19 (b)): the per-client window of the routes that have one (creating a
     customer session, staff login); `admit` refuses a client on any other route. `client_only`:
     the routes without a per-business window (staff login, step B3), which need a client.
-    `staff_idle_s`: the staff activity window's length (`staff_idle_timeout_seconds`)."""
+    `staff_idle_s`: the staff activity window's length (`staff_idle_timeout_seconds`).
+
+    `budgets` (M10 PR 10, D17 (a)): each business's own day's cap, from its spend file
+    (`guards.spend`). None (no spend folder): every business gets `budget_micro_usd`, as before.
+    A mapping: a business it names gets its value, any other business **0** (fail closed: a
+    business without a spend file can reserve nothing that costs anything; `create_app` refuses
+    to start when a business a guarded route serves has none). `budget_micro_usd` is then the
+    platform maximum each value was checked against."""
 
     business: Window
     customer: Window
@@ -290,10 +315,15 @@ class LimitPolicy:
     clients: Mapping[RouteSlug, Window] = field(default_factory=dict)
     client_only: frozenset[RouteSlug] = frozenset()
     staff_idle_s: int = 1_800
+    budgets: Mapping[str, int] | None = None
 
     def __post_init__(self) -> None:
         if self.budget_micro_usd < 1:
             raise ValueError("a day's budget is at least one micro-USD")
+        if self.budgets is not None:
+            if any(value < 1 for value in self.budgets.values()):
+                raise ValueError("a business's day's budget is at least one micro-USD")
+            object.__setattr__(self, "budgets", MappingProxyType(dict(self.budgets)))
         if self.staff_idle_s < 1:
             raise ValueError("the activity window is at least one second")
         if not self.client_only <= set(self.clients):
@@ -327,6 +357,12 @@ class LimitPolicy:
             found.append((client_rate_key(business_id, route, client), window))
         return found
 
+    def budget_for(self, business_id: str) -> int:
+        """`business_id`'s day's cap in micro-USD (the docstring's `budgets`)."""
+        if self.budgets is None:
+            return self.budget_micro_usd
+        return self.budgets.get(business_id, 0)
+
     def business_window(self, route: RouteSlug) -> Window:
         """The per-business window of `route`: its own when it has one, else `business`."""
         return self.routes.get(route, self.business)
@@ -336,8 +372,10 @@ class LimitPolicy:
         return self.customers.get(route, self.customer)
 
     @classmethod
-    def from_settings(cls, settings: "Settings") -> Self:
+    def from_settings(cls, settings: "Settings", budgets: Mapping[str, int] | None = None) -> Self:
+        """The policy from Settings' values; `budgets` from the spend folder (`guards.spend`)."""
         return cls(
+            budgets=budgets,
             business=Window(settings.guard_limit_business_per_minute, WINDOW_SECONDS),
             customer=Window(settings.guard_limit_customer_per_minute, WINDOW_SECONDS),
             budget_micro_usd=micro_usd(settings.guard_budget_usd_per_business_per_day),
@@ -623,7 +661,7 @@ class RedisLimiter:
         if amount_micro_usd < 0:
             raise ValueError("a reservation is at least zero")
         key = budget_key(business_id, utc_day(self._clock()))
-        args = [amount_micro_usd, self._policy.budget_micro_usd, BUDGET_TTL_SECONDS]
+        args = [amount_micro_usd, self._policy.budget_for(business_id), BUDGET_TTL_SECONDS]
 
         async def run() -> tuple[int, int]:
             return _pair(await self._reserve(keys=[key], args=args))
@@ -652,4 +690,4 @@ class RedisLimiter:
             return _int(await self._redis.get(key))
 
         spent = max(0, await self._bounded(run))  # a negative day never raises the cap
-        return max(0, self._policy.budget_micro_usd - spent)
+        return max(0, self._policy.budget_for(business_id) - spent)

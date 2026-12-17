@@ -58,8 +58,13 @@ AuditCommand = Literal[
     "staff-export-candidates",
     "staff-purge-handoffs",
     "sandbox-reset",
+    "paid-calls-enable",
+    "paid-calls-disable",
+    "tool-writes-enable",
+    "tool-writes-disable",
 ]
-"""Migration 0015's `command` CHECK, in its order (a test compares)."""
+"""Migration 0015's `command` CHECK, with migration 0016's four switch commands appended (M10 PR
+10), in its order (a test compares each migration's list)."""
 AuditOutcome = Literal["ok", "refused", "failed"]
 """Migration 0015's `outcome` CHECK, in its order."""
 CountKey = Literal[

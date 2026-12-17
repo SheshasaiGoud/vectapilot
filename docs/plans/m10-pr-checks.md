@@ -1395,6 +1395,44 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   with the business's guidance (a test only: no gateway file changes, R10).
 - **Window:** guards and configuration only, outside the gateway; may merge. Confirm on the PR
   that no gateway file changes.
+- **Built (diego, 2026-12-16, `m10/spend-controls`; zara reviewed, no blocker):** migration
+  0016 `business_switches` (the app role may only read it, under `FORCE` RLS; the owner CLI's
+  `paid-calls|tool-writes enable|disable` write it with an `owner_audit` row); the spend folder
+  `data/spend/` (`synthetic: true`, $0.50 a day per sample business, a string of dollars, never
+  a JSON number) with the × 31 sum check against `provider_monthly_limit_usd`;
+  `guards.paid_calls.SwitchedLimiter` before every budget question; `BudgetedEmbeddingRunner`
+  for the guarded searches, the agent's answer step and the router; the workspace-limit 400 as a
+  `paid_calls_off` hand-off; the `tool_writes` read inside the confirm transaction after the
+  action lock (a `writes_disabled` failure and its `tool_audit` row). No gateway file changes.
+- **Decided by shesha 2026-12-16 (zara's S4):** for a health business while `agent_router` is
+  `on`, a hand-off because paid calls are off (`paid_calls_off`) or the day's budget is spent
+  (`budget`) is **urgent**, with the guidance, as a router failure is (decided 2026-11-11): the
+  router did not run, so the message is not known to be safe. A non-health business, and every
+  business while the router is off, keep the earlier priorities (health high, others normal).
+  **Trade-off:** while a health business's paid calls are off, every one of its messages lands
+  in the urgent queue, so a real emergency can be buried in staff attention; grouping that
+  flood is ledger N5 (before M11).
+- **zara's review applied (2026-12-16), same commit:** S1 (the agent's guarded answer step is
+  pinned to `BudgetedEmbeddingRunner` on the switched limiter, its trace wrapper unwrapped); S2
+  (on `/v1/agent` and guarded `/v1/answer`, a red flag with paid calls off is still an urgent
+  `safety` hand-off with the guidance, and the switch is never read); S3 and Q7 (production
+  refuses any `synthetic: true` spend file, by count and never by id, and a deployed
+  environment that allows a paid provider refuses to start without `spend_config_dir`; staging
+  is fake and unopted by D3 (a), so only production's first paid boot in M11 meets the second
+  rule); N1 (a key named twice in a spend file refuses startup); N2 (a non-health business on
+  `/v1/answer` gets its guidance with paid calls off); N3 (why the answer guard gets the switched
+  limiter though it only admits); N4 (the owner CLI prints when each switch acts); N6 (a switch
+  row of another business fails closed as `guard_error`, never trusted); N7 (the stale
+  `api_allow_paid_llm` docstring); Q8 (the staff dashboard's words for `writes_disabled`).
+- **The `tool_writes` window (zara's N5):** the switch is read once, inside the confirm
+  transaction after the action lock. A confirm that read it as `enabled` before the owner's
+  change may still commit, within the confirm transaction's budget (`WRITE_TIMEOUT_S`, 5 s
+  [proposal]); every confirm that reads after the change writes nothing. The owner CLI says so.
+- **zara's Q1–Q6: kept as built, recorded as proposals for shesha.** PR 10's proposals: the switch
+  cache of 30 s (`paid_calls_cache_seconds`, 0–300) and its 4,096-business memory bound; no row
+  means `enabled`; the switch read once per request; an embedding's reservation as the token upper
+  bound × (retries + 1) × price, never settled down; the switch read's 2 s bound
+  (`session_lookup_timeout_seconds`); $0.50 a day per sample business. None is a measurement.
 
 ## PR 11 — `m10/retention-config` (diego; zara reviews, noah the metrics route) · M · after PR 8 · [D13]
 - One per-business `RetentionFor` on `app.state`, read by the trace writer and the metrics route
@@ -1587,6 +1625,17 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   a confirm cut before COMMIT writes nothing, one cut after COMMIT gives `outcome_unknown` and a
   retry returns the stored result (W9); an action proposed under release N may be confirmed
   under N+1 within its lifetime and is re-validated (W5), so R4 covers its arguments' shape.
+- **From zara's PR 10 review (2026-12-16):**
+  - **Voyage's billed tokens** (N9): on the first live run, compare the tokens Voyage bills
+    with the bound the budgeted embedder reserves for (`embedding_reservation_micro_usd`); a
+    bill above the bound means the reservation undercounts and must change before real traffic.
+  - **`tool_writes` at proposal time** (N10): today the switch stops the write at confirm, so a
+    customer can still be shown a card that will fail. Hiding the proposal while writes are off
+    is a UX follow-up, not a safety gap (nothing is written).
+  - **Every paid path through the budget and the switch** (N11): extraction, knowledge-base
+    ingestion and any later paid path must call the budgeted gateway or the budgeted embedder,
+    so `paid_calls` and the per-business cap stop them too; until then they stay behind
+    `api_allow_paid_llm` and the global switches.
 
 ## PR 17 — `m10/close-out` (shesha's steps; maya, sofia, noah and diego help)
 - Accounts: shesha's separate billing account (D31) with the hosting ceiling and budget alert

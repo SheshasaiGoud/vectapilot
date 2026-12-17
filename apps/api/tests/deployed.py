@@ -4,6 +4,7 @@ value is written out, never read from the constants under test."""
 
 import json
 import shutil
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, Final
 
@@ -22,6 +23,13 @@ TLS_DATABASE_URL: Final = (
 """M10 PR 6 (D15 (a')): a deployed API's database URL uses TLS (still unreachable: port 1)."""
 TLS_REDIS_URL: Final = "rediss://:not-a-real-secret@127.0.0.1:1/0"
 """M10 PR 6 (D15 (a')): rediss:// with the default user's password (still unreachable)."""
+PRODUCTION_SPEND: Final[dict[str, Any]] = {
+    "spend_config_dir": Path(__file__).parent / "guards" / "fixtures" / "spend_production",
+    "provider_monthly_limit_usd": Decimal("100.00"),
+}
+"""M10 PR 10 (zara's S3, Q7): production with a paid provider allowed needs per-business budgets,
+and refuses a synthetic spend file; this test-only folder's files say `synthetic: false` for the
+fictional businesses the tests serve (its README)."""
 STAGING: Final[dict[str, Any]] = {
     "environment": "staging",
     "database_url": TLS_DATABASE_URL,
@@ -43,6 +51,7 @@ PRODUCTION: Final[dict[str, Any]] = {
     "public_origin": ORIGIN,
     "trace_store": "on",
     "surface": "widget",
+    **PRODUCTION_SPEND,
 }
 DEPLOYED: Final[dict[str, dict[str, Any]]] = {"staging": STAGING, "production": PRODUCTION}
 

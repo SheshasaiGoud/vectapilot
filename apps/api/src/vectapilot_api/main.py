@@ -44,6 +44,7 @@ from vectapilot_api.deployed import (
     require_health_acknowledged,
     require_log_masking,
     require_matcher,
+    require_spend_controls,
     require_tools_off,
 )
 from vectapilot_api.embeddings.catalog import load_embedding_catalog
@@ -61,8 +62,10 @@ from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.guards.agent import AgentGuard, read_only_tools
 from vectapilot_api.guards.answer import AnswerGuard
 from vectapilot_api.guards.budget import (
+    BudgetedEmbeddingRunner,
     BudgetedGateway,
     RefusalAsRouterFailure,
+    RouterEmbeddingRunner,
     build_budgeted_agent_gateway,
     build_budgeted_gateway,
 )
@@ -73,11 +76,18 @@ from vectapilot_api.guards.executor import screening_profiles
 from vectapilot_api.guards.limits import GuardRefused, Limiter, LimitPolicy, RedisLimiter
 from vectapilot_api.guards.match import match_terms
 from vectapilot_api.guards.output import Matcher
+from vectapilot_api.guards.paid_calls import PaidCalls, PostgresPaidCalls, SwitchedLimiter
 from vectapilot_api.guards.redact import RequestScope
 from vectapilot_api.guards.routes import RouteLimits
 from vectapilot_api.guards.screens import GUARD_PROPAGATE
 from vectapilot_api.guards.search import ScreeningSearchService
 from vectapilot_api.guards.selftest import SelftestStatus, run_selftest
+from vectapilot_api.guards.spend import (
+    SpendBudgets,
+    load_spend_dir,
+    require_every_business,
+    require_within_limit,
+)
 from vectapilot_api.guards.store import ScreeningProposalStore
 from vectapilot_api.guards.types import RouteSlug
 from vectapilot_api.intents.fallback import IntentFallback, LLMIntentFallback
@@ -230,6 +240,7 @@ def create_app(
     extraction_provider: FakeProvider | None = None,
     limiter: Limiter | None = None,
     matcher: Matcher | None = None,
+    paid_calls: PaidCalls | None = None,
 ) -> FastAPI:
     """Build the app. A factory (not a module-level `app`) so tests can pass their own settings.
 
@@ -290,6 +301,15 @@ def create_app(
     engines refuse a database marked for another environment (`db.check_deployment_on_connect`).
     It also names its one surface (M10 PR 9, D7 (a)): `settings.surface` mounts the widget's or
     the staff's routes only (`surfaces`); unset mounts both, in local, test and ci only.
+
+    **Spend controls** (M10 PR 10, ADR 0021 D4 (a), D17 (a); built and off): with
+    `spend_config_dir` each business's day's budget is its own file's (`guards.spend`), every
+    served business needs one, and the sum x 31 must fit `provider_monthly_limit_usd`, or the app
+    stops here. Every budget question of the guarded routes (their gateways, their searches'
+    embeddings, the router's embedding) first asks the business's `paid_calls` switch
+    (`guards.paid_calls.SwitchedLimiter`): `paid_calls`, if given, replaces the database reader;
+    a test that injects `limiter` without it gets no switch (the injected limiter decides alone).
+    `app.state.limiter` stays the unswitched one (the windows make no paid call).
     """
     settings = settings or Settings()  # values come from the environment
     if matcher is not None and settings.environment not in GUARD_OFF_ENVIRONMENTS:
@@ -414,6 +434,21 @@ def create_app(
     # business, and a deployed health business with the router off needs the acknowledgement.
     require_tools_off(settings, tools, widgets)
     require_health_acknowledged(settings, served, widgets)
+    # Fail fast (M10 PR 10, D17 (a)): with a spend folder, every file valid and within the
+    # platform's maximum, every business a guarded route or a widget serves with a file, and the
+    # sum x 31 within the provider's monthly limit, or the app stops here (SpendConfigError).
+    spend: SpendBudgets | None = None
+    if settings.spend_config_dir is not None:
+        if settings.provider_monthly_limit_usd is None:  # pragma: no cover (Settings refuses it)
+            raise ValueError("provider_monthly_limit_usd is required with spend_config_dir")
+        spend = load_spend_dir(
+            settings.spend_config_dir,
+            platform_max_usd=settings.guard_budget_usd_per_business_per_day,
+        )
+        require_every_business(spend, {*served, *widgets.businesses})
+        require_within_limit(spend, settings.provider_monthly_limit_usd)
+    # Fail fast (zara's S3, Q7): a deployed paid stack needs the folder; production no synthetic.
+    require_spend_controls(settings, spend)
     # Fail fast (M8 PR 2b, D2 (a)): `ui_dir`, when set, must be a folder (UiDirError); Settings
     # requires `public_origin` with it. Its pages need not exist yet: a missing one is a 404.
     ui = None
@@ -481,9 +516,23 @@ def create_app(
             if limiter is not None
             else RedisLimiter(
                 app.state.redis,
-                LimitPolicy.from_settings(settings),
+                LimitPolicy.from_settings(
+                    settings, budgets=None if spend is None else spend.micro_usd()
+                ),
                 timeout_s=settings.guard_redis_timeout_seconds,
             )
+        )
+        # M10 PR 10 (D17 (a)): the budget's questions ask the `paid_calls` switch first.
+        switch: PaidCalls | None = paid_calls
+        if switch is None and limiter is None:
+            switch = PostgresPaidCalls(
+                database,
+                ttl_s=settings.paid_calls_cache_seconds,
+                timeout_s=settings.session_lookup_timeout_seconds,
+            )
+        app.state.paid_calls = switch
+        budget_limiter: Limiter = (
+            app.state.limiter if switch is None else SwitchedLimiter(app.state.limiter, switch)
         )
         # Embedding batches retry with the gateway's policy (ADR 0006's bounds: one retry policy
         # for every provider call); each request keeps its own timeout.
@@ -494,6 +543,12 @@ def create_app(
             policy,
             deadline_s=batch_deadline_s(policy, settings.embeddings_timeout_seconds),
         )
+        # M10 PR 10 (D17 (a)): the guarded routes' searches and the router embed through the
+        # same budget, by wrapping the runner (never an edit of `embeddings/` or `retrieval/`).
+
+        def budgeted_runner(kind: type[BudgetedEmbeddingRunner]) -> BudgetedEmbeddingRunner:
+            return kind.around(runner, limiter=budget_limiter)
+
         app.state.embedder = embedder
         app.state.kb_service = KbService(PostgresKbStore(database), runner)
         # M2 PR 6: search (H1's `vector_search` in one business transaction) and cited answers
@@ -511,13 +566,13 @@ def create_app(
         async with (
             build_gateway(settings, provider=llm_provider) as gateway,
             _agent_gateway(
-                settings, agent_provider, limiter_in_use, guarded=guarded
+                settings, agent_provider, budget_limiter, guarded=guarded
             ) as agent_gateway,
             _agent_answer_gateway(
-                settings, llm_provider, limiter_in_use, guarded=guarded
+                settings, llm_provider, budget_limiter, guarded=guarded
             ) as agent_answer_gateway,
             _answer_route_gateway(
-                settings, llm_provider, limiter_in_use, guarded=answer_guarded
+                settings, llm_provider, budget_limiter, guarded=answer_guarded
             ) as answer_route_gateway,
             build_extraction_gateway(settings, provider=extraction_fake) as extraction_gateway,
             page_reader() as extraction_reader,
@@ -535,7 +590,7 @@ def create_app(
                 app.state.guarded_answer_service = AnswerService(
                     ScreeningSearchService(
                         database,
-                        runner,
+                        budgeted_runner(BudgetedEmbeddingRunner),
                         matcher=screen_matcher,
                         retrieval=RetrievalConfig.from_settings(settings),
                     ),
@@ -544,7 +599,11 @@ def create_app(
                 )
                 app.state.answer_guard = AnswerGuard(
                     config=guards,
-                    limiter=limiter_in_use,
+                    # The switched limiter, though this guard only admits (its windows pass
+                    # straight through, no pre-check): the `paid_calls` switch is read at the
+                    # first paid step, the budgeted search embedding or the gateway's reserve
+                    # (zara's PR 10 review, N3).
+                    limiter=budget_limiter,
                     matcher=screen_matcher,
                     types=served,
                     guidance=tool_guidance,
@@ -554,7 +613,8 @@ def create_app(
             router: IntentRouter | None = None
             if router_model is not None:
                 fallback = _router_fallback(agent_gateway, guarded=guarded)
-                router = ClassifierRouter(runner, router_model, fallback)
+                router_runner = budgeted_runner(RouterEmbeddingRunner) if guarded else runner
+                router = ClassifierRouter(router_runner, router_model, fallback)
             router_artifact = None if router_model is None else router_model.artifact_sha256
             profiles = build_profiles(database, tools or {}, corpus_types or {})
             loop_limits = LoopLimits(max_steps=settings.agent_max_steps)
@@ -617,7 +677,7 @@ def create_app(
                     raise RuntimeError("guarded routes need budgeted gateways")  # pragma: no cover
                 screening = ScreeningSearchService(
                     database,
-                    runner,
+                    budgeted_runner(BudgetedEmbeddingRunner),
                     matcher=screen_matcher,
                     retrieval=RetrievalConfig.from_settings(settings),
                 )
@@ -641,8 +701,9 @@ def create_app(
                     read_only_profiles, parts, propagate=propagate
                 )
                 app.state.agent_guard = AgentGuard(
+                    router_on=settings.agent_router == "on",
                     config=guards,
-                    limiter=limiter_in_use,
+                    limiter=budget_limiter,
                     matcher=screen_matcher,
                     profiles=full_profiles,
                     gateway=agent_gateway,

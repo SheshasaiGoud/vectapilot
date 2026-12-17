@@ -63,6 +63,9 @@ class WriteFailure(StrEnum):
     BOOKING_CHANGED = "booking_changed"
     NOT_ENABLED = "not_enabled"
     INVALID_ARGUMENTS = "invalid_arguments"
+    WRITES_DISABLED = "writes_disabled"
+    """M10 PR 10 (D17 (a)): the business's `tool_writes` switch was `disabled` when the confirm
+    read it (`actions.confirm`, inside its transaction after the action lock): nothing written."""
 
 
 ERROR_MESSAGES: Final[Mapping[ToolErrorCode, str]] = {

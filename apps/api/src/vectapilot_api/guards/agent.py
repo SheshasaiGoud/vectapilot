@@ -24,7 +24,10 @@ every step scoped by the business:
 5. **Limits, then the budget pre-check** (G9): `Limiter.admit` for the business and the customer,
    then `require_budget` with `turn_precheck_micro_usd` (decided 2026-11-21, shesha; G9
    amended). A full window is a 429 with `Retry-After` (its body carries the guidance for a
-   health business); an exhausted budget a `budget` hand-off; Redis failing a `guard_error`
+   health business); an exhausted budget a `budget` hand-off; paid calls off (M10 PR 10: the
+   business's `paid_calls` switch, read by `guards.paid_calls.SwitchedLimiter` before the
+   remainder) a `budget` hand-off decided by `paid_calls_off` with the guidance, before any
+   provider call; Redis failing a `guard_error`
    hand-off (`limits.refusal_decision`; for a message step 4 never cleared, G3's
    before-the-screen priority, `AgentGuard._refused`).
 6. **Injection signals** in the message (G7): a phrase or the hidden-character rule selects the
@@ -280,7 +283,9 @@ class AgentGuard:
         check: OutputCheck = check_reply,
         mask: Masker = mask_pii,
         clock: Callable[[], float] = time.perf_counter,
+        router_on: bool = False,
     ) -> None:
+        self._router_on = router_on  # `agent_router == "on"` (M10 PR 10, shesha 2026-12-16)
         self._config = config
         self._limiter = limiter
         self._matcher = matcher
@@ -580,10 +585,24 @@ class AgentGuard:
         priority through `_failed`, as `/v1/answer` does: high for a non-health business (a
         health business's such message never gets here: step 4 hands it off). A full window and
         an exhausted budget are the limiter deciding as configured (G9), not a guard failing, so
-        the 429 and the `budget` hand-off keep `refusal_decision`'s outcome for every message."""
+        the 429 and the `budget` hand-off keep `refusal_decision`'s outcome for every message.
+
+        M10 PR 10 (D17 (a)): paid calls off (`RefusalKind.OFF`: the business's `paid_calls`
+        switch, or the provider's spend limit) is a `budget` hand-off decided by
+        `paid_calls_off`, with the business's guidance whatever its type; a spend limit's class
+        name is recorded as `error_type`.
+
+        Decided by shesha 2026-12-16 (zara's PR 10 review, S4): for a health business while M4's
+        router is on (`router_on`), a `budget` hand-off (the budget spent, or paid calls off) is
+        **urgent** with the guidance: the router did not run, so it is treated as the router's
+        own failure is (decided 2026-11-11), never as a lower priority than the safety step
+        would have given. A non-health business, and any business while the router is off (W11
+        hands a health business off before the router anyway), keep `refusal_decision`'s
+        priority. Trade-off: while paid calls are off, every message of such a business lands
+        in the urgent queue (flood grouping is ledger N5)."""
         business = turn.business
         decision = refusal_decision(refusal, health=business.health)
-        if refusal.kind is RefusalKind.UNAVAILABLE:
+        if refusal.kind in (RefusalKind.UNAVAILABLE, RefusalKind.OFF):
             turn.error_type = refusal.error_type
         turn.decide(decision.decided_by)
         if decision.action is GuardAction.LIMIT:
@@ -595,11 +614,14 @@ class AgentGuard:
             return self._failed(trace_id, turn, decision.decided_by)
         reason = (
             HandoffReason.BUDGET
-            if refusal.kind is RefusalKind.BUDGET
+            if refusal.kind in (RefusalKind.BUDGET, RefusalKind.OFF)
             else HandoffReason.GUARD_ERROR
         )
         priority = decision.priority or Priority.HIGH
-        return self._handoff(trace_id, reason, priority, decision.decided_by, turn)
+        if reason is HandoffReason.BUDGET and business.health and self._router_on:
+            priority = Priority.URGENT  # the router did not run (docstring; shesha 2026-12-16)
+        show = True if refusal.kind is RefusalKind.OFF else None
+        return self._handoff(trace_id, reason, priority, decision.decided_by, turn, show=show)
 
     @staticmethod
     def _passed(turn: _Turn) -> GuardDecision:

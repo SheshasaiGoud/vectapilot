@@ -294,6 +294,7 @@ GuardDecidedByCode = Literal[
     "input_cap",
     "guard_error",
     "guards_not_configured",
+    "paid_calls_off",
 ]
 """`guards.types.DecidedBy`: the rule that decided a guard's action."""
 RouterDecidedByCode = Literal["safety_floor", "classifier", "llm", "classifier_kept", "fail_closed"]

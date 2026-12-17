@@ -15,7 +15,7 @@ import pytest
 from pydantic import ValidationError
 
 from tests.conftest import make_settings
-from tests.deployed import TLS_DATABASE_URL, TLS_REDIS_URL, tools_off
+from tests.deployed import PRODUCTION_SPEND, TLS_DATABASE_URL, TLS_REDIS_URL, tools_off
 from tests.guards.helpers import (
     BUSINESSES,
     CORPUS_DIR,
@@ -53,6 +53,7 @@ PRODUCTION: Final[dict[str, Any]] = {
     "public_origin": "https://api.vectapilot.example",  # production needs one (M8 PR 1)
     "trace_store": "on",  # a deployed environment needs it (M10 PR 5, P1)
     "surface": "widget",  # a deployed app names its one surface (M10 PR 9, D7 (a))
+    **PRODUCTION_SPEND,  # per-business budgets, no synthetic file (M10 PR 10, S3, Q7)
 }
 GUARD_ENV: Final = (
     "VECTAPILOT_GUARD_ROUTES",

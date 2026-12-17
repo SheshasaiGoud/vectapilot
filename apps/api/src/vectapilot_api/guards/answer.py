@@ -615,11 +615,14 @@ class AnswerGuard:
             state.error_type = refusal.error_type
             if not state.cleared:
                 return self._failed(trace_id, state, decision.decided_by)
+        if refusal.kind is RefusalKind.OFF:  # M10 PR 10: paid calls off, as `/v1/agent`'s
+            state.error_type = refusal.error_type
         reason: AnswerHandoffReason = (
-            "budget" if refusal.kind is RefusalKind.BUDGET else "guard_error"
+            "budget" if refusal.kind in (RefusalKind.BUDGET, RefusalKind.OFF) else "guard_error"
         )
         priority = decision.priority or Priority.HIGH
-        return self._handoff(trace_id, reason, priority, decision.decided_by, state)
+        show = True if refusal.kind is RefusalKind.OFF else None
+        return self._handoff(trace_id, reason, priority, decision.decided_by, state, show=show)
 
     # ── The record ───────────────────────────────────────────────────────────────────────────
 

@@ -45,6 +45,9 @@ MATCHER_REQUIRED_ENVIRONMENTS: Final = frozenset({"production"})
 TOOLS_OFF_ENVIRONMENTS: Final = frozenset({"production"})
 """D34 (a): every business's `tools.json` says `enabled_tools: []` (no tool backend exists for a
 real business); staging runs the sandbox, labelled synthetic."""
+REAL_SPEND_ENVIRONMENTS: Final = frozenset({"production"})
+"""M10 PR 10 (zara's S3): where no spend file may say `synthetic: true` (a real business's money
+is never capped by a synthetic file's number)."""
 PLAIN_TRANSPORT_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 """M10 PR 6 (D15 (a')): where a Postgres URL without TLS and a `redis://` URL are allowed (the
 local stack, the tests and CI, whose servers have no certificates), as long as the database is on
@@ -132,6 +135,13 @@ ROUTER_TIMEOUT_RULE: Final = (
 )
 """The router's rule (M5 PR 4, with M7 PR 5's Redis bound, G9; diego's PR 5 review [proposal]):
 the same arithmetic as `TURN_TIMEOUT_RULE` for the router's one fallback call."""
+
+SPEND_SETTINGS_PAIRED: Final = (
+    "spend_config_dir (VECTAPILOT_SPEND_CONFIG_DIR) and provider_monthly_limit_usd"
+    " (VECTAPILOT_PROVIDER_MONTHLY_LIMIT_USD) are set together or not at all: the per-business"
+    " day's budgets are checked against the provider's monthly limit at startup (M10 PR 10)"
+)
+"""M10 PR 10 (D17 (a)): the spend settings' pairing rule. Fixed text: names settings only."""
 
 GUARD_CONFIG_REFUSED: Final = (
     "guard_config_dir (VECTAPILOT_GUARD_CONFIG_DIR) is required outside local, test and ci when a"
@@ -442,9 +452,11 @@ class Settings(VectaPilotSettings):
     2026-10-23; the name stays). Until M7 adds budgets, every answer with evidence and every search
     is an uncapped paid call, so `create_app` refuses any provider in `API_PAID_PROVIDERS` but the
     fake while this is false (`require_api_paid_provider_opt_in`). M7's daily budget
-    (`guard_budget_usd_per_business_per_day`, G9) covers only the model calls of guarded routes;
-    embeddings, and `/v1/answer` and `/v1/kb/search` while `guard_answer` is off, stay
-    unbudgeted, so the opt-in stays. The measurement CLI and the eval harness never read it:
+    (`guard_budget_usd_per_business_per_day`, G9) covers the model calls of guarded routes, and
+    since M10 PR 10 their embeddings too (`guards.budget.BudgetedEmbeddingRunner`, the router's
+    included), each behind the business's `paid_calls` switch; `/v1/answer` and `/v1/kb/search`
+    while `guard_answer` is off, and every path off the guarded routes (ingestion included),
+    stay unbudgeted, so the opt-in stays. The measurement CLI and the eval harness never read it:
     their `--live` runs have their own `--max-usd` reservation cap."""
 
     # ── Embeddings (ADR 0008) ──
@@ -613,6 +625,27 @@ class Settings(VectaPilotSettings):
     """`VECTAPILOT_GUARD_REDIS_TIMEOUT_SECONDS` [proposal: 0.25 s, a safety bound, not a
     measurement]: each limiter and budget call's limit; expiry fails closed. At most
     `readiness_timeout_seconds`, and inside the agent's turn (`TURN_TIMEOUT_RULE`)."""
+    # M10 PR 10 (ADR 0021 D4 (a), D17 (a)): per-business budgets and the paid_calls switch, built
+    # and off (no setting below changes anything until it is set; nothing in M10 makes a paid call).
+    spend_config_dir: Path | None = None
+    """`VECTAPILOT_SPEND_CONFIG_DIR`: the folder of per-business day's budgets
+    (`data/spend/businesses/<business_id>.json`, read-only under compose; `guards.spend`). Without
+    it every business gets `guard_budget_usd_per_business_per_day`, as before. With it each
+    business gets its own file's value, which may not exceed that setting (now the platform's
+    maximum per business, rule 9), every business a guarded route or a widget serves must have a
+    file, and any other business reserves nothing. Needs `provider_monthly_limit_usd`."""
+    provider_monthly_limit_usd: Decimal | None = Field(
+        default=None, gt=0, le=Decimal(100_000), max_digits=12, decimal_places=2
+    )
+    """`VECTAPILOT_PROVIDER_MONTHLY_LIMIT_USD`: the provider workspace's monthly spend limit as
+    shesha set it in the provider's console, typed here by shesha (dollars and cents; read as a
+    Decimal, never a float). With `spend_config_dir`, `create_app` refuses to start unless the sum
+    of every business's day's budget x 31 is at most this (`guards.spend.require_within_limit`), so
+    the businesses' own caps reach the workspace's before a month can. Both or neither."""
+    paid_calls_cache_seconds: float = Field(default=30.0, ge=0, le=300, allow_inf_nan=False)
+    """`VECTAPILOT_PAID_CALLS_CACHE_SECONDS` [proposal: 30 s, a bound on how long an owner's
+    `paid-calls disable` takes to act, not a measurement]: how long each API process keeps a
+    business's `paid_calls` switch (`guards.paid_calls`). 0 reads it on every request."""
 
     # ── Sessions and staff access (M8 PR 1, ADR 0019; D1, D3, D4, D12 (b)) ──
     # Lifetimes are configuration (P1), never measurements; each is bounded by migration 0008's
@@ -988,6 +1021,8 @@ class Settings(VectaPilotSettings):
             )
         if self.guard_redis_timeout_seconds > self.readiness_timeout_seconds:
             problems.append("guard_redis_timeout_seconds must be <= readiness_timeout_seconds")
+        if (self.spend_config_dir is None) != (self.provider_monthly_limit_usd is None):
+            problems.append(SPEND_SETTINGS_PAIRED)
         return problems
 
     def _embedding_problems(self) -> list[str]:

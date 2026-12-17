@@ -42,6 +42,7 @@ from tests.guards.helpers import (
 )
 from tests.guards.test_agent_route import (
     ATTACKS,
+    BENIGN,
     GUIDANCE,
     PAWS,
     SUNRISE,
@@ -57,6 +58,7 @@ from vectapilot_api.answer.router import get_guarded_answer_service
 from vectapilot_api.answer.service import RAG_ANSWER, AnswerService, RagConfig
 from vectapilot_api.business import BUSINESS_HEADER
 from vectapilot_api.db import Database
+from vectapilot_api.embeddings.runner import EmbeddingRunner
 from vectapilot_api.gateway.errors import Transient
 from vectapilot_api.gateway.gateway import LLMGateway
 from vectapilot_api.gateway.providers.fake import FakeProvider, FakeReply
@@ -66,10 +68,12 @@ from vectapilot_api.guards.answer import (
     AnswerHandoffReason,
     AnswerSafetyHandoff,
 )
-from vectapilot_api.guards.budget import BudgetedGateway
-from vectapilot_api.guards.fake_limiter import FakeLimiter
+from vectapilot_api.guards.budget import BudgetedEmbeddingRunner, BudgetedGateway
+from vectapilot_api.guards.fake_limiter import FakeLimiter, LimiterCall
+from vectapilot_api.guards.limits import GuardRefused, Limiter, RefusalKind, Reserved
 from vectapilot_api.guards.locales import locales
 from vectapilot_api.guards.output import OutputCheck, OutputKind
+from vectapilot_api.guards.paid_calls import PaidCalls, SwitchedLimiter
 from vectapilot_api.guards.screens import Masker
 from vectapilot_api.guards.search import ScreeningSearchService
 from vectapilot_api.guards.selftest import screen_text
@@ -160,11 +164,15 @@ def served(
     check: OutputCheck | None = None,
     mask: Masker | None = None,
     mode: Literal["vector", "hybrid"] = "vector",
+    paid_calls: PaidCalls | None = None,
+    businesses: Sequence[str] = (SUNRISE, PAWS),
     **overrides: Any,
 ) -> Iterator[Served]:
     """The real app with `guard_answer = "on"` (module docstring). `check` and `mask` (TEST-ONLY,
     never H3 or H2) replace those of the `AnswerGuard` `create_app` builds; `matcher=None` runs
-    H1's stub (no seam). In `hybrid` mode both legs hold every hit (the text leg in reverse)."""
+    H1's stub (no seam). In `hybrid` mode both legs hold every hit (the text leg in reverse).
+    `paid_calls` (M10 PR 10) is `create_app`'s switch seam, and the guarded service's gateway
+    reserves through the same `SwitchedLimiter`; the search holds hits for `businesses`."""
     fields = {
         "guard_answer": "on",
         "corpus_dir": SAMPLE_CORPUS_DIR,
@@ -179,12 +187,14 @@ def served(
     if mode == "hybrid":
         backwards = list(reversed(hits))
         stand_in = build_hybrid_search(
-            {SUNRISE: list(hits), PAWS: list(hits)},
-            {SUNRISE: backwards, PAWS: backwards},
+            {business: list(hits) for business in businesses},
+            {business: backwards for business in businesses},
             embedder=scripted,
         )
     else:
-        stand_in = build_search({SUNRISE: list(hits), PAWS: list(hits)}, embedder=scripted)
+        stand_in = build_search(
+            {business: list(hits) for business in businesses}, embedder=scripted
+        )
     screening = ScreeningSearchService(
         stand_in.database,
         stand_in.service._runner,
@@ -196,7 +206,8 @@ def served(
     if mode == "hybrid":  # the constructor takes the vector stand-ins only (create_app: M3's own)
         built = stand_in.service
         screening._text, screening._fuse, screening._clock = built._text, built._fuse, built._clock
-    guarded = AnswerService(screening, budgeted(provider, limiter), CONFIG)
+    budget: Limiter = limiter if paid_calls is None else SwitchedLimiter(limiter, paid_calls)
+    guarded = AnswerService(screening, budgeted(provider, budget), CONFIG)
     extra: dict[str, Any] = {}
     if check is not None:
         extra["check"] = check
@@ -205,7 +216,7 @@ def served(
     with pytest.MonkeyPatch.context() as patch:
         if extra:  # the guard is built in the lifespan, inside this context
             patch.setattr(main, "AnswerGuard", functools.partial(AnswerGuard, **extra))
-        app = create_app(settings, limiter=limiter, matcher=seam)
+        app = create_app(settings, limiter=limiter, matcher=seam, paid_calls=paid_calls)
 
         def guarded_service() -> AnswerService:
             return guarded
@@ -351,6 +362,29 @@ def test_redis_down_and_a_spent_budget_hand_off_high_with_guidance(
     record = app.record()
     assert record["decided_by"] == ("guard_error" if reason == "guard_error" else "budget")
     assert record["budget_refused"] == (1 if reason == "budget" else 0)
+
+
+class PaidCallsOff(FakeLimiter):
+    """`FakeLimiter` whose reservations are refused as a disabled `paid_calls` switch refuses
+    them (`guards.paid_calls.SwitchedLimiter`, M10 PR 10): the windows still admit."""
+
+    async def reserve(self, business_id: str, amount_micro_usd: int) -> Reserved:
+        self.calls.append(LimiterCall("reserve", business_id))
+        raise GuardRefused(RefusalKind.OFF)
+
+
+@pytest.mark.parametrize("business", [SUNRISE, PAWS])
+def test_paid_calls_off_hands_off_as_budget_with_the_guidance_and_no_model_call(
+    caplog: pytest.LogCaptureFixture, business: str
+) -> None:
+    priority = "high"  # both sample businesses are health types (a clinic, a vet)
+    with served(caplog, limiter=PaidCallsOff(), steps=[cites(KEPT)]) as app:
+        body = handoff(app.ask(business, BENIGN[business]))
+
+    assert (body["reason"], body["priority"]) == ("budget", priority)
+    assert tuple(body["guidance"]) == GUIDANCE[business]
+    assert app.provider.calls == []
+    assert app.record()["decided_by"] == "paid_calls_off"
 
 
 # ── Masking, the service, the chunk screen (G6, G7) ──────────────────────────────────────────
@@ -657,7 +691,12 @@ def test_guarded_create_app_builds_a_separate_answer_service_over_the_seams(
         assert type(guarded) is AnswerService and guarded is not m3
         assert type(guarded._search) is ScreeningSearchService
         assert type(guarded._gateway) is BudgetedGateway and guarded._gateway is not m3._gateway
-        assert guarded._search._runner is m3._search._runner
+        # M10 PR 10 (D17 (a)): the guarded search embeds through the budget, with M3's embedder
+        # and spec, on the guards' limiter; M3's own runner stays the plain one.
+        runner, plain = guarded._search._runner, m3._search._runner
+        assert type(runner) is BudgetedEmbeddingRunner and type(plain) is EmbeddingRunner
+        assert (runner._embedder, runner._spec) == (plain._embedder, plain._spec)
+        assert runner._budget_limiter is state.limiter  # an injected limiter: no switch
         assert guarded.config == m3.config
         # M3's instance is untouched (G11): the plain search and gateway.
         assert type(m3._search) is SearchService and type(m3._gateway) is LLMGateway

@@ -60,6 +60,9 @@ FAILURE_MESSAGES: Final[Mapping[WriteFailure, str]] = {
     WriteFailure.INVALID_ARGUMENTS: (
         "This action no longer fits this business's settings, so nothing was done."
     ),
+    WriteFailure.WRITES_DISABLED: (
+        "This business has paused changes made through the assistant, so nothing was done."
+    ),
 }
 """One fixed sentence per outcome; no value is ever formatted into one."""
 
