@@ -23,6 +23,7 @@ reach the next checkout either.
 
 import asyncio
 import logging
+import os
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from contextlib import asynccontextmanager
 from typing import Final, get_args
@@ -41,7 +42,11 @@ from vectapilot_api.config import (
     Environment,
 )
 from vectapilot_api.gateway.types import BusinessId
-from vectapilot_api.transport import postgres_local_problem, postgres_tls_problem
+from vectapilot_api.transport import (
+    postgres_key_log_problem,
+    postgres_local_problem,
+    postgres_tls_problem,
+)
 
 logger = logging.getLogger("vectapilot_api.db")
 
@@ -294,11 +299,17 @@ def require_tls(url: str, environment: str) -> None:
     `PLAIN_TRANSPORT_ENVIRONMENTS` a host of this machine or the compose stack
     (`transport.postgres_local_problem`, zara's N3); elsewhere `ssl=verify-full` and nothing else
     in the query (`transport.postgres_tls_problem`; S1, and S3 decided by shesha 2026-12-11: the
-    API's own URL too). Raised outside any `except`, so nothing (and no URL) is chained to it."""
+    API's own URL too). Raised outside any `except`, so nothing (and no URL) is chained to it.
+
+    Ledger N8 (zara's runbook review S6, 2026-12-17): elsewhere the process's environment must
+    not hold `SSLKEYLOGFILE` either (`transport.postgres_key_log_problem`: asyncpg would write
+    every database TLS session key to it), read here at each call, so every path that connects
+    inherits it: both engine constructors, `db_provision.require_transport` (provisioning,
+    `deploy preflight`), `migrations/env.py` and `require_markers` (evalrun's entry check)."""
     if environment in PLAIN_TRANSPORT_ENVIRONMENTS:
         problem = postgres_local_problem(url)
     else:
-        problem = postgres_tls_problem(url)
+        problem = postgres_tls_problem(url) or postgres_key_log_problem(os.environ)
     if problem is not None:
         raise InsecureTransport(problem)
 

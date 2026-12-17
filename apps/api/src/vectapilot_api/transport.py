@@ -17,6 +17,13 @@ and how asyncpg connects (`host=`, `dsn=`, `direct_tls=`...). Outside the plain 
   reads the provider's CA certificate (public, not a secret) from `PGSSLROOTCERT` or
   `~/.postgresql/root.crt`, and without one refuses to connect, so the rule fails closed.
 
+Outside the plain environments the process's environment must also not hold `SSLKEYLOGFILE`
+(ledger N8, zara's runbook review S6): asyncpg 0.32.0 copies it into its verify-full context's
+`keylog_filename` (`connect_utils.py:795-799`), so every database TLS session key would be
+written to that file, and the file plus a capture decrypts the traffic. `SSL_CERT_FILE` and
+`SSL_CERT_DIR` are not refused here: asyncpg's context loads only `PGSSLROOTCERT` (or
+`~/.postgresql/root.crt`), never the default verify paths those two variables change.
+
 In the plain environments (zara's N3): the URL's host is one of `LOCAL_POSTGRES_HOSTS` (or none:
 a local socket), and the query names no `host` or `dsn`, so a shell that says `local` never opens a
 plain-text connection to a remote server; it reaches the deployment marker check only on a
@@ -32,6 +39,7 @@ certificate against the system's trust store and the host name, and no key may c
 chains to a public CA is [to verify]: if it does not, PR 14 adds a CA-file setting.
 """
 
+from collections.abc import Mapping
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
@@ -62,6 +70,14 @@ POSTGRES_LOCAL_HOST_REFUSED: Final = (
     "on local, test and ci the database URL must name a host of this machine or the compose stack"
     " (127.0.0.1, ::1, localhost or postgres), with no host or dsn in its query: a remote database"
     " needs its own VECTAPILOT_ENVIRONMENT and TLS (M10 PR 6)"
+)
+
+KEY_LOG_VARIABLE: Final = "SSLKEYLOGFILE"
+"""The variable asyncpg reads for its TLS key log (N8): this exact name, as asyncpg and OpenSSL
+read it."""
+POSTGRES_KEY_LOG_REFUSED: Final = (
+    "SSLKEYLOGFILE must not be set on this environment, empty included: asyncpg would write every"
+    " database TLS session key to that file (M10 ledger N8): unset it"
 )
 
 REDIS_TLS_REQUIRED: Final = (
@@ -95,6 +111,15 @@ def postgres_tls_problem(url: str) -> str | None:
         return POSTGRES_QUERY_REFUSED
     if query.get("ssl") != POSTGRES_VERIFIED_MODE:  # a tuple (repeated key) never equals it
         return POSTGRES_VERIFY_FULL_REQUIRED
+    return None
+
+
+def postgres_key_log_problem(environ: Mapping[str, str]) -> str | None:
+    """Why `environ` (the process's) would log the database's TLS session keys, or None (N8).
+    Present at all is refused, an empty value included: asyncpg skips an empty one today, but
+    the rule should not depend on that. The fixed text names the variable, never its value."""
+    if KEY_LOG_VARIABLE in environ:
+        return POSTGRES_KEY_LOG_REFUSED
     return None
 
 
