@@ -17,6 +17,7 @@ from vectapilot_api.db import DeploymentMismatch
 from vectapilot_api.retention import cli
 from vectapilot_api.retention.cli import PurgeJobSettings, main
 from vectapilot_api.retention.purge import (
+    COUNTED_TABLES,
     PURGE_ROLE_TABLES,
     ROLE_REFUSED,
     BusinessResult,
@@ -56,7 +57,7 @@ class Recorded:
                 else BusinessResult(
                     t.business_id,
                     Outcome.DRY_RUN if dry_run else Outcome.PURGED,
-                    dict.fromkeys(PURGE_ROLE_TABLES, 1),
+                    dict.fromkeys(COUNTED_TABLES, 1),
                 )
                 for t in targets
             )
@@ -96,7 +97,12 @@ def test_a_purge_runs_every_configured_business_as_the_purge_role(tmp_path: Path
     lines = out.splitlines()
     assert lines[0] == "retention purge (as vectapilot_purge): 2 configured business(es)"
     assert lines[1].startswith("paws-and-co: expired rows deleted: trace_spans 1, ")
-    assert lines[1].endswith(", extractions 1")
+    # E3b: the deletes, then the hand-offs whose text was blanked (never deleted).
+    assert lines[1].endswith(", extractions 1; expired hand-offs' text blanked: handoffs 1")
+    assert lines[-1] == (
+        "extractions go with their fields and review decisions; hand-offs keep every column but"
+        " their text; unexpired rows untouched; tool_audit and owner_audit never touched"
+    )
     assert "not-a-real-secret" not in out
 
 
@@ -106,6 +112,7 @@ def test_a_dry_run_says_so(tmp_path: Path) -> None:
     assert code == 0
     assert recorded.calls[0][2] is True
     assert "paws-and-co: expired rows a purge would delete: " in out
+    assert "; expired hand-offs' text a purge would blank: handoffs 1" in out
     assert out.splitlines()[-1] == "dry run: rolled back, nothing changed"
 
 
@@ -136,6 +143,8 @@ def test_a_failed_business_is_reported_with_its_class_and_exits_1(tmp_path: Path
     assert code == 1
     assert "paws-and-co: failed, rolled back: OperationalError (SQLSTATE 57014)" in out
     assert "sunrise-clinic: expired rows deleted: trace_spans 0" in out
+    # a result without a hand-off count reads 0, never a missing key
+    assert "sunrise-clinic: expired rows deleted: " in out and "blanked: handoffs 0" in out
 
 
 @pytest.mark.parametrize(

@@ -1,21 +1,28 @@
-"""The scheduled purge: each configured business's expired rows deleted under the narrow
-`vectapilot_purge` role, one business per transaction (M10 PR 11; ADR 0021 D13 (a), ADR 0020's
-retention, ADR 0017 decision 6).
+"""The scheduled purge: each configured business's expired rows deleted, and its expired hand-offs'
+text blanked, under the narrow `vectapilot_purge` role, one business per transaction (M10 PR 11
+and release blocker E3b; ADR 0021 D13 (a), ADR 0020's retention, ADR 0017 decision 6).
 
 **The closed list** (`PURGE_ROLE_STATEMENTS`, in order): the owner's trace purge statements
 (`trace.purge.PURGE_STATEMENTS`, reused, never copied: expired spans, LLM and embedding calls,
 stored drops, the ratings of expired turns and expired ratings, then expired turns), then the
 expired extractions (`extraction.purge.PURGE`), whose fields and review decisions go with them by
 `ON DELETE CASCADE` (`CASCADED`). Migration 0017 grants DELETE on exactly `PURGE_ROLE_TABLES` (a
-test compares). Never `tool_audit`, `owner_audit` or `business_switches` (`NEVER_PURGED`), and not
-`handoffs`: their purge NULLs text (an UPDATE, `staff.purge`), which this role cannot do; it stays
-the owner's `staff purge-handoffs`, local, test and ci only (an open question for shesha).
+test compares). Never `tool_audit`, `owner_audit` or `business_switches` (`NEVER_PURGED`).
+
+**Hand-offs are blanked, never deleted** (`BLANK_STATEMENTS`, E3b): last in the same transaction,
+`staff.purge.PURGE_ROLE_HANDOFFS` NULLs the text and the reply's time of the business's expired
+hand-offs and keeps every other column, the semantics of the owner's `staff purge-handoffs` (which
+stays local, test and ci). Migration 0018 grants UPDATE on exactly those columns, SELECT on the key
+and the expiry, and a restrictive policy under which the role reaches only expired rows that still
+hold text and may leave them only blank (`WITH CHECK`), so a second run changes nothing. Its count
+is reported beside the deletes (`COUNTED_TABLES`).
 
 **Three fences, each enough on its own for one thing:**
-1. the role (migration 0017): DELETE on the listed tables only, SELECT on their keys and expiry
-   only, and a restrictive policy under which only the current business's expired rows exist;
+1. the role (migrations 0017 and 0018): DELETE on the listed tables only, UPDATE on the hand-offs'
+   blanked columns only, SELECT on keys and expiry only, and restrictive policies under which only
+   the current business's expired rows exist (and a hand-off's text can only become NULL);
 2. each statement's own clauses (`business_id = :business_id AND expires_at < now()`), the same
-   statements the owner's purge sends;
+   statements the owner's purges send (the hand-off one without the text filter it cannot read);
 3. the checks here before anything is sent: the transaction is set to this business
    (`PurgeRefused`), and the connection's role is `vectapilot_purge` and cannot skip row-level
    security (`require_purge_role`: no superuser, no BYPASSRLS, a member of no role at all (zara
@@ -28,9 +35,9 @@ the owner's `staff purge-handoffs`, local, test and ci only (an open question fo
 (`deploy.preflight.manifest_businesses`), since `businesses` is FORCE RLS and the role may read no
 registry; each business's retention file (`retention.config`) says whether an M11 window is open.
 **Never across an open M11 window** (carried from M9, open question 10): a business whose file
-says `m11_window_open: true` is skipped and reported `held`, its expired rows kept (and still
-hidden from the app role) until the window closes. A business removed from configuration is no
-longer purged here: its rows wait for the owner's purge by hand.
+says `m11_window_open: true` is skipped and reported `held`, its expired rows kept and its expired
+hand-offs' text with them (all still hidden from the app role) until the window closes. A business
+removed from configuration is no longer purged here: its rows wait for the owner's purge by hand.
 
 **One transaction per business.** A failed business rolls back alone and the run goes on (its
 failure is reported, the exit code says so); a dry run sends the same statements and rolls each
@@ -52,6 +59,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from vectapilot_api.db import PURGE_ROLE, role_problems
 from vectapilot_api.extraction import purge as extraction_purge
 from vectapilot_api.retention.config import purge_files
+from vectapilot_api.staff import purge as staff_purge
 from vectapilot_api.trace import purge as trace_purge
 
 EXTRACTIONS: Final = "extractions"
@@ -65,8 +73,18 @@ PURGE_ROLE_TABLES: Final = tuple(table for table, _ in PURGE_ROLE_STATEMENTS)
 CASCADED: Final = ("extraction_fields", "extraction_reviews")
 """Deleted with their extraction by `ON DELETE CASCADE` (0007, 0011), as the table owner: the role
 holds nothing on them."""
-NEVER_PURGED: Final = frozenset({"tool_audit", "owner_audit", "business_switches", "handoffs"})
-"""Never on the list (D13 (a), ADR 0020, M10 PR 8 and PR 10; hand-offs: module docstring)."""
+HANDOFFS: Final = "handoffs"
+BLANK_STATEMENTS: Final = ((HANDOFFS, staff_purge.PURGE_ROLE_HANDOFFS),)
+"""The UPDATEs after the deletes: expired hand-offs' text blanked, never the row (module
+docstring; migration 0018)."""
+BLANKED_TABLES: Final = tuple(table for table, _ in BLANK_STATEMENTS)
+"""Never deleted from: migration 0018 grants no DELETE there."""
+ROLE_STATEMENTS: Final = (*PURGE_ROLE_STATEMENTS, *BLANK_STATEMENTS)
+"""Everything `purge_business` sends after its checks, in order."""
+COUNTED_TABLES: Final = tuple(table for table, _ in ROLE_STATEMENTS)
+"""A business's counts, one per statement: rows deleted, then hand-offs blanked."""
+NEVER_PURGED: Final = frozenset({"tool_audit", "owner_audit", "business_switches"})
+"""Never on either list (D13 (a), ADR 0020, M10 PR 8 and PR 10)."""
 
 PURGE_REFUSED: Final = "the purge runs inside business_transaction for the named business"
 ROLE_REFUSED: Final = (
@@ -153,15 +171,16 @@ async def check_role_once(
 async def purge_business(
     connection: AsyncConnection, business_id: str, *, timeouts: bool
 ) -> Mapping[str, int]:
-    """Delete `business_id`'s expired rows on `connection`, a purge-role connection inside
-    `business_transaction(engine, business_id)` (the caller commits or rolls back): how many per
-    `PURGE_ROLE_TABLES` name (extractions counted alone; their fields and decisions go with them).
-    Refuses another business's transaction and any other role before it sends a DELETE."""
+    """Delete `business_id`'s expired rows and blank its expired hand-offs' text on `connection`, a
+    purge-role connection inside `business_transaction(engine, business_id)` (the caller commits or
+    rolls back): how many per `COUNTED_TABLES` name (extractions counted alone, their fields and
+    decisions going with them; hand-offs counted as blanked). Refuses another business's
+    transaction and any other role before it sends a DELETE or an UPDATE."""
     if await connection.scalar(_CURRENT_BUSINESS) != business_id:
         raise PurgeRefused(PURGE_REFUSED)
     await require_purge_role(connection, timeouts=timeouts)
     purged: dict[str, int] = {}
-    for table, statement in PURGE_ROLE_STATEMENTS:
+    for table, statement in ROLE_STATEMENTS:
         result = await connection.execute(statement, {"business_id": business_id})
         purged[table] = int(result.rowcount)
     return purged
