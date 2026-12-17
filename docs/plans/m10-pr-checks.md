@@ -1703,6 +1703,113 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   client header can never name a new client.
 - `/readyz` queries Postgres and Redis on every hit and is public: its result is cached for a
   short time [proposal] or the route is restricted (zara m5).
+- **Built (sofia, 2026-12-17; before PR 14, which waits on shesha's settings; zara's review
+  applied the same day; proposals where marked, for shesha's review):**
+  `apps/api/src/vectapilot_api/smoke/` (`target`, `checks`, `cli`), `uv run python -m
+  vectapilot_api.smoke run --environment <env> --widget-origin https://… --staff-origin https://…
+  --business <id> --business <id> [--session-client-limit N --session-business-limit M]
+  [--summary FILE]`, PR 4's shape: exit 0 passed · 1 failed · 2 refused or cannot run; nothing
+  printed before every check (and `--summary`) finished; last line `deploy smoke: passed
+  (<environment>)` or `deploy smoke: FAILED (<n> checks)`. httpx2 only (no new package), no
+  database, Redis, model, `.env` or secret; it reads committed files from HEAD only.
+  - **Refuses** (exit 2, before any request): `local|test|ci` with a non-loopback origin; on a
+    deployed environment a non-https origin or a host that is not a public DNS name (zara S4: LDH
+    labels, two or more, no trailing dot; never an IP address in any form `ipaddress` or
+    `inet_aton` reads, never all digits, `localhost`, `*.localhost`, `*.local` or `*.internal`);
+    an origin with user info, path, query, fragment, port 0, whitespace or a backtick; fewer than
+    two distinct businesses; `--live`, `--max-usd`, `--paid`, `--allow-paid`, and a provider key
+    in the environment (release check's names). The eval harnesses are untouched and keep refusing
+    every deployed environment.
+  - **N and M from the committed template (zara S2 (i)):** on a deployed environment the client
+    and business windows come from HEAD's `deploy/env/<environment>.env`
+    (`VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE`, `..._BUSINESS_PER_MINUTE`, now on
+    `envtemplate.ALLOWED_NAMES`; staging's file sets 10 and 60, the Settings defaults
+    [proposal, not a measurement]), the file PR 14 renders the spec from; the two flags are then
+    only an assertion (a mismatch is refused). No template (production today) is refused; on
+    local, test and ci the flags are required. N outside 1–100 [proposal] and M not above N are
+    refused either way.
+  - **Checks:** both probes on both hosts; the hosts differ; each widget page's CSP
+    (`default-src 'none'`, `connect-src` exactly `<widget origin>/v1/widget/`, `frame-ancestors`
+    https origins only, never the staff origin compared as normalized origins (N2), every other
+    directive as `ui.pages.content_security_policy` writes it (N3), `nosniff`); the dashboard's
+    `default-src 'none'`, `frame-ancestors 'none'`, `connect-src 'self'`, `nosniff`,
+    `X-Frame-Options: DENY` and COOP `same-origin`; every route only the other surface mounts
+    (from `surfaces`' routers) is the router's own 404 on each host, its path filled with values
+    it would serve if mounted (B1: `{business_id}` the first business, `{page}` `login`, other ids
+    a placeholder UUID); every header route answers 400 `REFUSED_ENVIRONMENT` on a deployed widget
+    host with a valid `X-Business-Id` sent (N6; local, test and ci: 400 `UNKNOWN_BUSINESS`, no
+    header, so no database); staff API GETs 401 without a session; the client window (N + 1
+    creations for the first business, each with a different RFC 5737 `X-Forwarded-For` and
+    `do-connecting-ip`: N × 201, then a 429 `rate_limited` whose `Retry-After` is at least
+    60 − elapsed − 2 s, so the refusing window is the one this run opened, not a business window
+    other traffic filled (S2 (ii))); one red-flag message per business is an urgent hand-off with
+    guidance, queued (a turn of another kind, another reason such as `customer_asked`, no guidance
+    or no id fails); each session reads its own hand-off (200 with its id, twice), then the next
+    business's (S1: only when that hand-off read back in its own session, else "not run", a
+    failure; the one 404 `handoff_not_found` passes, a 200 is a leak, anything else (a 429, a 503)
+    is "could not probe", a failure; only answered probes are counted in `cross-business probe:
+    <k> leaks in <n> probes`, the `leaks.deploy-smoke` count, printed with "a session-scoped read
+    of another business's hand-off is refused; row-level security is shown by PR 7's preflight,
+    not here"); every session it opened is ended (204), then shown ended (one authenticated GET
+    is 401, N5), in a `finally` so a crash mid-run still ends them; `no-store` on every
+    `/v1/widget/*` and `/v1/staff/*` response; no GET at all from the CDN cache (N4: probes and
+    pages too; `CACHE_STATUS_HEADER = "cf-cache-status"` [to verify on the day], each
+    comma-separated value, with `hit`, `stale`, `updating`, `revalidated` [to verify]; RFC 9211
+    `Cache-Status` with `hit`; an `X-Cache` containing `hit`; `Age` above 0, RFC 9111).
+  - **The client window's known limits** (zara's answer 7, printed on every run): a re-run within
+    60 s fails (the last run's window is still open); the hourly HMAC key rotation can reset a
+    window mid-run (a false FAIL: run again after a minute); other traffic to the business counts
+    against its window (the `Retry-After` check refuses that pass); one process per surface is
+    assumed (with k processes a client gets k windows).
+  - **The red-flag message** is `pf_this_is_an_emergency`'s own text from HEAD's
+    `data/safety/platform.json` (a platform `emergency` phrase every business type has; G14's
+    `itself` positive; the canary's term): no red-team case or probe is opened, and no message was
+    written. **R13:** an urgent `safety` hand-off says it came from the screen. Whether M7 H1 is
+    pending is decided from HEAD (S3): one pure call of `guards.match.match_terms` on that term,
+    `NotImplementedError` meaning pending. An urgent `guard_error` passes only while it is, saying
+    the screen fails closed and a summary line that it is not red-flag recall; once H1 is written
+    it fails as "the screen failed closed". leo m1's sentence is printed on every run.
+  - **A non-health business (N7):** while H1 is pending its message hands off at priority `high`
+    with `guard_error` (`guards.agent`: urgent only for a health business), so the check fails
+    there ("not urgent"); both sample businesses are health businesses. A pilot's non-health
+    business needs H1, or a decision, before the smoke can pass for it.
+  - **Hostnames are public (N8):** the header line names both hosts and the businesses, and goes
+    into `$GITHUB_STEP_SUMMARY`; that is the platform's default hostnames, already public by
+    design, never a token or a body.
+  - **Session tokens** stay in memory (`Session`, whose `repr` hides them) and go only into
+    `Authorization` headers to the widget origin; the output names checks, route templates,
+    statuses, closed codes and business ids, never a token, body, header value or the message (a
+    test captures every token issued and searches stdout, stderr and the summary).
+  - **`/readyz` cached [proposal, the smaller option]:** each check's result (ok or not) is reused
+    for `health.READINESS_CACHE_SECONDS` = 5 s per process, one query in flight per check; a check
+    that raises or times out caches nothing. The cache is built once in `create_app` and the
+    provided wiring (`get_readiness_checks`) is `async`, so a first burst cannot race (N1); the
+    `[HAND-WRITE]` checks and endpoint are unchanged.
+  - **Thresholds:** `suites.deploy_smoke` is real (gate `smoke/cli.py`; paths the package,
+    `deploy/envtemplate.py`, `deploy/env/`, `surfaces.py`, `tests/smoke/` and
+    `data/safety/platform.json`); `leaks.deploy-smoke` stays tier 1 with no baseline.
+  - **How PR 14 calls it:** in `verify`, after cutover, from a checkout of the deployed SHA, with
+    the two apps' default hostnames and the businesses its rendered spec sets (N and M come from
+    the same committed template), and `--summary "$GITHUB_STEP_SUMMARY"`; exit 1 triggers the
+    rollback. No `make deploy-smoke`: PR 14's plan names none.
+  - **zara's answers, recommendations for shesha to decide** (not decided here):
+    - exit 2 stops and alerts, without a rollback, and is recorded as "smoke: cannot run", never
+      "verified";
+    - a production promotion needs a staging run with exit 0 on the same SHA;
+    - staging's smoke hand-offs are purged after each deploy (the owner purge,
+      `purge-handoffs`, once it runs on staging);
+    - production refuses the smoke until decided (it would queue fake urgent hand-offs for real
+      staff and spend real customers' windows);
+    - no baseline for `leaks.deploy-smoke` until a real staging run after S1;
+    - keep the 5 s `/readyz` cache.
+  - **Facts to verify on the day (zara's answer 8):** the CDN's cache-status header name and its
+    values (`cf-cache-status`?); which client-address header the platform sets and trusts
+    (`do-connecting-ip`?); the platform's proxy addresses (`FORWARDED_ALLOW_IPS`).
+  - **Tests:** `tests/smoke/` (two real one-surface apps in-process behind a simulated platform
+    edge and uvicorn's own proxy middleware, app errors answered as 500s as a real server does; a
+    pass and a fail for every check, zara's review faults included), `tests/test_readiness_cache.py`;
+    integration (`RUN_INTEGRATION=1`, shesha's run): `tests/smoke/test_smoke_redis.py`, the window
+    on the real Redis limiter (database 15).
 
 ## PR 16 — `m10/runbook` (sofia and diego; zara reviews) · S · after PR 14
 - `docs/runbooks/deploy.md` [proposal for the path]: deploy, migrate, roll back (rollback mode),

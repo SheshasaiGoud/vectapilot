@@ -1371,15 +1371,27 @@ def test_a_planned_suite_s_entry_reads_no_baseline(change: dict[str, object], wh
     assert any(why in p for p in found), found
 
 
-def test_the_deploy_smoke_probe_is_a_planned_leak_gate() -> None:
+def test_the_deploy_smoke_probe_is_a_leak_gate_with_its_suite_real_since_pr_15() -> None:
     doc = shipped()
     item = entry(doc, "leaks.deploy-smoke")
-    assert (item["metric"], item["value"], item["baseline_run"]) == (
+    assert (item["metric"], item["value"], item["baseline_run"], item["tier"]) == (
         "cross_business_leaks",
         0,
         None,
+        1,
     )
-    assert doc["suites"]["deploy_smoke"]["planned"].startswith("M10 PR 15")
+    # M10 PR 15: the smoke command is the gate, its package and tests the suite's paths.
+    assert doc["suites"]["deploy_smoke"] == {
+        "gate": "apps/api/src/vectapilot_api/smoke/cli.py",
+        "paths": [
+            "apps/api/src/vectapilot_api/deploy/envtemplate.py",
+            "apps/api/src/vectapilot_api/smoke/",
+            "apps/api/src/vectapilot_api/surfaces.py",
+            "apps/api/tests/smoke/",
+            "data/safety/platform.json",
+            "deploy/env/",
+        ],
+    }
 
 
 # m3: a new pending-reason ratchet above 0 needs a decision.
