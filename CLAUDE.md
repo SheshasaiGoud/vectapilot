@@ -157,6 +157,15 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   M10 PR 8: register a configured, `"synthetic": true` business as the owner, insert only and
   idempotent, one `owner_audit` row (`VECTAPILOT_OWNER_ACTOR` required on staging and production);
   exit 0 registered or already · 1 refused or failed · 2 bad arguments
+- `uv run python -m vectapilot_api.owner paid-calls|tool-writes enable|disable --business <id>` —
+  M10 PR 10: one business's spend switches (migration 0016) as the owner, one `owner_audit` row
+  each; `paid_calls` acts within `paid_calls_cache_seconds` per process, `tool_writes` at the next
+  confirm (one already past its read may still commit within 5 s)
+- `uv run python -m vectapilot_api.retention purge [--dry-run]` — M10 PR 11: the scheduled purge
+  as `vectapilot_purge` (migration 0017; `VECTAPILOT_PURGE_DATABASE_URL`), one business per
+  transaction from the corpus manifests; refuses without `data/retention/` and a file per business,
+  holds a business whose `m11_window_open` is true; deployed, refuses the owner's and the app's
+  URLs in its environment; daily by PR 14's schedule [proposal]
 - `uv run python -m vectapilot_api.kb ingest|reindex --business <id> [--max-usd X]` (ingest also
   `--source`, `--corpus-dir`) — M10 PR 8 knowledge-base commands as the app role under RLS, the
   embedder from HEAD's `deploy/env/<environment>.env`; on a deployed environment only files
@@ -187,6 +196,8 @@ docs/plans/          per-PR acceptance checks for the current milestone
 docs/notes/          shesha's own write-ups (e.g. M1's "what I measured")
 data/sample/          synthetic corpus: two fictional businesses, one folder per business_id
 data/sandbox/         M5 sandbox per business: tools.json (enabled tools, emergency guidance), seed.json
+data/spend/           M10 PR 10 per-business daily budgets (synthetic; production refuses synthetic files)
+data/retention/       M10 PR 11 per-business retention days and the M11 hold (`m11_window_open`)
 evals/               datasets (synthetic: gateway_smoke, support_qa = eval v0); live runs committed
                      under evals/reports/<dataset>/<version>/<run>/ (support_qa's test-run ledger:
                      evals/reports/support_qa/test-runs.jsonl); dry runs in git-ignored evals/reports/tmp/
@@ -411,11 +422,17 @@ Planned: `scripts/`.
   re-score (#116), PR 12 untraced errors (#117); 2026-12-12: PR 13 deploy image (#118); 2026-12-16: PR 7
   schema preflight (#119), PR 6 hardening (#120: `verify-full`, the API's URL too), PR 4 release
   check (#121), PR 8 owner ops (#122: `owner_audit`, migration 0015, head; `deploy/env/`), PR 9
-  split origins (#123: `VECTAPILOT_SURFACE`, staff idle timeout, per-client limiter, proxy trust).
+  split origins (#123: `VECTAPILOT_SURFACE`, staff idle timeout, per-client limiter, proxy trust);
+  2026-12-17: ADR 0021 amendment (#124), H2 `target_verdict` (#125: Claude's at shesha's request,
+  D33 (a); explain-back due), PR 10 spend controls (#126: migration 0016 `business_switches`,
+  per-business budgets, `paid_calls` and `tool_writes`; shesha 2026-12-16: a health business's
+  `paid_calls_off` or `budget` hand-off is urgent while `agent_router` is on), PR 11 retention
+  (#127: migration 0017 `vectapilot_purge`, head; per-business retention, the scheduled purge,
+  the M11 hold failing closed).
   shesha decided 2026-12-16 (ADR 0021's amendments): "no verdict" and an unreviewed leak exit
   block `pilot`; deployed KB ingest reads only HEAD's files; dashboard polls never renew the idle
-  window. Still to build: H2 `target_verdict` (Claude's at shesha's request, D33 (a)), PR 10
-  spend controls, PR 11 retention, PR 14 deploy workflow, PR 15 smoke, PR 16 runbook.
+  window. Still to build: E3b (the hand-off text purge on deployed databases, a release blocker:
+  migration 0018), PR 14 deploy workflow (waits on D35's deny rules), PR 15 smoke, PR 16 runbook.
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings
   (D35's deny rules, `main`-only GitHub Environments with reviewers, the GHCR package public,
