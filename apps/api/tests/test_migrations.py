@@ -7,7 +7,7 @@ from contextlib import asynccontextmanager
 from datetime import timedelta
 from decimal import Decimal
 from pathlib import Path
-from types import ModuleType
+from types import ModuleType, SimpleNamespace
 from typing import Final, Literal, NamedTuple, cast, get_args, get_origin
 from uuid import UUID
 
@@ -50,6 +50,10 @@ MIGRATION_0017 = VERSIONS / "0017_purge_role.py"
 """M10 PR 11: the purge role's policies name `expires_at` on the trace tables, the turns, the
 ratings and `extractions`, so a round trip through 0007, 0009 or 0012 steps down through 0017 first
 and back up through it last, as alembic would."""
+MIGRATION_0018 = VERSIONS / "0018_purge_blanks_handoff_text.py"
+"""M10 E3b: 0018's privileges and policies on `handoffs` name the purge role, so 0017's downgrade
+(which drops the role) needs 0018's first: every round trip through 0017 steps through 0018 too
+(`purge_role_steps`), and 0008's and 0009's (whose downgrades drop `handoffs`) as well."""
 
 
 def load_migration(path: Path) -> ModuleType:
@@ -70,6 +74,26 @@ def migration_0004() -> ModuleType:
 
 def migration_0017() -> ModuleType:
     return load_migration(MIGRATION_0017)
+
+
+def migration_0018() -> ModuleType:
+    return load_migration(MIGRATION_0018)
+
+
+def purge_role_steps() -> SimpleNamespace:
+    """0017 and 0018 as one step, as alembic would step through both: down 0018 then 0017, up 0017
+    then 0018 (`MIGRATION_0018`)."""
+    steps = (migration_0017(), migration_0018())
+    return SimpleNamespace(
+        DOWNGRADE=tuple(statement for step in reversed(steps) for statement in step.DOWNGRADE),
+        UPGRADE=tuple(statement for step in steps for statement in step.UPGRADE),
+    )
+
+
+def policies_added_0018() -> frozenset[tuple[str, str]]:
+    """M10 E3b: 0018's two restrictive policies on `handoffs` (0009's tests leave them out)."""
+    module = migration_0018()
+    return frozenset((module.TABLE, policy) for policy in (module.BLANK_POLICY, module.SEE_POLICY))
 
 
 def policies_added_0017() -> frozenset[tuple[str, str]]:
@@ -639,8 +663,8 @@ async def test_migration_0006_downgrades_and_upgrades_to_the_same_schema() -> No
     # database at head is exactly this file (grants and policies included). M9 PR 2: 0012 indexes
     # `tool_audit` and `pending_actions` by confirm trace id (PR 4's report), so it goes first and
     # comes back last, as alembic would step down and up through both. M10 PR 11: so does 0017
-    # (its policies name 0012's expiry columns).
-    module, latest, purge = migration_0006(), migration_0012(), migration_0017()
+    # (its policies name 0012's expiry columns), and with it 0018 (E3b: it names 0017's role).
+    module, latest, purge = migration_0006(), migration_0012(), purge_role_steps()
     async with owner_rolled_back() as connection:
         before = await schema_0006(connection)
         for statement in (*purge.DOWNGRADE, *latest.DOWNGRADE, *module.DOWNGRADE):
@@ -809,8 +833,8 @@ async def test_migration_0007_downgrades_and_upgrades_to_the_same_schema() -> No
     # afterwards equals the one before, so the database at head is exactly this file.
     # M8 PR 3b: 0011's `extraction_reviews` references `extraction_fields`, so it goes first and
     # comes back last, as alembic would step down and up through both. M10 PR 11: so does 0017
-    # (a policy and grants on `extractions`).
-    module, later, purge = migration_0007(), migration_0011(), migration_0017()
+    # (a policy and grants on `extractions`), and with it 0018 (E3b: it names 0017's role).
+    module, later, purge = migration_0007(), migration_0011(), purge_role_steps()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0007)
         for statement in (*purge.DOWNGRADE, *later.DOWNGRADE, *module.DOWNGRADE):
@@ -1317,7 +1341,7 @@ async def test_migration_0008_downgrades_and_upgrades_to_the_same_schema() -> No
     # would step down and up through both. M8 PR 3: so do 0010's CHECK on `handoffs` and 0011's
     # `extraction_reviews` (its `decided_by` references `staff_users`). M9 PR 2: and 0012's
     # `trace_spans` (its session references `sessions`). M10 PR 11: and 0017 (its policies name
-    # 0012's expiry columns).
+    # 0012's expiry columns). M10 E3b: and 0018 (a policy and grants on `handoffs`).
     module = migration_0008()
     later = (
         migration_0009(),
@@ -1325,6 +1349,7 @@ async def test_migration_0008_downgrades_and_upgrades_to_the_same_schema() -> No
         migration_0011(),
         migration_0012(),
         migration_0017(),
+        migration_0018(),
     )
     down = tuple(statement for step in reversed(later) for statement in step.DOWNGRADE)
     up = tuple(statement for step in later for statement in step.UPGRADE)
@@ -1866,9 +1891,10 @@ def test_migration_0009s_checks_mirror_the_code() -> None:
 async def test_migration_0009_downgrades_and_upgrades_to_the_same_schema() -> None:
     # M8 PR 3: 0010 adds a CHECK to `handoffs`, so it goes first and comes back last, as alembic
     # would step down and up through both. M9 PR 2: so does 0012 (an expiry on the turns and the
-    # ratings). M10 PR 11: so does 0017 (a policy and grants on the turns and the ratings).
+    # ratings). M10 PR 11: so does 0017 (a policy and grants on the turns and the ratings). M10
+    # E3b: and 0018 (two policies and column grants on `handoffs`).
     module, later, latest = migration_0009(), migration_0010(), migration_0012()
-    purge = migration_0017()
+    purge = purge_role_steps()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0009)
         for statement in (
@@ -1937,6 +1963,7 @@ async def test_migration_0009s_app_grants_and_policies_are_the_decided_ones() ->
         if p[2] == "RESTRICTIVE"
         and (p[0], p[1]) not in POLICIES_ADDED_0012  # M9 PR 2's
         and (p[0], p[1]) not in policies_added_0017()  # M10 PR 11's
+        and (p[0], p[1]) not in policies_added_0018()  # M10 E3b's
     ]
     assert restrictive == [
         (
@@ -1960,9 +1987,10 @@ async def test_migration_0009s_app_grants_and_policies_are_the_decided_ones() ->
     ]
     permissive = sorted((p[0], p[1]) for p in schema["policies"] if p[2] == "PERMISSIVE")
     assert permissive == sorted((table, "business_isolation") for table in TABLES_0009)
-    # M10 PR 11: the purge role deletes expired turns and ratings (0017), never hand-offs.
+    # M10 PR 11: the purge role deletes expired turns and ratings (0017); M10 E3b: it blanks expired
+    # hand-offs' text (0018: column grants only, never a DELETE; tests/test_migration_0018.py).
     assert granted == {
-        "handoffs": {APP_ROLE},
+        "handoffs": {APP_ROLE, PURGE_ROLE},
         "widget_turns": {APP_ROLE, PURGE_ROLE},
         "turn_feedback": {APP_ROLE, PURGE_ROLE},
     }
@@ -3269,8 +3297,9 @@ async def test_migration_0012_downgrades_and_upgrades_to_the_same_schema() -> No
     # CI ran `alembic upgrade head`: everything 0012 made is there. Its own downgrade and upgrade
     # SQL in one rolled-back transaction; the catalog afterwards equals the one before. M10 PR 12:
     # 0013 changes `trace_drops`, so it goes first and comes back last, as alembic would step.
-    # M10 PR 11: so does 0017 (its policies name 0012's expiry columns), before 0013.
-    module, later, purge = migration_0012(), migration_0013(), migration_0017()
+    # M10 PR 11: so does 0017 (its policies name 0012's expiry columns), before 0013; and with it
+    # 0018 (E3b: it names 0017's role).
+    module, later, purge = migration_0012(), migration_0013(), purge_role_steps()
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0012)
         for statement in (*purge.DOWNGRADE, *later.DOWNGRADE, *module.DOWNGRADE):

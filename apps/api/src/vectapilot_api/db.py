@@ -50,7 +50,8 @@ APP_ROLE: Final = "vectapilot_app"
 `vectapilot-db-provision`."""
 PURGE_ROLE: Final = "vectapilot_purge"
 """The role the scheduled purge logs in as (M10 PR 11, D13 (a)): created NOLOGIN by migration 0017
-with DELETE on the closed purge list only and a policy that shows it expired rows only; given its
+with DELETE on the closed purge list only and a policy that shows it expired rows only; migration
+0018 (E3b) adds UPDATE on expired hand-offs' text columns, which it may only set to NULL; given its
 login and password by `vectapilot-db-provision` from `VECTAPILOT_PURGE_DATABASE_URL`."""
 
 _SET_BUSINESS: Final = text("SELECT set_config('app.business_id', :business_id, true)")

@@ -364,8 +364,9 @@ def test_the_purge_outside_local_test_and_ci_is_refused_and_audited(
 
     assert code == 1 and recorder.calls == []
     assert err == (
-        "staff purge-handoffs refused: purge-handoffs runs only in local, test and ci until the"
-        " scheduled purge (M10 PR 11, D13) (owner_audit row written)\n"
+        "staff purge-handoffs refused: purge-handoffs runs only in local, test and ci: on a"
+        " deployed environment the scheduled purge blanks expired hand-offs' text (python -m"
+        " vectapilot_api.retention purge, E3b) (owner_audit row written)\n"
     )
     assert refusals.calls == [(OWNER, environment, BUSINESS, "staff-purge-handoffs", "shesha")]
 

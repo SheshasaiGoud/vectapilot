@@ -9,6 +9,12 @@ policy), an expired extraction's fields and review decisions go with it (also un
 cannot skip RLS), and it can read no value column and touch no unlisted table (red with a grant).
 The scheduled purge's own loop is in tests/canary/test_leakage.py; earlier migrations' round
 trips step down and up through this one (tests/test_migrations.py, whose helpers this reuses).
+
+M10 E3b: migration 0018 gives the same role UPDATE on expired hand-offs' text and SELECT on their
+key and expiry (tests/test_migration_0018.py). The checks here that read the database at head
+therefore expect 0018's column grants and policies on `handoffs` as well, and
+this file's round trip steps down through 0018 first and back up through it last, as alembic would
+(0018's grants and policies name the role 0017's downgrade drops).
 """
 
 from collections.abc import Mapping
@@ -32,11 +38,13 @@ from tests.test_migrations import (
     STAFF,
     RecordingOp,
     migration_0017,
+    migration_0018,
     new_business,
     owner_rolled_back,
     refused_sqlstate,
 )
 from vectapilot_api.db import APP_ROLE, PURGE_ROLE, role_problems
+from vectapilot_api.deploy.schema import SCHEMA_HISTORY
 from vectapilot_api.retention.purge import (
     CASCADED,
     NEVER_PURGED,
@@ -62,6 +70,7 @@ def test_migration_0017_upgrade_and_downgrade_run_their_statements(
 
     assert recorder.executed == [*module.UPGRADE, *module.DOWNGRADE]
     assert (module.revision, module.down_revision) == ("0017", "0016")
+    assert SCHEMA_HISTORY[SCHEMA_HISTORY.index("0017") - 1] == "0016"  # in the image, in order
     assert MIGRATION_0017.name == "0017_purge_role.py"
     # `op.execute` wraps each string in `text()`: no ":name" in it may turn into a bind.
     dialect = postgresql.asyncpg.dialect()  # type: ignore[no-untyped-call]
@@ -182,18 +191,18 @@ async def purge_catalog(connection: AsyncConnection) -> dict[str, list[tuple[obj
 @integration
 @pytest.mark.anyio
 async def test_migration_0017_downgrades_and_upgrades_to_the_same_catalog() -> None:
-    module = migration_0017()
+    module, later = migration_0017(), migration_0018()  # 0018 down first, up last (docstring)
     async with owner_rolled_back() as connection:
         facts = (await connection.execute(ROLE_FACTS, {"role": PURGE_ROLE})).one()
         before = await purge_catalog(connection)
-        for statement in module.DOWNGRADE:
+        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await purge_catalog(connection)
         role_after_downgrade = await connection.scalar(
             text("SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = :role"),
             {"role": PURGE_ROLE},
         )
-        for statement in module.UPGRADE:
+        for statement in (*module.UPGRADE, *later.UPGRADE):
             await connection.execute(text(statement))  # as op.execute does
         after = await purge_catalog(connection)
 
@@ -203,10 +212,25 @@ async def test_migration_0017_downgrades_and_upgrades_to_the_same_catalog() -> N
     assert after == before
 
 
+def column_grants_at_head() -> set[tuple[str, str, str]]:
+    """Every column privilege the role holds at head: 0017's SELECT on keys and expiry, and 0018's
+    SELECT on the hand-offs' key and expiry and UPDATE on their blanked columns (E3b)."""
+    module, later = migration_0017(), migration_0018()
+    return (
+        {
+            (table, column, "SELECT")
+            for table, columns in module.SELECT_COLUMNS.items()
+            for column in columns
+        }
+        | {(later.TABLE, column, "SELECT") for column in later.SELECT_COLUMNS}
+        | {(later.TABLE, column, "UPDATE") for column in later.BLANKED_COLUMNS}
+    )
+
+
 @integration
 @pytest.mark.anyio
 async def test_migration_0017s_role_and_grants_are_the_decided_ones() -> None:
-    module = migration_0017()
+    module, later = migration_0017(), migration_0018()
     async with owner_rolled_back() as connection:
         facts = (await connection.execute(ROLE_FACTS, {"role": PURGE_ROLE})).one()
         catalog = await purge_catalog(connection)
@@ -214,17 +238,22 @@ async def test_migration_0017s_role_and_grants_are_the_decided_ones() -> None:
     assert (facts.rolsuper, facts.rolbypassrls, facts.rolinherit) == (False, False, False)
     assert (facts.rolcreaterole, facts.rolcreatedb, facts.rolreplication) == (False, False, False)
     assert (facts.member, facts.owns) == (False, False)  # no inherited power, owns nothing
+    # Table-wide: DELETE on 0017's list only (0018 grants columns only, never a table privilege).
     assert set(catalog["tables"]) == {(table, "DELETE") for table in module.PURGED_TABLES}
-    assert set(catalog["columns"]) == {
-        (table, column, "SELECT")
-        for table, columns in module.SELECT_COLUMNS.items()
-        for column in columns
-    }
+    assert set(catalog["columns"]) == column_grants_at_head()
     assert catalog["schema"] == [(True,)]
-    assert [(p[0], p[1], p[2], p[3], p[4], p[6]) for p in catalog["policies"]] == [
-        (table, "purge_sees_expired", "RESTRICTIVE", [PURGE_ROLE], "ALL", None)
-        for table in sorted(module.PURGED_TABLES)
-    ]
+    policies = [(p[0], p[1], p[2], p[3], p[4], p[6] is not None) for p in catalog["policies"]]
+    assert sorted(policies) == sorted(
+        [
+            *(
+                (table, "purge_sees_expired", "RESTRICTIVE", [PURGE_ROLE], "ALL", False)
+                for table in module.PURGED_TABLES
+            ),
+            # E3b (0018): the blank, with its WITH CHECK, and the reads of expired rows only.
+            (later.TABLE, later.BLANK_POLICY, "RESTRICTIVE", [PURGE_ROLE], "UPDATE", True),
+            (later.TABLE, later.SEE_POLICY, "RESTRICTIVE", [PURGE_ROLE], "SELECT", False),
+        ]
+    )
 
 
 async def plant_extractions(connection: AsyncConnection, business: str) -> dict[str, object]:
@@ -353,7 +382,8 @@ COLUMN_PRIVILEGES: Final = text(
     """
     SELECT c.relname::text AS name, a.attname::text AS column_name,
            has_column_privilege(:role, c.oid, a.attnum, 'SELECT') AS can_select,
-           has_column_privilege(:role, c.oid, a.attnum, 'INSERT,UPDATE,REFERENCES') AS can_write
+           has_column_privilege(:role, c.oid, a.attnum, 'UPDATE') AS can_update,
+           has_column_privilege(:role, c.oid, a.attnum, 'INSERT,REFERENCES') AS can_insert
     FROM pg_catalog.pg_attribute a JOIN pg_catalog.pg_class c ON c.oid = a.attrelid
     WHERE c.relname = ANY(CAST(:tables AS text[])) AND a.attnum > 0 AND NOT a.attisdropped
     """
@@ -388,29 +418,35 @@ async def probes(connection: AsyncConnection, tables: tuple[str, ...]) -> Mappin
 @integration
 @pytest.mark.anyio
 async def test_the_purge_role_holds_privileges_on_exactly_the_closed_list() -> None:
-    module = migration_0017()
+    # The closed list at head: 0017's tables (DELETE) and `handoffs` (0018, E3b: column grants
+    # only). By effective privilege, PUBLIC and memberships included (zara S4 (b)).
+    module, later = migration_0017(), migration_0018()
+    listed = {*module.PURGED_TABLES, later.TABLE}
     async with owner_rolled_back() as connection:
         relations = await effective(connection)
         columns = (
             await connection.execute(
-                COLUMN_PRIVILEGES, {"role": PURGE_ROLE, "tables": list(module.PURGED_TABLES)}
+                COLUMN_PRIVILEGES, {"role": PURGE_ROLE, "tables": sorted(listed)}
             )
         ).all()
         # Red proof: a grant to PUBLIC on an unlisted table shows in the same enumeration.
-        await connection.exec_driver_sql("GRANT SELECT ON handoffs TO PUBLIC")
+        await connection.exec_driver_sql("GRANT SELECT ON sessions TO PUBLIC")
         widened = {r[1] for r in await effective(connection) if r[3]}
 
     privileged = {(r[0], r[1]) for r in relations if r[3]}
-    assert len(relations) > len(module.PURGED_TABLES)  # positive control: every relation listed
-    assert privileged == {("public", table) for table in module.PURGED_TABLES}
+    assert len(relations) > len(listed)  # positive control: every relation listed
+    assert privileged == {("public", table) for table in listed}
     assert {r[1] for r in relations if r[4]} == set(module.PURGED_TABLES)  # DELETE there only
     assert not [r for r in relations if r[5]]  # no table-wide SELECT, INSERT, ... anywhere
-    selectable = {(r.name, r.column_name) for r in columns if r.can_select}
-    assert selectable == {
-        (table, column) for table, wanted in module.SELECT_COLUMNS.items() for column in wanted
+    granted = {
+        (r.name, r.column_name, privilege)
+        for r in columns
+        for privilege, held in (("SELECT", r.can_select), ("UPDATE", r.can_update))
+        if held
     }
-    assert not [r for r in columns if r.can_write]
-    assert widened == set(module.PURGED_TABLES) | {"handoffs"}
+    assert granted == column_grants_at_head()
+    assert not [r for r in columns if r.can_insert]
+    assert widened == listed | {"sessions"}
 
 
 @integration
@@ -439,7 +475,9 @@ async def test_the_purge_role_reads_no_value_column_and_writes_nothing_but_delet
         refusals["truncate extractions"] = await refused_sqlstate(
             connection, text("TRUNCATE extractions"), {}
         )
-        refusals.update(await probes(connection, ("tool_audit", "owner_audit", "handoffs")))
+        # `handoffs` is 0018's now (its own refusals: tests/test_migration_0018.py).
+        unlisted = ("tool_audit", "owner_audit", "business_switches")
+        refusals.update(await probes(connection, unlisted))
 
     assert refusals == dict.fromkeys(refusals, "42501")  # insufficient_privilege, every one
 
@@ -449,13 +487,15 @@ async def test_the_purge_role_reads_no_value_column_and_writes_nothing_but_delet
 async def test_red_proof_a_grant_on_an_unlisted_table_is_caught() -> None:
     async with owner_rolled_back() as connection:
         a = await new_business(connection)
-        await connection.exec_driver_sql(f"GRANT SELECT, DELETE ON handoffs TO {PURGE_ROLE}")
+        await connection.exec_driver_sql(
+            f"GRANT SELECT, DELETE ON business_switches TO {PURGE_ROLE}"
+        )
         await as_purge_role(connection, a)
-        refusals = await probes(connection, ("handoffs",))
+        refusals = await probes(connection, ("business_switches",))
 
     assert (
         refusals
-        == {"select handoffs": None, "delete handoffs": None}
+        == {"select business_switches": None, "delete business_switches": None}
         != dict.fromkeys(refusals, "42501")
     )
 

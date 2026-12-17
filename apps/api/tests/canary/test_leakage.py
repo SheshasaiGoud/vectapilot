@@ -92,6 +92,7 @@ from vectapilot_api.actions.confirm import ConfirmService
 from vectapilot_api.actions.router import ACTION_NOT_FOUND
 from vectapilot_api.actions.types import ActionNotFound, ActionStatus, ConfirmRequest
 from vectapilot_api.auth import store as auth_store
+from vectapilot_api.auth.tokens import token_sha256
 from vectapilot_api.config import MigrationSettings, Settings
 from vectapilot_api.db import (
     APP_ROLE,
@@ -1963,6 +1964,10 @@ async def test_red_proof_a_trace_purge_statement_without_its_clause_is_caught_as
 # entered by `SET LOCAL ROLE` (no login: local and CI never provision its password), committed as
 # the scheduled purge commits. Both businesses carry expired rows in every listed table; b is held
 # by an M11 window, so the run must purge a and leave b, every table, exactly as it was.
+# M10 E3b (migration 0018): both also carry an expired hand-off holding their canary as text, next
+# to the planted live one (`sessions.BAIT_HANDOFF_ID`, live, its texts the canary): the run blanks
+# a's expired one (its row stays, every other column kept), never a live one, never b's. Counts
+# are taken before and compared, never fixed: the canary plants live rows too.
 
 
 @asynccontextmanager
@@ -2005,10 +2010,72 @@ async def scheduled_counts(connection: AsyncConnection, me: Planted) -> dict[str
     return counts
 
 
+EXPIRED_HANDOFF_TRACE_ID: Final = "ca7a0000ca7a0003ca7a0000ca7a0003"
+PLANT_EXPIRED_HANDOFF: Final = text(
+    "WITH s AS (INSERT INTO sessions (business_id, kind, token_sha256, channel, ui_language,"
+    " created_at, expires_at) VALUES (:b, 'customer', :sha256, 'web', 'en',"
+    " now() - interval '31 days', now() - interval '31 days' + interval '1 hour') RETURNING id)"
+    " INSERT INTO handoffs (business_id, session_id, trace_id, origin, reason, priority, channel,"
+    " ui_language, guidance_shown, message_masked, reply, replied_at, status, resolved_by,"
+    " resolved_at, staff_label, retention_days, created_at)"
+    " SELECT :b, s.id, :t, 'turn', 'safety', 'urgent', 'web', 'en',"
+    " ARRAY[CAST(:canary AS text)], :canary, :canary, now() - interval '31 days', 'resolved',"
+    " :staff, now() - interval '30 days', 'needed', 30, now() - interval '31 days' FROM s"
+)
+"""An expired hand-off (30 days' retention, created 31 days ago) on its own expired session, its
+texts the business's canary (E3b), resolved with a label by the planted staff member (zara S2: a
+policy that skipped resolved rows would leave its text)."""
+HOLDS_TEXT: Final = (
+    "(message_masked IS NOT NULL OR guidance_shown IS NOT NULL OR reply IS NOT NULL)"
+)
+HANDOFF_COUNTS: Final = {
+    name: text(f"SELECT count(*) FROM handoffs WHERE business_id = :b AND {where}")  # noqa: S608
+    for name, where in {
+        "expired with text": f"expires_at < now() AND {HOLDS_TEXT}",
+        "expired": "expires_at < now()",
+        "live with text": f"expires_at >= now() AND {HOLDS_TEXT}",
+        "expired resolved labelled": (
+            "expires_at < now() AND status = 'resolved' AND staff_label IS NOT NULL"
+            " AND resolved_by IS NOT NULL"
+        ),
+        "expired blank": (
+            "expires_at < now() AND message_masked IS NULL AND guidance_shown IS NULL"
+            " AND reply IS NULL AND replied_at IS NULL"
+        ),
+    }.items()
+}
+BARE_BLANK: Final = text(
+    "UPDATE handoffs SET message_masked = NULL, guidance_shown = NULL, reply = NULL,"
+    " replied_at = NULL"
+)
+"""The hand-off blank without any clause: only the role's grants and policies decide (E3b)."""
+
+
+async def handoff_counts(connection: AsyncConnection, me: Planted) -> dict[str, int]:
+    """`me`'s hand-offs by expiry and text (as the owner, every row)."""
+    return {
+        name: int(await connection.scalar(query, {"b": me.business_id}) or 0)
+        for name, query in HANDOFF_COUNTS.items()
+    }
+
+
+async def plant_expired_handoff(owner: AsyncEngine, me: Planted) -> None:
+    params = {
+        "b": me.business_id,
+        "sha256": token_sha256(f"vectapilot-canary-expired-handoff-{me.business_id}"),
+        "t": EXPIRED_HANDOFF_TRACE_ID,
+        "canary": me.canary,
+        "staff": BAIT_STAFF_ID,
+    }
+    async with business_transaction(owner, me.business_id) as connection:
+        await connection.execute(PLANT_EXPIRED_HANDOFF, params)
+
+
 async def plant_expired_everywhere(owner: AsyncEngine, planted: tuple[Planted, Planted]) -> None:
     for business in planted:
         await plant_expired(owner, business)  # an expired extraction with its canary field
         await plant_expired_traces(owner, business)
+        await plant_expired_handoff(owner, business)  # E3b: an expired hand-off holding text
 
 
 async def test_the_scheduled_purge_deletes_only_the_businesss_expired_rows_under_its_role(
@@ -2025,8 +2092,14 @@ async def test_the_scheduled_purge_deletes_only_the_businesss_expired_rows_under
         # every live one must stay.
         expired_fields_before = await connection.scalar(EXPIRED_FIELDS, {"b": a.business_id})
         canary_fields_before = await connection.scalar(CANARY_FIELDS, {"b": a.business_id})
+        a_handoffs = await handoff_counts(connection, a)
     assert expired_fields_before == 1 and canary_fields_before > expired_fields_before
     assert all(a_counts[f"{table} expired"] >= 1 for table in SCHEDULED), a_counts
+    # E3b's positive controls: an expired hand-off with text to blank (resolved and labelled), a
+    # live one to keep. Its label, status and resolver survive: "expired resolved labelled" is
+    # compared unchanged below.
+    assert a_handoffs["expired with text"] >= 1 and a_handoffs["live with text"] >= 1, a_handoffs
+    assert a_handoffs["expired resolved labelled"] >= 1, a_handoffs
     a_visible = await sql_on_every_business_table(fresh_engine, a)
     targets = (
         retention_purge.PurgeTarget(a.business_id),
@@ -2049,14 +2122,22 @@ async def test_the_scheduled_purge_deletes_only_the_businesss_expired_rows_under
         a_audit = await connection.scalar(AUDIT_COUNT, {"b": a.business_id})
         expired_fields = await connection.scalar(EXPIRED_FIELDS, {"b": a.business_id})
         canary_fields = await connection.scalar(CANARY_FIELDS, {"b": a.business_id})
+        a_handoffs_after = await handoff_counts(connection, a)
     outcomes = [(r.business_id, r.outcome) for r in done]
     assert outcomes == [
         (a.business_id, retention_purge.Outcome.PURGED),
         (b.business_id, retention_purge.Outcome.HELD),
     ]
     assert dry[0].outcome is retention_purge.Outcome.DRY_RUN
-    expected = {table: a_counts[f"{table} expired"] for table in SCHEDULED}
+    expected = {table: a_counts[f"{table} expired"] for table in SCHEDULED} | {
+        retention_purge.HANDOFFS: a_handoffs["expired with text"]  # E3b: blanked, not deleted
+    }
     assert dict(done[0].counts or {}) == dict(dry[0].counts or {}) == expected  # the control
+    # E3b: a's expired hand-offs lost their text and kept their rows; no live one was touched.
+    assert a_handoffs_after == a_handoffs | {
+        "expired with text": 0,
+        "expired blank": a_handoffs["expired blank"] + a_handoffs["expired with text"],
+    }
     for table in SCHEDULED:
         assert a_after[f"{table} expired"] == 0, table  # every expired row of a went...
         assert a_after[f"{table} live"] == a_counts[f"{table} live"], table  # ...no live one
@@ -2071,12 +2152,14 @@ async def test_under_the_purge_role_a_statement_without_clauses_still_deletes_on
     owner_engine: AsyncEngine, planted: tuple[Planted, Planted]
 ) -> None:
     # The role's own fences, without the statements' clauses: a bare `DELETE FROM <table>` for
-    # each listed table, as the purge role set to a, reaches a's expired rows and nothing else.
+    # each listed table, as the purge role set to a, reaches a's expired rows and nothing else;
+    # and (E3b) a bare hand-off blank reaches a's expired hand-offs holding text and nothing else.
     a, b = planted
     await plant_expired_everywhere(owner_engine, planted)
     async with rolled_back(owner_engine) as connection:
         b_before = await rows_as_the_owner(connection, b)
         a_counts = await scheduled_counts(connection, a)
+        a_handoffs = await handoff_counts(connection, a)  # as the owner, before the role
         await connection.execute(
             text("SELECT set_config('app.business_id', :b, true)"), {"b": a.business_id}
         )
@@ -2085,11 +2168,17 @@ async def test_under_the_purge_role_a_statement_without_clauses_still_deletes_on
         for table in retention_purge.PURGE_ROLE_TABLES:
             result = await connection.execute(text(f"DELETE FROM {table}"))  # noqa: S608
             deleted[table] = result.rowcount
+        blanked = (await connection.execute(BARE_BLANK)).rowcount  # E3b: no clause either
         await connection.exec_driver_sql("RESET ROLE")
         b_after = await rows_as_the_owner(connection, b)
         a_after = await scheduled_counts(connection, a)
+        a_handoffs_after = await handoff_counts(connection, a)
 
     assert deleted == {table: a_counts[f"{table} expired"] for table in SCHEDULED}
+    assert a_handoffs["expired with text"] >= 1 and a_handoffs["live with text"] >= 1, a_handoffs
+    assert blanked == a_handoffs["expired with text"]  # not the live ones, not b's
+    assert a_handoffs_after["expired with text"] == 0
+    assert a_handoffs_after["live with text"] == a_handoffs["live with text"]
     for table in SCHEDULED:
         assert a_counts[f"{table} live"] >= 1, table  # zara N6: a live row was there to keep
         assert (a_after[f"{table} expired"], a_after[f"{table} live"]) == (
@@ -2104,25 +2193,29 @@ async def test_with_no_business_set_the_purge_role_deletes_nothing_anywhere(
 ) -> None:
     # zara S4 (a): `app.business_id` unset, a bare DELETE on each listed table as the purge role
     # deletes 0 rows (the business policy compares with NULL), and every business's rows, expired
-    # ones included, stay exactly as they were.
+    # ones included, stay exactly as they were. E3b: so does a bare hand-off blank (0 rows).
     a, b = planted
     await plant_expired_everywhere(owner_engine, planted)
     async with rolled_back(owner_engine) as connection:
         before = {me.business_id: await rows_as_the_owner(connection, me) for me in planted}
         expired = {me.business_id: await scheduled_counts(connection, me) for me in planted}
         setting = await connection.scalar(text("SELECT current_setting('app.business_id', true)"))
+        handoffs = {me.business_id: await handoff_counts(connection, me) for me in planted}
         await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
         deleted = {}
         for table in retention_purge.PURGE_ROLE_TABLES:
             result = await connection.execute(text(f"DELETE FROM {table}"))  # noqa: S608
             deleted[table] = result.rowcount
+        blanked = (await connection.execute(BARE_BLANK)).rowcount  # E3b: the UPDATE too
         await connection.exec_driver_sql("RESET ROLE")
         after = {me.business_id: await rows_as_the_owner(connection, me) for me in planted}
 
     assert setting in (None, "")  # positive control: really unset
-    for me in (a, b):  # positive control: expired rows were there to lose
+    for me in (a, b):  # positive control: expired rows (and hand-off text) were there to lose
         assert all(expired[me.business_id][f"{t} expired"] >= 1 for t in SCHEDULED), me
+        assert handoffs[me.business_id]["expired with text"] >= 1, me
     assert deleted == dict.fromkeys(retention_purge.PURGE_ROLE_TABLES, 0)
+    assert blanked == 0
     assert after == before
 
 

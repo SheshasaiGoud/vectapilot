@@ -1,6 +1,8 @@
 """The scheduled purge without a database (M10 PR 11; D13 (a)): the closed list against migration
-0017, the checks before any DELETE, one transaction per business, the M11 hold and the targets
-from configuration. Against Postgres, under the real role: tests/canary/test_purge_role.py."""
+0017, the hand-off blank against migration 0018 and the owner's purge (E3b), the checks before any
+DELETE or UPDATE, one transaction per business, the M11 hold and the targets from configuration.
+Against Postgres, under the real role: tests/canary/test_leakage.py, tests/test_migration_0017.py
+and tests/test_migration_0018.py."""
 
 import importlib.util
 from collections.abc import AsyncIterator, Mapping
@@ -25,13 +27,18 @@ from vectapilot_api.retention.config import (
     RetentionConfigError,
 )
 from vectapilot_api.retention.purge import (
+    BLANK_STATEMENTS,
+    BLANKED_TABLES,
     CASCADED,
+    COUNTED_TABLES,
+    HANDOFFS,
     NEVER_PURGED,
     PURGE_REFUSED,
     PURGE_ROLE_STATEMENTS,
     PURGE_ROLE_TABLES,
     ROLE_FACTS,
     ROLE_REFUSED,
+    ROLE_STATEMENTS,
     ROLE_UNREACHABLE,
     TIMEOUTS_REFUSED,
     BusinessResult,
@@ -44,20 +51,30 @@ from vectapilot_api.retention.purge import (
     purge_businesses,
     purge_targets,
 )
+from vectapilot_api.staff import purge as staff_purge
 from vectapilot_api.trace import purge as trace_purge
 
 pytestmark = pytest.mark.anyio
 
 API: Final = Path(__file__).resolve().parents[2]
 MIGRATION_0017: Final = API / "migrations" / "versions" / "0017_purge_role.py"
+MIGRATION_0018: Final = API / "migrations" / "versions" / "0018_purge_blanks_handoff_text.py"
 
 
-def migration_0017() -> ModuleType:
-    spec = importlib.util.spec_from_file_location(MIGRATION_0017.stem, MIGRATION_0017)
+def load(path: Path) -> ModuleType:
+    spec = importlib.util.spec_from_file_location(path.stem, path)
     assert spec is not None and spec.loader is not None
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def migration_0017() -> ModuleType:
+    return load(MIGRATION_0017)
+
+
+def migration_0018() -> ModuleType:
+    return load(MIGRATION_0018)
 
 
 def role_row(**changes: Any) -> SimpleNamespace:
@@ -89,7 +106,7 @@ class Result:
 
 @dataclass
 class ScriptedConnection:
-    """Answers the business setting, the role facts and each DELETE with a row count."""
+    """Answers the business setting, the role facts and each DELETE or UPDATE with a row count."""
 
     business: str | None
     role: SimpleNamespace | None = field(default_factory=role_row)
@@ -105,7 +122,7 @@ class ScriptedConnection:
         if statement is ROLE_FACTS:
             self.sent.append(("role_facts", {}))
             return Result(row=self.role)
-        table = next(t for t, s in PURGE_ROLE_STATEMENTS if s is statement)
+        table = next(t for t, s in ROLE_STATEMENTS if s is statement)
         self.sent.append((table, dict(params or {})))
         if table == self.fail_on:
             raise OperationalError("DELETE ...", {}, Exception("boom"))
@@ -131,13 +148,57 @@ def test_the_closed_list_is_migration_0017s_and_reuses_the_owners_statements() -
 
 
 def test_the_list_never_names_an_append_only_table_hand_offs_or_a_cascaded_one() -> None:
-    module = migration_0017()
-    granted = " ".join(module.GRANTS)
+    module, blank = migration_0017(), migration_0018()
+    granted = " ".join((*module.GRANTS, *blank.GRANTS))
 
-    assert {"tool_audit", "owner_audit", "business_switches", "handoffs"} == NEVER_PURGED
-    assert not set(PURGE_ROLE_TABLES) & (NEVER_PURGED | set(CASCADED))
+    assert {"tool_audit", "owner_audit", "business_switches"} == NEVER_PURGED
+    assert not set(COUNTED_TABLES) & (NEVER_PURGED | set(CASCADED))
     for table in (*NEVER_PURGED, *CASCADED):
         assert f" {table} " not in f"{granted} ", table
+    # E3b: hand-offs are blanked, never deleted: not on the DELETE list, no DELETE granted.
+    assert BLANKED_TABLES == (HANDOFFS,) and HANDOFFS not in PURGE_ROLE_TABLES
+    assert not [g for g in blank.GRANTS if "DELETE" in g.split()]
+
+
+# ── E3b: the hand-off blank (migration 0018, the owner's semantics) ──────────────────────────
+
+
+def test_the_blank_runs_last_and_is_counted_beside_the_deletes() -> None:
+    assert (*PURGE_ROLE_STATEMENTS, *BLANK_STATEMENTS) == ROLE_STATEMENTS
+    assert BLANK_STATEMENTS == ((HANDOFFS, staff_purge.PURGE_ROLE_HANDOFFS),)  # reused, not copied
+    assert (*PURGE_ROLE_TABLES, HANDOFFS) == COUNTED_TABLES
+
+
+def test_the_blank_nulls_exactly_the_owners_columns_and_migration_0018s() -> None:
+    blank = migration_0018()
+    sql = staff_purge.PURGE_ROLE_HANDOFFS.text
+    head, where = sql.split(" WHERE ")
+    owner_head, owner_where = staff_purge.PURGE_HANDOFFS.text.split(" WHERE ")
+
+    assert blank.PURGE_ROLE == PURGE_ROLE
+    assert blank.BLANKED_COLUMNS == staff_purge.BLANKED_COLUMNS
+    assert blank.TEXT_COLUMNS == staff_purge.TEXT_COLUMNS
+    assert (*staff_purge.TEXT_COLUMNS, "replied_at") == staff_purge.BLANKED_COLUMNS
+    # The same SET as the owner's statement, every blanked column to NULL and nothing else.
+    assert head == owner_head
+    assert head == "UPDATE handoffs SET " + ", ".join(  # noqa: S608
+        f"{column} = NULL" for column in blank.BLANKED_COLUMNS
+    )
+    # The owner's WHERE without its text filter, which the role's policy carries instead.
+    assert where == "business_id = :business_id AND expires_at < now()"
+    assert owner_where == f"{where} AND {blank.HOLDS_TEXT}"
+
+
+def test_the_blanks_where_reads_only_columns_migration_0018_lets_the_role_select() -> None:
+    # An UPDATE whose WHERE reads a column needs SELECT on it: the role may read the key and the
+    # expiry only, so the statement must name no text column after its SET.
+    blank = migration_0018()
+    where = staff_purge.PURGE_ROLE_HANDOFFS.text.split(" WHERE ")[1]
+    named = {word for word in where.replace("(", " ").split() if word.isidentifier()}
+
+    assert named - {"AND", "now"} <= set(blank.SELECT_COLUMNS)
+    assert not named & set(blank.BLANKED_COLUMNS)
+    assert set(blank.SELECT_COLUMNS) == {"business_id", "id", "expires_at"}
 
 
 def test_every_statement_names_its_business_and_only_expired_rows() -> None:
@@ -171,16 +232,17 @@ def test_the_migrations_select_grants_cover_what_each_statement_reads() -> None:
 
 
 async def test_a_business_is_purged_table_by_table_with_its_own_id() -> None:
-    counts = {table: n for n, table in enumerate(PURGE_ROLE_TABLES, start=1)}
+    counts = {table: n for n, table in enumerate(COUNTED_TABLES, start=1)}
     scripted = ScriptedConnection("paws-and-co", counts=counts)
 
     purged = await purge_business(connection(scripted), "paws-and-co", timeouts=True)
 
-    assert dict(purged) == counts
+    assert dict(purged) == counts  # the hand-offs blanked counted too, under their own name
     assert [name for name, _ in scripted.sent] == [
         "current_business",
         "role_facts",
         *PURGE_ROLE_TABLES,
+        HANDOFFS,  # E3b: last, in the same transaction
     ]
     assert all(params == {"business_id": "paws-and-co"} for _, params in scripted.sent[2:])
 
@@ -230,7 +292,7 @@ async def test_any_role_but_the_narrow_purge_role_is_refused_before_a_delete(
         await purge_business(connection(scripted), "paws-and-co", timeouts=False)
 
     assert str(refused.value) == ROLE_REFUSED
-    assert [name for name, _ in scripted.sent] == ["current_business", "role_facts"]
+    assert [name for name, _ in scripted.sent] == ["current_business", "role_facts"]  # no UPDATE
 
 
 @pytest.mark.parametrize(
@@ -307,7 +369,24 @@ async def test_a_dry_run_sends_the_same_statements_and_rolls_each_back() -> None
     assert result.counts is not None and result.counts["llm_calls"] == 4
     assert transactions.ended == [("paws-and-co", "rollback")]
     sent = [name for name, _ in transactions.connections["paws-and-co"].sent]
-    assert sent[2:] == list(PURGE_ROLE_TABLES)
+    assert sent[2:] == list(COUNTED_TABLES)  # the hand-off blank too, rolled back with the rest
+
+
+async def test_a_failed_blank_rolls_back_the_businesss_deletes_with_it() -> None:
+    transactions = two(
+        **{
+            "paws-and-co": ScriptedConnection(
+                "paws-and-co", fail_on=HANDOFFS, counts={"llm_calls": 3}
+            )
+        }
+    )
+
+    [failed] = await purge_businesses(
+        transactions, (PurgeTarget("paws-and-co"),), dry_run=False, timeouts=False
+    )
+
+    assert (failed.outcome, failed.counts) == (Outcome.FAILED, None)
+    assert transactions.ended == [("paws-and-co", "rollback")]  # one transaction: deletes undone
 
 
 async def test_a_failed_business_rolls_back_alone_and_names_its_error_class_only() -> None:

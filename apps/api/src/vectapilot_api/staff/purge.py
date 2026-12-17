@@ -24,6 +24,14 @@ and `purge_expired_handoffs` refuses a connection set to any other business, or 
 that still hold text are touched, so a second purge changes nothing. `now()` is the transaction's
 start: a row that expires during the purge waits for the next one. An unexpired hand-off is never
 touched, whatever its status.
+
+**On a deployed environment** (M10 release blocker E3b) this owner command stays refused (local,
+test and ci only, `cli.STAFF_DATA_ENVIRONMENTS`); the scheduled purge (`retention.purge`) sends
+`PURGE_ROLE_HANDOFFS` as `vectapilot_purge` instead. That role may UPDATE only `BLANKED_COLUMNS`
+and read only the keys and `expires_at` (migration 0018), so its statement cannot carry the "still
+holds text" filter above: the role's restrictive policy carries it (`USING` expired and holding
+text, `WITH CHECK` every blanked column NULL), so both statements change the same rows and report
+the same count.
 """
 
 from typing import Final
@@ -42,6 +50,16 @@ PURGE_HANDOFFS: Final = text(
     " AND (message_masked IS NOT NULL OR guidance_shown IS NOT NULL OR reply IS NOT NULL)"
 )
 """The one statement a purge sends (module docstring)."""
+BLANKED_COLUMNS: Final = (*TEXT_COLUMNS, "replied_at")
+"""What a purge NULLs: the text and the reply's time (module docstring); migration 0018 grants the
+purge role UPDATE on exactly these."""
+PURGE_ROLE_HANDOFFS: Final = text(
+    "UPDATE handoffs SET message_masked = NULL, guidance_shown = NULL, reply = NULL,"
+    " replied_at = NULL"
+    " WHERE business_id = :business_id AND expires_at < now()"
+)
+"""The scheduled purge's statement, as `vectapilot_purge` (module docstring): `PURGE_HANDOFFS`
+without the text filter, which the role's policy applies instead."""
 
 
 class PurgeRefused(RuntimeError):

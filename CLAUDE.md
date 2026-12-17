@@ -427,12 +427,13 @@ Planned: `scripts/`.
   D33 (a); explain-back due), PR 10 spend controls (#126: migration 0016 `business_switches`,
   per-business budgets, `paid_calls` and `tool_writes`; shesha 2026-12-16: a health business's
   `paid_calls_off` or `budget` hand-off is urgent while `agent_router` is on), PR 11 retention
-  (#127: migration 0017 `vectapilot_purge`, head; per-business retention, the scheduled purge,
+  (#127: migration 0017 `vectapilot_purge`; per-business retention, the scheduled purge,
   the M11 hold failing closed).
   shesha decided 2026-12-16 (ADR 0021's amendments): "no verdict" and an unreviewed leak exit
   block `pilot`; deployed KB ingest reads only HEAD's files; dashboard polls never renew the idle
-  window. Still to build: E3b (the hand-off text purge on deployed databases, a release blocker:
-  migration 0018), PR 14 deploy workflow (waits on D35's deny rules), PR 15 smoke, PR 16 runbook.
+  window. E3b (release blocker): the scheduled purge blanks expired hand-offs' text as
+  `vectapilot_purge` (migration 0018, head; `m10/handoff-purge`). Still to build: PR 14 deploy
+  workflow (waits on D35's deny rules), PR 15 smoke, PR 16 runbook.
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings
   (D35's deny rules, `main`-only GitHub Environments with reviewers, the GHCR package public,

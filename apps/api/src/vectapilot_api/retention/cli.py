@@ -3,9 +3,10 @@ D13 (a)). The command a platform schedule runs (PR 14 writes that entry as code)
 run by hand.
 
 It connects as `vectapilot_purge` (`VECTAPILOT_PURGE_DATABASE_URL`), never as the owner, and
-purges every configured business's expired rows, one business per transaction
-(`retention.purge`): the corpus manifests name the businesses (`VECTAPILOT_CORPUS_DIR`), and each
-business's retention file (`VECTAPILOT_RETENTION_CONFIG_DIR`) says whether an M11 window holds it.
+purges every configured business's expired rows and blanks its expired hand-offs' text (E3b), one
+business per transaction (`retention.purge`): the corpus manifests name the businesses
+(`VECTAPILOT_CORPUS_DIR`), and each business's retention file (`VECTAPILOT_RETENTION_CONFIG_DIR`)
+says whether an M11 window holds it.
 `--dry-run` sends the same statements and rolls each transaction back.
 
 **Refused** (exit 1) before any connection: an environment outside
@@ -53,6 +54,7 @@ from vectapilot_api.db import (
 )
 from vectapilot_api.retention.config import RetentionConfigError
 from vectapilot_api.retention.purge import (
+    BLANKED_TABLES,
     PURGE_ROLE_TABLES,
     BusinessResult,
     Outcome,
@@ -118,7 +120,10 @@ def build_parser() -> argparse.ArgumentParser:
     commands = parser.add_subparsers(dest="command", required=True)
     purge = commands.add_parser(
         "purge",
-        help="delete every configured business's expired rows as vectapilot_purge",
+        help=(
+            "delete every configured business's expired rows and blank its expired hand-offs'"
+            " text as vectapilot_purge"
+        ),
     )
     purge.add_argument("--dry-run", action="store_true", help="count what would go, then roll back")
     return parser
@@ -132,16 +137,22 @@ def report_line(result: BusinessResult) -> str:
         return f"{result.business_id}: failed, rolled back: {result.failure}"
     counts = result.counts or {}
     deleted = ", ".join(f"{table} {counts.get(table, 0)}" for table in PURGE_ROLE_TABLES)
-    verb = "a purge would delete" if result.outcome is Outcome.DRY_RUN else "deleted"
-    return f"{result.business_id}: expired rows {verb}: {deleted}"
+    blanked = ", ".join(f"{table} {counts.get(table, 0)}" for table in BLANKED_TABLES)
+    dry = result.outcome is Outcome.DRY_RUN
+    verb = "a purge would delete" if dry else "deleted"
+    blank_verb = "a purge would blank" if dry else "blanked"
+    return (
+        f"{result.business_id}: expired rows {verb}: {deleted};"
+        f" expired hand-offs' text {blank_verb}: {blanked}"
+    )
 
 
 def report(results: Sequence[BusinessResult], *, dry_run: bool) -> str:
     lines = [f"retention purge (as {PURGE_ROLE}): {len(results)} configured business(es)"]
     lines += [report_line(result) for result in results]
     lines.append(
-        "extractions go with their fields and review decisions; unexpired rows untouched;"
-        " hand-offs, tool_audit and owner_audit never touched"
+        "extractions go with their fields and review decisions; hand-offs keep every column but"
+        " their text; unexpired rows untouched; tool_audit and owner_audit never touched"
     )
     if dry_run:
         lines.append("dry run: rolled back, nothing changed")

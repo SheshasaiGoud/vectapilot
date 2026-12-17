@@ -537,7 +537,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | E1 | Purge scheduling (ADR 0017:177, 0020, `trace/purge.py:6,44`) | D13, PR 11 | — |
 | E2 | Per-business retention values | PR 11 | — |
 | E3 | Masking at rest and purge for pending actions and tickets (M9 D22, a release blocker) | M11 (with Q4c) | R11 keeps every deployed stack synthetic; it stays a release blocker for real data |
-| E3b | Hand-off text purge on deployed environments (zara S5 on PR 11, a release blocker) | a small PR of its own before M11 | PR 11's purge role deletes, and a hand-off's purge is an UPDATE that NULLs its text columns, so `staff purge-handoffs` stays local, test and ci and M11 cannot take real data without it. zara's design [proposal, not built]: `vectapilot_purge` gets column-level UPDATE on the hand-off text columns only and SELECT on the keys and `expires_at`; a RESTRICTIVE `FOR UPDATE TO vectapilot_purge` policy with `USING (expires_at < now())` and a `WITH CHECK` requiring those text columns IS NULL |
+| E3b | Hand-off text purge on deployed environments (zara S5 on PR 11, a release blocker) | `m10/handoff-purge` (migration 0018), built 2026-12-17; see PR 11's "E3b built" note | PR 11's purge role deletes, and a hand-off's purge is an UPDATE that NULLs its text columns, so `staff purge-handoffs` stays local, test and ci. zara's design, built: `vectapilot_purge` gets column-level UPDATE on the four columns the owner's purge NULLs and SELECT on the key and `expires_at`; a RESTRICTIVE `FOR UPDATE TO vectapilot_purge` policy (`USING` expired and still holding text [proposal: narrower than zara's `expires_at < now()`], `WITH CHECK` all four IS NULL) and a RESTRICTIVE `FOR SELECT` policy (expired only) [proposal]; the scheduled purge blanks expired hand-offs per business in the same transaction as its deletes. Cleared once its integration run is green on CI |
 | E4 | Customer verification (ADR 0019:138) | M11 (with Q4c) | no real customers in M10 |
 | F1 | Owner CLIs "until M10" (staff CLI) | D11, PR 8 | — |
 | F2 | The purges in production | D13, PR 11 | — |
@@ -1471,9 +1471,9 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     `trace.purge` and `extractions`; the fields and review decisions go by cascade), SELECT on
     the keys and `expires_at` only, and one RESTRICTIVE `purge_sees_expired` policy per listed
     table, so only the current business's expired rows exist for it. Nothing on `tool_audit`,
-    `owner_audit`, `business_switches`, `handoffs` (their purge is an UPDATE: release blocker E3b)
-    or any other table; a test enumerates every relation's effective privileges (PUBLIC and
-    memberships included, zara S4 (b)). An existing role with SUPERUSER, BYPASSRLS, CREATEROLE,
+    `owner_audit`, `business_switches`, `handoffs` (their purge is an UPDATE: release blocker E3b,
+    built since in migration 0018, see "E3b built" below) or any other table; a test enumerates
+    every relation's effective privileges (PUBLIC and memberships included, zara S4 (b)). An existing role with SUPERUSER, BYPASSRLS, CREATEROLE,
     REPLICATION or any membership is refused (zara S3). Reversible; local, test and ci only on
     the way down.
   - **Known limit, for the ADR** (zara N5): row-level security hides values, not counts. The purge
@@ -1494,7 +1494,8 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     run while its environment holds the owner's or the app's URL, any letter case (zara S2). The
     owner's `trace purge` and `staff purge-handoffs` stay local, test and ci, and with
     `VECTAPILOT_RETENTION_CONFIG_DIR` set they read the hold the same way and refuse a held
-    business (zara Q4).
+    business (zara Q4). (Since E3b the scheduled purge also blanks expired hand-offs' text, so
+    hand-offs are no longer untouched by it: "E3b built" below.)
   - **For PR 14 (the platform schedule entry, written as code there):** a scheduled job running
     the deploy image's `python -m vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`,
     `VECTAPILOT_PURGE_DATABASE_URL` (a secret, `ssl=verify-full`),
@@ -1506,6 +1507,60 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     gain
     `VECTAPILOT_RETENTION_CONFIG_DIR` and `VECTAPILOT_CORPUS_DIR`; the release task's spec gains
     `VECTAPILOT_PURGE_DATABASE_URL` for provisioning.
+- **E3b built (diego, 2026-12-17, `m10/handoff-purge`; zara's design from her S5 on this PR, for
+  her review; proposals where marked; migration 0018 after 0017, head):**
+  - Migration 0018 gives `vectapilot_purge` UPDATE on exactly the columns `staff purge-handoffs`
+    NULLs (`message_masked`, `guidance_shown`, `reply` and `replied_at`, which 0009's CHECK ties
+    to `reply`; `staff.purge.BLANKED_COLUMNS`, a test compares) and SELECT on `business_id`, `id`
+    and `expires_at`, never a text column. It adds a RESTRICTIVE `purge_blanks_expired_text`
+    policy `FOR UPDATE TO vectapilot_purge` with `WITH CHECK` all four IS NULL, so the role can
+    only blank them and never rewrite them, and `USING` expired **and still holding text**
+    [proposal: zara's design says `USING (expires_at < now())`]. The role cannot read the text
+    columns, so its statement cannot filter on them; a policy expression is not checked against
+    column privileges (zara's `WITH CHECK` relies on the same thing), so the filter lives there.
+    It keeps the owner's count, and a second run changes nothing instead of rewriting every blank
+    row each day. A RESTRICTIVE `purge_sees_expired` `FOR SELECT` policy (expired only) [proposal,
+    not in zara's design] hides unexpired hand-offs' keys from the role's reads, as 0017 does on
+    its tables. It is `FOR SELECT`, not `FOR ALL`, so a bare UPDATE is fenced by the UPDATE
+    policy alone (the red proof shows it). The permissive path is 0009's `business_isolation`
+    (no `FOR`, no `TO`), so no permissive policy is added. Still no DELETE on `handoffs`, nothing
+    on any other table. Reversible; local, test and ci on the way down.
+  - The scheduled purge (`retention.purge`) sends `staff.purge.PURGE_ROLE_HANDOFFS` (the owner's
+    statement without its text filter) last, in each business's transaction, after the deletes:
+    counted as `handoffs` blanked, in the dry run too, held with the rest by an M11 window, behind
+    every PR 11 refusal. `staff purge-handoffs` stays local, test and ci (owner), its refusal now
+    pointing at the scheduled purge.
+  - Tests: statement shapes and counts without a database; under `RUN_INTEGRATION`,
+    `tests/test_migration_0018.py` (blank, keep other columns, count equal to the owner's, second
+    run 0; `WITH CHECK` 42501 with Postgres's row-level security message, other columns 42501
+    permission denied, unexpired 0 rows, no text read, no DELETE; no business set, 0 rows; red
+    proofs without the `WITH CHECK`, the `USING` and the `FOR SELECT` policy, each in a rolled-back
+    transaction) and the canary's scheduled purge (a's expired hand-off blanked, b held and
+    untouched, live hand-offs unchanged; the bare-statement and no-business tests cover the
+    UPDATE). `test_migration_0017.py` now reads 0018's grants into its effective-privilege
+    enumeration, and every round trip through 0017 steps through 0018 too.
+  - **ADR 0021:** no amendment needed. Decision 8 already says "purges scheduled under a narrow
+    purge role, never `tool_audit` or `owner_audit`", and E3b stays inside it.
+  - **zara's review (2026-12-17, d232637): no blocker; both proposals accepted** (the narrowed
+    `USING` and the `FOR SELECT` policy; they stay proposals until shesha decides). Applied:
+    - S1: the "other column" refusals set a literal (`status`, `staff_label`, `priority`,
+      `retention_days`, `created_at`) beside the full blank, so only the missing UPDATE privilege
+      can refuse them, with a red proof after `GRANT UPDATE (status)`.
+    - S2: an expired, resolved and labelled hand-off is blanked and keeps its status, label and
+      resolver, in the migration tests and the canary (no `status <> 'resolved'` filter).
+    - N1: the `WITH CHECK` refusal is matched by the policy's name, with `lc_messages = 'C'`.
+    - N2: a "known limit" in 0018: per expired hand-off the role can learn, by row count or a
+      refused partial blank, whether text or a reply is present, never its content.
+    - N3: the "live" case's comment (the bare-UPDATE red proof isolates the UPDATE `USING`).
+    - N4: `SELECT (id)` kept, for the tests' targeting (a random uuid, nothing beyond the expiry).
+    - N5: PR 14's schedule alerts on exit 1.
+  - **Open question for shesha, staging's hand-off text (R11):** the daily job blanks only expired
+    hand-offs, and nothing on a deployed stack blanks an unexpired one. **zara's view: neither a
+    blanket `handoff_retention_days = 1` nor a "blank now" command in M10.** `retention_days` is
+    copied at creation from the shared widget file, so a staging value would need a committed
+    staging widget folder; R11 keeps staging synthetic, and destroying staging after a demo is the
+    real purge. A request-based erasure command belongs with E3 in M11, and must never belong to
+    the purge role.
 
 ## PR 12 — `m10/untraced-errors` (diego; noah reviews) · S–M · Track 2 · [D28 (a)]
 - Count per business the app errors that leave no trace (for example in `trace_drops`); a
@@ -1615,7 +1670,9 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   `timeout_seconds`, drain and grace set from the spec; `--forwarded-allow-ips` set to the
   platform proxy's range only if needed; `--timeout-graceful-shutdown` below the platform's
   SIGTERM grace; one uvicorn process per container [proposal]; limits per D19; the purge
-  schedule per D13.
+  schedule per D13. **The purge schedule alerts on exit 1** (zara N5 on E3b): a business whose
+  hand-off blank keeps failing rolls back that business's deletes too (one transaction), so a
+  silent failure would let retention over-run for every listed table, not only hand-offs.
 - The deploy credential (D1 (a): a DigitalOcean token) cannot be limited to one project
   (quote, facts (C)): it reaches every app in its DigitalOcean team. Hence a team used only
   for VectaPilot, the smallest scope set that can deploy (`app:read`, `app:update`, registry
@@ -1675,7 +1732,10 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     off in between, and the runbook states that window.
   - **The Voyage key** (M3): deactivating it belongs with the global switch (how: [to verify]).
 - **Staging's life cycle** (R11, D5): start it for a demo or drill, purge its hand-offs and
-  extractions after, then pause or destroy it.
+  extractions after, then pause or destroy it. Since E3b the daily scheduled purge blanks
+  hand-offs' text, but only once they have expired (`handoff_retention_days`, at least 1 day);
+  nothing on a deployed stack blanks an unexpired hand-off, so destroying staging after a demo is
+  the real purge (zara's view; open question for shesha under PR 11's "E3b built").
 - **The scheduled purge** (PR 11, zara N7, N8): a business removed from the corpus manifests is
   never purged by the job (its rows stay until an owner purge); an M11 window opens only once
   the deploy carrying its `m11_window_open: true` is live, so the hold starts at that deploy, not

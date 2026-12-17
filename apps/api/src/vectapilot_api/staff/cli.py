@@ -40,7 +40,8 @@ transaction each (`staff.owner`, `staff.export`, `staff.purge`), each audited in
 agent). The link is created on that machine and never leaves its terminal: the database stores only
 the token's SHA-256 and the audit row only `{"links": 1}`. `export-candidates` and `purge-handoffs`
 run only in local, test and ci (`STAFF_DATA_ENVIRONMENTS`): a deployed stack's texts may hold real
-personal data (R11), and its purge is PR 11's (D13). On a deployed environment they are refused,
+personal data (R11), and its hand-off purge is the scheduled purge's (D13, E3b: `retention.purge`
+blanks expired hand-offs' text as `vectapilot_purge`). On a deployed environment they are refused,
 and the refusal is audited when the owner URL can name the database.
 
 **The audit** (`owner.audit`): a success row in the command's transaction (`{"members": 1}`,
@@ -134,16 +135,17 @@ from vectapilot_api.staff.purge import PurgeRefused, purge_expired_handoffs
 from vectapilot_api.tools.config import SingleLine
 
 STAFF_DATA_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
-"""Where `export-candidates` and `purge-handoffs` run (M10 PR 8, D11 (a), R11; the purge on a
-deployed stack is PR 11's, D13). `add`, `issue-link` and `disable` run on every environment of
-`config.OWNER_COMMAND_ENVIRONMENTS`."""
+"""Where `export-candidates` and `purge-handoffs` run (M10 PR 8, D11 (a), R11; the hand-off purge on
+a deployed stack is the scheduled purge's, D13 and E3b). `add`, `issue-link` and `disable` run on
+every environment of `config.OWNER_COMMAND_ENVIRONMENTS`."""
 DATA_COMMANDS: Final[dict[str, str]] = {
     "export-candidates": (
         "export-candidates runs only in local, test and ci: a deployed stack's texts may hold"
         " real personal data (R11), which the export would pull toward the repository"
     ),
     "purge-handoffs": (
-        "purge-handoffs runs only in local, test and ci until the scheduled purge (M10 PR 11, D13)"
+        "purge-handoffs runs only in local, test and ci: on a deployed environment the scheduled"
+        " purge blanks expired hand-offs' text (python -m vectapilot_api.retention purge, E3b)"
     ),
 }
 """The two data commands and their refusal on a deployed environment (fixed text)."""
