@@ -538,7 +538,9 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | E2 | Per-business retention values | PR 11 | — |
 | E3 | Masking at rest and purge for pending actions and tickets (M9 D22, a release blocker) | M11 (with Q4c) | R11 keeps every deployed stack synthetic; it stays a release blocker for real data |
 | E3b | Hand-off text purge on deployed environments (zara S5 on PR 11, a release blocker) | `m10/handoff-purge` (migration 0018), built 2026-12-17; see PR 11's "E3b built" note | PR 11's purge role deletes, and a hand-off's purge is an UPDATE that NULLs its text columns, so `staff purge-handoffs` stays local, test and ci. zara's design, built: `vectapilot_purge` gets column-level UPDATE on the four columns the owner's purge NULLs and SELECT on the key and `expires_at`; a RESTRICTIVE `FOR UPDATE TO vectapilot_purge` policy (`USING` expired and still holding text [proposal: narrower than zara's `expires_at < now()`], `WITH CHECK` all four IS NULL) and a RESTRICTIVE `FOR SELECT` policy (expired only) [proposal]; the scheduled purge blanks expired hand-offs per business in the same transaction as its deletes. Cleared once its integration run is green on CI |
+| E3c | Erasure on a deployed stack: per request, and for a business removed from the corpus manifests (zara's runbook review, 2026-12-17; the runbook's §8.4 and §18; sofia's mismatches 3 and 5) | M11 (with Q4c) [proposal for shesha] | the scheduled purge never purges a business no manifest names, and the owner's `trace purge` and `staff purge-handoffs` stay local, test and ci, so a departed business's rows and an unexpired hand-off have no deployed path. An owner-run, audited erasure per request and per departed business, never the purge role. Until then the runbook's interim rule: keep a business's manifest until its longest retention has passed and a scheduled purge has run |
 | E4 | Customer verification (ADR 0019:138) | M11 (with Q4c) | no real customers in M10 |
+| E5 | A drilled global stop before production's first paid boot (zara's runbook review, 2026-12-17; the runbook's §7.3) | before M11's first paid boot [proposal for shesha] | `api_allow_paid_llm = false` stops production from booting (production refuses the fake providers), and a failed rolling deploy may leave the paid instances serving [to verify]. A stop that keeps production handing off, drilled once; smallest design `owner paid-calls disable --all-configured` (not built: the command takes one `--business`). PR 10's "three switches" wording then drops the redeploy switch |
 | F1 | Owner CLIs "until M10" (staff CLI) | D11, PR 8 | — |
 | F2 | The purges in production | D13, PR 11 | — |
 | F3 | Other local-only allowlists (`HEADER_ENVIRONMENTS`, sandbox, `extracteval`, `convoeval`, `GUARD_OFF_ENVIRONMENTS`) | PR 5 | they stay refusing on `staging` and `production`; a table-driven test pins it |
@@ -569,6 +571,11 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N3 | Reindex and a model check on deployed stacks (ananya M4) | PR 8, PR 7 | `kb reindex` (human-only) and a per-business count of chunks whose model differs |
 | N4 | A fit-free regression split for intents (kenji B1 (c)) | D23, intents v0.2 | none until v0.2 is planned (decided 2026-12-09); dev is the router's fitting set |
 | N5 | Urgent-queue flood **grouping** for staff attention (D19 (b); zara's PR 9 review) | before M11 (a gap, owned by diego and sofia) | PR 9 built the input side only: per-client windows on session creation and the per-session and per-business message windows, with the red-flag screen before every limit, so the API never drops or delays an urgent hand-off. Nothing groups a burst in the queue: one /48 holds 65,536 /64 client windows, so a burst of planted urgent items can still bury a real one in staff attention (each stays listed, counted and announced). Grouping needs a queue field or column and its UI; due before M11's real traffic |
+| N6 | `kb reindex` against PR 8's follow-up N2 (HEAD pinned to the deployed commit) (sofia's draft, zara's runbook review, 2026-12-17) | PR 14 [proposal for shesha] | a model change is reindex first, then deploy, so the reindex must read the new model from a template the deployed commit does not hold yet. `kb reindex` alone may read a newer `main` template, because it re-embeds stored chunks and reads no corpus file; `kb ingest` stays pinned to the deployed commit |
+| N7 | A per-business row-count command (sofia's draft; zara's runbook review, 2026-12-17) | before PR 17 (diego) [proposal for shesha] | PR 17's restore drill, D20 and a dump and restore compare row counts per business, and no command does it (the preflight counts only chunks). A small read-only owner command, business ids from configuration, counts only, to zara's requirements from that review: read-only, as the owner; business ids from the corpus manifests; one `READ ONLY` transaction per business; the canary's table list imported, never copied; counts only, plus "expired hand-offs still holding text" (so a restore's re-blank can be checked); run on both nodes and print the difference; no psql install; until then the runbook's §10.5 manual way, without a password in any URL |
+| N8 | `SSLKEYLOGFILE` refused outside the plain environments (zara S6 on the runbook draft, 2026-12-17) | a later change (diego) [proposal for shesha] | a TLS key log would let a capture of an owner session be decrypted. `db.require_tls` (and the Redis rule) refuse a set `SSLKEYLOGFILE` outside `PLAIN_TRANSPORT_ENVIRONMENTS`; until then the runbook's §3 unsets it |
+| N9 | An explicit environment allowlist for the deploy smoke (zara S7 on the runbook draft, 2026-12-17) | before PR 14 writes `deploy/env/production.env` [proposal for shesha] | the smoke refuses production today only because no production template exists; the allowlist makes it a rule, and PR 14's refusal table names it |
+| N10 | An M11 hold that does not travel with the image (zara B3 on the runbook draft, 2026-12-17) | M11 [proposal for shesha] | the scheduled purge reads `m11_window_open` from the deployed image, so a rollback to an older SHA can close an open window and the next purge deletes held rows. Until then the runbook's §4.4 check and PR 14's refusal |
 
 **Contradictions the sweep found, and how this plan resolves them (decided 2026-12-09 with the D-numbers named):**
 1. A paid gate or judge "in CI" vs ADR 0007 → R1 and D21: the CI gate is $0; paid runs stay
@@ -1384,7 +1391,11 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   (cached for a bounded time [proposal]); disabled means hand-off only, with the business's
   guidance. The other two switches, in the runbook, shesha's: `api_allow_paid_llm = false` (a
   redeploy: every paid provider refused at startup) and deactivating the key (Admin API
-  `status`, quote above; the global one).
+  `status`, quote above; the global one). **[proposal for shesha, zara's runbook review
+  2026-12-17: drop `api_allow_paid_llm` from the switches.** Production refuses the fake
+  providers, so with the opt-in false production does not boot at all, and if the platform keeps
+  old instances when new ones fail their health check [to verify] the paid ones keep serving
+  (runbook §7.3). A drilled global stop replaces it: ledger E5.]
 - **A per-business `tool_writes = enabled | disabled` switch** [D17] (leo M2): `paid_calls` and
   the key stop model calls only, but the confirm route calls no model, so an action proposed
   before the switch stays confirmable for up to `action_lifetime_seconds` (default 900). Read
@@ -1659,6 +1670,12 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   with a digest not smoke-tested on staging; a normal deploy whose database revision the image
   does not know; a rollback across a migration not marked safe; settings the target refuses;
   any `--live` or paid flag; `local|test|ci` on a deployed target.
+  **Added from zara's runbook review (2026-12-17) [proposals for shesha]:** a rollback (or a
+  deploy of an older SHA) whose `data/retention/` closes an M11 window the deployed image holds
+  open (`m11_window_open` true → false), unless the purge schedule is suspended first (runbook
+  §4.4; ledger N10); and writing `deploy/env/production.env` before the deploy smoke has an
+  explicit environment allowlist in code (ledger N9): today the smoke refuses production only
+  because no production template exists.
 - **Static tests on the spec and workflows:** no service component carries
   `VECTAPILOT_MIGRATION_DATABASE_URL` and none is bound to the managed database (R5); no workflow
   uses `pull_request_target`, or `workflow_run` with secrets (R1); every job of `deploy.yml` has
@@ -1681,6 +1698,13 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
 - D35 (b)'s separate agent token, when shesha creates it, lacks **Workflows: write** as well as
   Actions write and environment access (zara's PR 13 review, S1): with it, an agent's branch
   could carry a workflow that pushes over a SHA tag.
+- **Blocks PR 14's merge (zara B1 on the runbook draft, 2026-12-17) [proposal for shesha]:** D35
+  (a)'s deny rules are a fence against mistakes, not against an agent acting as shesha: a POST to
+  `…/actions/workflows/deploy.yml/dispatches` from `main`, a GraphQL mutation approving a pending
+  deployment (`approveDeployments`, name [to verify]), `gh` by its full path or `gh auth token`
+  piped into `curl` all pass prefix rules. zara recommends D35 (b), the separate agent token,
+  **before the first real deploy** rather than "later", and meanwhile the patterns `gh api
+  *dispatches*`, `gh api graphql*`, `gh auth token*` and her PR 13 S3 list (undecided). Runbook §1.
 - **Window:** may merge. Creating GitHub Environments, their branch rules and reviewers is
   shesha's (R14).
 
@@ -1796,8 +1820,10 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     - exit 2 stops and alerts, without a rollback, and is recorded as "smoke: cannot run", never
       "verified";
     - a production promotion needs a staging run with exit 0 on the same SHA;
-    - staging's smoke hand-offs are purged after each deploy (the owner purge,
-      `purge-handoffs`, once it runs on staging);
+    - ~~staging's smoke hand-offs are purged after each deploy (the owner purge,
+      `purge-handoffs`, once it runs on staging)~~ **withdrawn by zara 2026-12-17** (runbook
+      review): the smoke's hand-offs hold only the committed platform phrase, carry no personal
+      data and need no purge for R11;
     - production refuses the smoke until decided (it would queue fake urgent hand-offs for real
       staff and spend real customers' windows);
     - no baseline for `leaks.deploy-smoke` until a real staging run after S1;
@@ -1862,6 +1888,37 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     ingestion and any later paid path must call the budgeted gateway or the budgeted embedder,
     so `paid_calls` and the per-business cap stop them too; until then they stay behind
     `api_allow_paid_llm` and the global switches.
+- **Drafted (sofia, 2026-12-17; before PR 14 by shesha's decision):** `docs/runbooks/deploy.md`
+  (P6's path kept), every section above that does not need PR 14, each command line checked
+  against its argument parser on `main` at 76894de. PR 16 is done once PR 14 merges and these
+  `> After PR 14:` placeholders are filled from the real workflow (none of its commands, inputs
+  or job names is written as built): the repository-only dry run; the deploy command, its
+  approval and app order; where the smoke runs and how exit 1 rolls back; the Deployments
+  record; the rollback command and its digest lookup; graceful shutdown, drain and instances
+  replaced at a time; `VECTAPILOT_STAFF_PUBLIC_ORIGIN` in `staging.env` and `production.env`;
+  where `api_allow_paid_llm` lives in the spec; the purge's schedule entry, alert and log; where
+  each secret sits and the order of a database password change; pointing the stack at a
+  restored node; whether the knowledge-base commands may run ahead of the deployed commit;
+  starting, resuming and pausing staging. Open questions for shesha in the runbook's section 18
+  (`api_allow_paid_llm = false` stops production from booting; no deployed purge for unexpired
+  hand-offs or for a business removed from the manifests; reindex-before-deploy against PR 8's
+  N2; no per-business row-count command; zara's smoke recommendations).
+  **zara's review of the draft (2026-12-17): 3 blockers, 10 should-fixes, 9 nits, all applied
+  the same day; her 12 command-line checks matched.** B1: D35 (a)'s deny rules are a fence
+  against mistakes, not against an agent acting as shesha; D35 (b) before the first real deploy
+  is recommended, and this blocks PR 14's merge (PR 14 above). B2: a suspected leak revokes the
+  platform token first, then rotates every runtime secret and checks the deployment history;
+  routine rotation keeps create, replace, revoke. B3: a rollback while an M11 window is open
+  checks the target's `data/retention/` and suspends the purge first (PR 14's refusal table,
+  ledger N10). Also: a post-restore checklist, row counts without a password in any URL, a
+  by-hand purge after a restore, a streamed dump and restore with the roles created first, an
+  emergency password rotation that needs no green deploy, the `read -rs` pattern with history
+  and `SSLKEYLOGFILE` off (ledger N8), the smoke allowlist (ledger N9), destroy rather than
+  pause staging for R11, and zara's withdrawal of her smoke-purge recommendation (PR 15 above).
+  New proposals for shesha: ledger E3c (erasure on a deployed stack), E5 (a drilled global stop;
+  the redeploy switch dropped from PR 10's wording), N6 (`kb reindex` may read a newer `main`
+  template), N7 (a row-count command before PR 17). Placeholders added: suspending the purge
+  schedule and refusing a window-closing rollback (§4.4), destroying the drill node (§10.3).
 
 ## PR 17 — `m10/close-out` (shesha's steps; maya, sofia, noah and diego help)
 - Accounts: shesha's separate billing account (D31) with the hosting ceiling and budget alert

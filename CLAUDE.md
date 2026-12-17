@@ -165,7 +165,13 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   as `vectapilot_purge` (migration 0017; `VECTAPILOT_PURGE_DATABASE_URL`), one business per
   transaction from the corpus manifests; refuses without `data/retention/` and a file per business,
   holds a business whose `m11_window_open` is true; deployed, refuses the owner's and the app's
-  URLs in its environment; daily by PR 14's schedule [proposal]
+  URLs in its environment; since E3b (migration 0018) also blanks expired hand-offs' text; daily by
+  PR 14's schedule [proposal]
+- `uv run python -m vectapilot_api.smoke run --environment <env> --widget-origin URL --staff-origin
+  URL --business <id> --business <id> [...]` — M10 PR 15 deploy smoke: $0, no model call, HTTP
+  only; on deployed hosts N and M come from HEAD's `deploy/env/` template; last line
+  `deploy smoke: passed (<env>)` or `… FAILED (<n> checks)`; exit 0 passed · 1 failed · 2 refused
+  or cannot run. Against a deployed host it is the workflow's or shesha's, never an agent's
 - `uv run python -m vectapilot_api.kb ingest|reindex --business <id> [--max-usd X]` (ingest also
   `--source`, `--corpus-dir`) — M10 PR 8 knowledge-base commands as the app role under RLS, the
   embedder from HEAD's `deploy/env/<environment>.env`; on a deployed environment only files
@@ -193,6 +199,7 @@ apps/web/            Next.js — team site, customer widget and staff dashboard 
 docs/adr/            architecture decision records
 docs/learning/       guides for [HAND-WRITE] tasks
 docs/plans/          per-PR acceptance checks for the current milestone
+docs/runbooks/       operations runbooks (M10 PR 16: deploy, rollback, restore, owner commands)
 docs/notes/          shesha's own write-ups (e.g. M1's "what I measured")
 data/sample/          synthetic corpus: two fictional businesses, one folder per business_id
 data/sandbox/         M5 sandbox per business: tools.json (enabled tools, emergency guidance), seed.json

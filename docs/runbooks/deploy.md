@@ -1,0 +1,1036 @@
+# Runbook — deploy, roll back, restore and operate VectaPilot
+
+> **Status: draft, 2026-12-17 (sofia; zara's review applied the same day: 3 blockers, 10
+> should-fixes, 9 nits; diego reviews).** Written before PR 14 (the deploy
+> workflow) by shesha's decision. PR 14 waits on shesha's D35 deny rules. Every step that needs
+> PR 14's workflow is a marked placeholder (`> After PR 14: …`). Nothing in a placeholder is a
+> command you can run today. PR 16 is finished when PR 14 has merged and every placeholder is
+> filled from the real workflow.
+>
+> Sources: `docs/plans/m10-pr-checks.md` (M10's plan; D1–D36, R1–R14), ADR 0021, ADR 0009,
+> ADR 0014, ADR 0019, ADR 0020, the migrations' own notes, and each command's own docstring and
+> argument parser (checked on `main` at 76894de).
+
+Tags used here, as in the plan:
+- **[proposal]**: a suggestion. It applies unless shesha or a review changes it.
+- **[to verify]**: not read yet. Read it on the day, from the provider's own docs or console,
+  before you rely on it (rule 7). No DigitalOcean fact in this file is "known".
+- **[recommendation, not decided]**: a teammate's advice that shesha has not decided yet.
+- **`> After PR 14:`**: a placeholder for PR 14's workflow, platform spec or Make targets.
+
+No number in this file is a measurement (rule 3). Every limit and timeout is a proposal or a
+quote, and is labelled as one.
+
+---
+
+## 1. Roles and rules (read this first)
+
+- **Every deploy, rollback, restore and owner command on staging or production is shesha's.**
+  No teammate (agent) runs one, on any environment that is not local, test or ci.
+- **Agents never start, approve or rerun a deploy** (D35, R2). Agents run `gh` with shesha's
+  login, so a reviewer on a GitHub Environment does not stop them. D35 (a)'s settings are
+  shesha's: Claude Code deny rules (`gh workflow run*`, `gh run rerun*`,
+  `gh api *pending_deployments*`, `gh api *environments*`, `make deploy*`, `make rollback*`),
+  GitHub Environments that accept `main` only, and a `main` condition on every deploy job.
+  **The deny rules are a fence against mistakes, not against an agent acting as shesha.** They
+  match command prefixes, and GitHub API calls outside the patterns can still deploy:
+  - a POST to `…/actions/workflows/deploy.yml/dispatches` with `ref: main`;
+  - a GraphQL mutation that approves a pending deployment (`approveDeployments`; the name is
+    [to verify] in GitHub's GraphQL reference);
+  - `gh` called by its full path, or `gh auth token` piped into `curl`, gets past prefix rules too.
+
+  More patterns [recommendation, not decided] (zara): `gh api *dispatches*`, `gh api graphql*`,
+  `gh auth token*`, and her undecided PR 13 S3 list: `gh pr merge*`, `gh api *pulls/*/merge*`,
+  `gh api *actions/runs/*/rerun*`, `gh api *packages*`. None of them closes the gap fully.
+  **Recommendation for shesha (zara):** D35 (b), a separate agent token without Actions write,
+  Workflows write or environment access, comes **before the first real deploy**, not "later".
+  This blocks PR 14's merge (the plan's PR 14 section).
+  Agents may write the workflow, scripts, tests and this runbook. They may also run the
+  repository-only dry run once PR 14 builds it.
+- **Running the smoke against a deployed host is the workflow's or shesha's, never an agent's.**
+- **Platform command-line tools (`doctl`) are never logged in on a machine or shell where an
+  agent runs** (R2). The same goes for the owner URL and every provider key.
+- **No model key on a server in M10** (D4 (a)). Staging refuses to start if a paid provider, the
+  paid opt-in or a model key is even present (PR 5). Production's first paid boot is shesha's own
+  step in M11, after Q4c.
+- **Staging is synthetic, costs $0 in model money, and runs only while it is in use** (D5 (a),
+  R11). Only fictional businesses run there, it shows a "demo: do not enter personal information"
+  banner, it is unlisted and `noindex`, and it is paused or destroyed after each demo or drill
+  (destroying is the real purge: section 15).
+  Staging is public, so anyone could still type real personal data into its widget. R11 is a
+  rule for us, not a guarantee.
+- **Rotate first.** If you think a secret may have leaked, follow section 9's leak order before
+  you investigate.
+- **Never `alembic downgrade` on a deployed database** (R4). Migration 0012's downgrade drops the
+  trace store. A rollback runs the release task in rollback mode instead (section 4).
+
+## 2. Words used here
+
+| Word | Meaning |
+|---|---|
+| **staging / production** | the two deployed environments (`DEPLOYED_ENVIRONMENTS`). Only staging is created in M10 |
+| **owner URL** | `VECTAPILOT_MIGRATION_DATABASE_URL`, the `vectapilot` owner role. It lives only in the release task and in shesha's terminal, never in the API (R5) |
+| **app URL** | `VECTAPILOT_DATABASE_URL`, the `vectapilot_app` role the API uses, always under row-level security |
+| **purge URL** | `VECTAPILOT_PURGE_DATABASE_URL`, the narrow `vectapilot_purge` role of the scheduled purge (migrations 0017, 0018) |
+| **marker** | the database comment `vectapilot.deployment=<environment>`, written by provisioning. Every CLI, the API and `alembic` refuse a database marked for another environment (PR 5) |
+| **release task** | the job that runs before traffic moves: preflight, migrations, provisioning (PR 14) |
+| **preflight** | `python -m vectapilot_api.deploy preflight`, the owner's read-only check of a target database (PR 7) |
+| **digest** | the image's `sha256:` id. One digest goes from CI to staging to production (R3) |
+
+## 3. Before any command against a deployed database
+
+Every owner command, knowledge-base command and by-hand purge on staging follows the same
+pattern (D11 (a)):
+
+1. Use a terminal where no agent runs (no Claude Code, no Cursor).
+2. Allow your own address on the managed database for a short time (a "trusted source"
+   [to verify on the day: whether a short-lived entry is possible]). Remove it afterwards.
+3. Work from a checkout of the deployed commit, in `apps/api/`. The knowledge-base commands read
+   the template and the corpus from HEAD, so HEAD decides what they do.
+4. Turn off shell history and TLS key logging, set the target and the provider's CA file
+   (public, not a secret), then build the URL in the shell. The password is **pasted from the
+   secret store, never typed**, and never goes into a file, an editor, Notes, a profile or
+   history (macOS zsh):
+
+   ```sh
+   unset HISTFILE SSLKEYLOGFILE                 # no history file; no TLS key log
+   export VECTAPILOT_ENVIRONMENT=staging        # the target: the marker must agree
+   export VECTAPILOT_OWNER_ACTOR=<your-slug>    # self-asserted, never an e-mail; not "local"
+   export PGSSLROOTCERT=<path to the provider's CA file>   # [to verify: where to download it]
+   read -rs "PW?owner password (paste): "; echo
+   export VECTAPILOT_MIGRATION_DATABASE_URL="postgresql+asyncpg://vectapilot:${PW}@<host>:<port>/vectapilot?ssl=verify-full"
+   unset PW
+   pbcopy < /dev/null                           # clear the clipboard
+   ```
+
+   **The URL shape is exact:** `postgresql+asyncpg://<role>:<password>@<host>:<port>/vectapilot?ssl=verify-full`.
+   The console's own connection string (`postgresql://…?sslmode=require`) is refused: only
+   `ssl=verify-full` may appear in the query (PR 6). The roles are `vectapilot` (owner),
+   `vectapilot_app` (app) and `vectapilot_purge` (purge). A password with characters such as
+   `@`, `/`, `:` or `?` breaks the URL: generate URL-safe passwords [proposal], or percent-encode
+   them. Every later `read -rs` in this runbook follows the same pattern.
+5. Remove the trusted-source entry, then close the terminal.
+
+**If a local database ever gets a staging marker** (PR 5, zara N2): every local command then
+refuses it. Clear it as the owner with `COMMENT ON DATABASE vectapilot IS NULL`. Never use
+`make reset-db` for this. Since PR 6, a shell that says `staging` must use `verify-full`, so this
+is now unlikely against a local server without TLS.
+
+## 4. Deploy and roll back
+
+### 4.1 Before a deploy
+
+- [ ] The SHA is on `main`, and `main`'s CI run for it is green (the four required checks plus
+  `deploy image (build, contents)` once it is required).
+- [ ] **Release check, `demo` level** (PR 4), from a clean, full-history checkout of that SHA:
+
+  ```sh
+  uv run python -m vectapilot_api.evalgate release --level demo
+  ```
+
+  Last line `release check: passed (demo)`. Exit 0 passed · 1 blocked · 2 unreadable or refused.
+  It refuses to run if any provider key is set in the shell, even an empty one. `demo` checks
+  the $0 tier only and cannot see CI's test gates. The deploy checks those for the SHA. `pilot`
+  is blocked in M10, and that is the honest state.
+- [ ] Every migration since the deployed release says "safe with the previous release: yes" in
+  its PR (R4). A "no" needs a two-step release (expand first, contract later).
+- [ ] The trusted-source and secret-store entries the release task needs exist (shesha's
+  settings).
+- [ ] For production only (M11): the digest has a passed staging smoke run, and a point-in-time
+  recovery timestamp is recorded first (on-demand backups [to verify]).
+
+> After PR 14: the repository-only dry run (the plan names `make deploy-plan ENV=…`; agents may
+> run it) and what its report shows: the code's alembic head, the migration chain, the "safe with
+> the previous release" lines, `Settings` against the committed template, the rendered platform
+> spec and the refusal table.
+
+### 4.2 The deploy itself
+
+> After PR 14: the deploy command (the plan names `make deploy ENV=staging|production [SHA=…]`,
+> wrapping `gh workflow run` and `gh run watch` on `main`; not built yet), the GitHub Environment
+> approval step, and the order the workflow uses: the app that holds the release task first, then
+> the other surface's app.
+
+What the release task does on every deploy, from the plan (D9 (a), PR 7's decisions):
+
+1. **Preflight before the upgrade**: `deploy preflight` (deploy mode). On a first deploy, pending
+   items are allowed.
+2. `alembic upgrade head`, then `vectapilot-db-provision` (the app and purge roles' passwords as
+   SCRAM verifiers, their limits, the marker). On a deployed database its one line ends
+   `; database marked`: `vectapilot_app: login enabled, password set; vectapilot_purge: login
+   enabled, password set; database marked`. The release task checks for that ending (PR 5, N3).
+3. **Preflight again, `--after-migrate`**: nothing pending, the database at the image's head,
+   the marker present.
+
+The preflight runs **twice on every deploy**, not only the first time. Its first line is
+`preflight: <environment>, mode <mode>` (plus `, after migrate`), then one line per finding, then
+the status line, which decides (not the exit code alone):
+`preflight passed: <n> miss(es), <n> warning(s), <n> pending` or
+`preflight refused: <n> miss(es), …`, with `; run again with --after-migrate after the upgrade`
+while anything is pending. A refusal before connecting reads `preflight refused: <reason>`, and a
+database error `preflight failed, nothing changed: <type and SQLSTATE>`. Exit 0 no miss · 1 a
+miss, refused or failed · 2 bad arguments. Its lines name checks, roles, tables, configs and
+revisions, never a URL. It checks: server major 18; installed pgvector at least 0.8.2 [proposal]; the
+text-search configs from the code's language map; `UTF8`; the owner is not a superuser, has no
+BYPASSRLS, can create roles and owns the database; the app role has neither SUPERUSER nor
+BYPASSRLS; FORCE row-level security on every table with `business_id`; the alembic revision
+against the image's history; the marker; the text-search probe (fixed Hindi, Telugu and English
+strings compared byte for byte); and a per-business count of chunks under another embedding model
+(fails production, warns on staging [proposal]).
+
+A failure in the release task stops the deploy **before traffic moves**. A failed pre-deploy job
+"blocks deployment" (DigitalOcean quote in the plan, facts (C); [to verify on the day]).
+
+If a first deploy's provisioning failed after the upgrade, shesha provisions by hand (PR 7's
+decision), from section 3's terminal, with the app and purge URLs built the same way (both are
+required on a deployed database). Then run the preflight's second pass by hand:
+
+```sh
+read -rs "PW?app password (paste): "; echo
+export VECTAPILOT_DATABASE_URL="postgresql+asyncpg://vectapilot_app:${PW}@<host>:<port>/vectapilot?ssl=verify-full"
+read -rs "PW?purge password (paste): "; echo
+export VECTAPILOT_PURGE_DATABASE_URL="postgresql+asyncpg://vectapilot_purge:${PW}@<host>:<port>/vectapilot?ssl=verify-full"
+unset PW; pbcopy < /dev/null
+export VECTAPILOT_APP_CONNECTION_LIMIT=<the spec's value>   # required on a deployed database
+uv run vectapilot-db-provision                               # must end "; database marked"
+# the preflight reads the template's embedding settings and the corpus folder (section 10.4, step 5)
+uv run python -m vectapilot_api.deploy preflight --after-migrate   # must say "preflight passed"
+```
+
+### 4.3 After a deploy: the smoke run
+
+The platform moves traffic once its own health check (`/healthz`) passes [to verify: how App
+Platform decides cutover]. The checks below run
+**after cutover**, so a failure leads to a rollback; it does not hold traffic back (D14 (a)).
+
+1. `/readyz` answers (Postgres and Redis; its result is cached for 5 s per process [proposal]).
+2. **The deploy smoke** (PR 15; $0, no model call, no database or secret):
+
+   ```sh
+   uv run python -m vectapilot_api.smoke run --environment staging \
+     --widget-origin https://<widget app host> --staff-origin https://<staff app host> \
+     --business <id> --business <id> [--summary FILE]
+   ```
+
+   Last line `deploy smoke: passed (staging)` or `deploy smoke: FAILED (<n> checks)`.
+   Exit **0** passed · **1** failed · **2** refused or cannot run. Nothing is printed until every
+   check has finished.
+
+> After PR 14: where the smoke runs (the plan puts it in the workflow's verify step, from a
+> checkout of the deployed SHA, with the two apps' default hostnames and `--summary
+> "$GITHUB_STEP_SUMMARY"`), and how exit 1 starts the rollback.
+
+What to know about the smoke:
+- While M7's H1 is pending it passes **because the red-flag screen fails closed**, and it says
+  so. That is not red-flag recall (R13).
+- It always prints: "zero unconfirmed writes: not shown on any deployed stack; tools and confirm
+  unreachable on staging".
+- It creates real sessions and **urgent hand-offs** on staging, one per business.
+- A re-run within 60 s fails, because the last run's client window is still open. The hourly key
+  rotation can also reset a window mid-run (a false FAIL: run it again after a minute).
+- It refuses production today **only by accident**: production has no committed template yet,
+  and a deployed run needs one. That is not a rule anyone decided. An explicit allowlist of the
+  environments the smoke may run against must be in code before PR 14 writes
+  `deploy/env/production.env` (a ledger row and PR 14's refusal table in the plan;
+  [recommendation, not decided]).
+- It needs at least two businesses, and every business must be a health business while H1 is
+  pending (a non-health business hands off at `high`, not `urgent`, so the check fails).
+
+**zara's recommendations for the exit codes and the smoke [recommendation, not decided]:**
+- exit 2 stops and alerts, without a rollback, and is recorded as "smoke: cannot run", never as
+  "verified";
+- a production promotion needs a staging run with exit 0 on the same SHA;
+- (withdrawn by zara, 2026-12-17: "staging's smoke hand-offs are purged after each deploy".) The
+  smoke's hand-offs hold only the committed platform phrase, carry no personal data and need no
+  purge for R11;
+- production refuses the smoke until shesha decides (it would queue fake urgent hand-offs for
+  real staff and use up real customers' windows);
+- no baseline for `leaks.deploy-smoke` until a real staging run;
+- keep the 5 s `/readyz` cache.
+
+> After PR 14: the GitHub Deployments record (environment, SHA, digest, alembic head, time,
+> actor) and the run summary. This is the deploy ledger: never a bot commit, never an artifact
+> that expires.
+
+### 4.4 Roll back
+
+> After PR 14: the rollback command (the plan names `make rollback ENV=… TO=<sha>`, which runs the
+> workflow with `mode=rollback`; not built yet), and how it finds the target digest (from the
+> Deployments record only, never from a SHA tag or an expiring artifact).
+
+What rollback mode will do, as the plan designs it (sofia B1, R4; planned, not built):
+- If the database's revision is newer than the target image knows, **no `upgrade` will run**. It
+  will check that every migration since the target's head was marked "safe with the previous
+  release: yes", then run only preflight (`--mode rollback`, which exists today: the database
+  must be at or ahead of the image's head) and provisioning.
+- It will never run `alembic downgrade`.
+- A rollback across a migration not marked safe will be refused. Then the way out is a fix
+  forward (a new release), not a downgrade.
+- Both apps will roll back together.
+- Whether the platform re-runs its pre-deploy job on a rollback is [to verify].
+
+**Before a rollback, or a deploy of an older SHA, while any M11 window is open** (zara B3): the
+hold lives in the image (section 8.3), so an older image can close a window by accident. The
+next scheduled purge would then delete a held business's expired rows.
+1. For each business, compare the target SHA's retention file with the deployed one:
+
+   ```sh
+   git show <target sha>:data/retention/businesses/<id>.json
+   git show <deployed sha>:data/retention/businesses/<id>.json
+   ```
+
+2. If the target says `"m11_window_open": false` where the deployed one says `true`, **suspend
+   the purge schedule first**. (A target with no file at all for a configured business makes the
+   purge refuse, which fails closed.) Then roll back, and resume the schedule only once
+   a deploy with the window open is live again.
+
+> After PR 14: how to suspend and resume the purge schedule; the plan adds "a rollback that closes
+> an open window" to PR 14's refusal table [proposal].
+
+**The rollback drill** (PR 17, D20): deploy N+1 with an expand-only migration, then roll back to
+N, on staging. Time it and record the date, commit and platform in the M10 note. It is a plumbing
+measurement on one platform, and is labelled so.
+
+### 4.5 Migrations and locks at M11's size
+
+- Migrations are forward-only and expand/contract (R4). Each migration PR states "safe with the
+  previous release: yes/no". The statement covers the shape of `pending_actions.arguments` and
+  any `tools.json` change too, because an action proposed under release N may be confirmed
+  under N+1.
+- A data migration (backfill) must run per business or refuse. Under FORCE row-level security a
+  NOBYPASSRLS owner sees no rows without a business set, so a plain `UPDATE` changes nothing and
+  says nothing (migration 0005's notes; `tests/test_migrations.py`).
+- **Locks (ledger A13).** 0004 builds a unique index and 0005 rewrites `chunks` under an
+  exclusive lock. Both notes say "fine at pilot size; revisit for a live deployment". A fresh
+  staging database has no rows to lock, so M10 changes nothing. Before M11's real data: review
+  each new migration for a table rewrite or an index build, and decide then how long a write
+  block is acceptable [proposal: an M11 decision].
+
+## 5. Deploys and in-flight work
+
+What happens to work in flight when a deploy replaces the app's processes (leo m2; ADR 0016's W5
+and W9):
+- **A customer turn cut by SIGTERM** hands off or fails for that one request. Each route fails
+  closed per request with typed errors. The widget's turn is bounded by
+  `widget_turn_bound_seconds` (60 s by default), which must stay below the platform's request
+  timeout [to verify: DigitalOcean documents none; community threads report 100 s].
+- **A confirm cut before COMMIT** writes nothing. **A confirm cut after COMMIT** answers
+  `outcome_unknown`, and a retry returns the stored result (W9). Idempotency lives in Postgres,
+  so it holds across instances.
+- **An action proposed under release N may be confirmed under N+1** within its lifetime
+  (`action_lifetime_seconds`, 900 by default). It is validated again (W5), which is why R4's
+  "safe with the previous release" covers the arguments' shape.
+- **The UI ships with the API** (ADR 0019). A widget page loaded before the deploy talks to the
+  new API afterwards.
+- **Sessions survive** (they are rows in Postgres), and so do staff idle windows (Redis).
+- **The limiter's client windows reset**: their key is random per process, so new processes start
+  fresh windows.
+- In M10 on staging, tools and confirm are unreachable: both sample businesses are health
+  businesses and the router is off, so every turn hands off as `safety_floor_off` before any
+  tool.
+
+> After PR 14: the graceful-shutdown value (`--timeout-graceful-shutdown`, below the platform's
+> SIGTERM grace), the drain period, and how many instances the platform replaces at a time. During
+> a rolling deploy old and new instances overlap. The app role's `CONNECTION LIMIT` (the budget
+> plus 2, PR 6) then refuses the extra connections before the server's `max_connections` is
+> reached.
+
+## 6. Owner commands per environment (D11)
+
+Run them from section 3's terminal, in `apps/api/`. Each owner command writes one
+`owner_audit` row (append-only). Exit codes, unless a row says otherwise: 0 done · 1 refused or
+failed · 2 invalid arguments. A refusal names settings, never values (R7).
+
+| Command | local, test, ci | staging | production | Role |
+|---|---|---|---|---|
+| `owner business register` | yes | yes | yes | owner |
+| `owner paid-calls\|tool-writes enable\|disable` | yes | yes | yes | owner |
+| `staff add`, `staff disable` | yes | yes | yes | owner |
+| `staff issue-link` | yes | refused until PR 14 commits the staff origin | refused (no template yet) | owner |
+| `kb ingest`, `kb reindex` | yes (fake embedder) | yes (the template's fake embedder) | refused until PR 14 commits a template; then paid, shesha's alone | app role |
+| `tools sandbox reset` | yes | yes (`SANDBOX_RESET_ENVIRONMENTS`) | **never** (refused and audited) | owner |
+| `opsreport report` | yes | yes | yes | app role (refuses an owner URL) |
+| `retention purge` | yes | yes | yes | purge role (section 8) |
+| `staff export-candidates`, `staff purge-handoffs` | yes | **refused** (audited) | **refused** | owner |
+| `trace purge` | yes | refused | refused | owner |
+| eval CLIs, `convoeval`, `redteam`, `vectapilot-llm`, `tooleval` | yes | never | never | — |
+
+The command lines (each checked against its argument parser):
+
+```sh
+# Register a configured business (its manifest must say "synthetic": true). Insert only.
+uv run python -m vectapilot_api.owner business register --business <id> [--corpus-dir DIR]
+
+# Staff (display names are synthetic while Q4c is open)
+uv run python -m vectapilot_api.staff add --business <id> --name "<synthetic name>" --role reviewer|admin
+uv run python -m vectapilot_api.staff issue-link --business <id> --staff <staff uuid>
+uv run python -m vectapilot_api.staff disable --business <id> --staff <staff uuid>
+
+# Knowledge base: the app URL, not the owner's
+read -rs "PW?app password (paste): "; echo
+export VECTAPILOT_DATABASE_URL="postgresql+asyncpg://vectapilot_app:${PW}@<host>:<port>/vectapilot?ssl=verify-full"
+unset PW; pbcopy < /dev/null
+uv run python -m vectapilot_api.kb ingest --business <id> [--source <source_id>] [--corpus-dir DIR]
+uv run python -m vectapilot_api.kb reindex --business <id>
+
+# The sandbox (staging only among the deployed environments)
+uv run python -m vectapilot_api.tools sandbox reset --business <id> [--config-dir DIR]
+
+# Latency and cost report (app URL; output into the git-ignored evals/reports/tmp/opsreport/)
+uv run python -m vectapilot_api.opsreport report --business <id> --since <ISO 8601 with offset>
+```
+
+Notes:
+- **Order on a fresh staging database** (PR 17): `business register`, then `kb ingest`, then
+  `staff add`, then the smoke. `kb ingest` refuses an unregistered business.
+- **`staff issue-link`** prints a one-time link, valid 15 minutes, usable once. The token sits in
+  the URL fragment, so it never reaches a server log. The link never leaves your terminal: the
+  database keeps only its SHA-256. On a deployed environment the shell's
+  `VECTAPILOT_PUBLIC_ORIGIN` must equal the committed template's `VECTAPILOT_STAFF_PUBLIC_ORIGIN`,
+  and no template sets that yet.
+- **`staff disable`** acts on the member's next request and revokes every live session of theirs.
+- **`kb ingest` on a deployed environment** reads only files inside the repository that are
+  byte-identical to HEAD, so a deployed stack serves only reviewed, committed files. It takes the
+  embedder from HEAD's `deploy/env/<environment>.env`, never from your `.env`. It is idempotent,
+  so a re-run after a stop is safe. It writes no audit row (the app role has no grant); the stored
+  documents are its record. A paid template needs `--max-usd X` (at most `MAX_USD_CEILING`), your
+  own Voyage key and the cap typed again. That is shesha's alone, and never in M10.
+- **`opsreport report`**: its "confirms without an audit row" line is the tool-safety check on a
+  deployed stack.
+
+> After PR 14: `deploy/env/staging.env` gains `VECTAPILOT_STAFF_PUBLIC_ORIGIN` (the staff app's
+> real origin), which unlocks `staff issue-link` on staging, and `deploy/env/production.env`
+> exists.
+
+## 7. The spend switches
+
+Four switches, from the smallest to the largest. All are built and **off** in M10 (D17 (a)).
+Nothing in M10 makes a paid call, so in M10 they act on nothing. They matter from M11.
+
+### 7.1 Per business: `paid_calls`
+
+```sh
+uv run python -m vectapilot_api.owner paid-calls disable --business <id>
+uv run python -m vectapilot_api.owner paid-calls enable --business <id>
+```
+
+- **What it acts on:** every budgeted model call (`BudgetedGateway`) and every budgeted embedding
+  (the router's embedding, the `rag` search, the agent's answer step). The switch is read before
+  every budget question. `disabled` means hand-off only, with the business's guidance, before any
+  provider call.
+- **When:** each API process acts on it within `paid_calls_cache_seconds` (30 s [proposal]) of its
+  last read. The CLI prints that sentence.
+- **What it does not stop:** the confirm route (it calls no model), extraction (always the fake
+  provider on a deployed stack today), and `kb ingest|reindex` (shesha's own key and `--max-usd`
+  cap). See section 16, N11.
+- A red flag with paid calls off is still an urgent `safety` hand-off with the guidance.
+- For a health business while the router is on, a `paid_calls_off` or `budget` hand-off is
+  **urgent** (shesha, 2026-12-16). So while a health business's paid calls are off, every message
+  lands in the urgent queue, and a real emergency can be buried in staff attention. Grouping that
+  flood is ledger N5, due before M11.
+- No row means `enabled`. A failed read fails closed (a `guard_error` hand-off).
+
+### 7.2 Per business: `tool_writes`
+
+```sh
+uv run python -m vectapilot_api.owner tool-writes disable --business <id>
+```
+
+- Model switches do not stop a confirm, because a confirm calls no model. An action proposed
+  before the switch stays confirmable for up to `action_lifetime_seconds` (900 s by default).
+  `tool_writes` closes that gap.
+- **The 5 s window:** the switch is read once, inside the confirm transaction, after the action
+  lock, and never cached. A confirm that read `enabled` before your change may still commit within
+  the confirm transaction's budget (`WRITE_TIMEOUT_S`, 5 s [proposal]). Every confirm that reads
+  after your change writes nothing, fails as `writes_disabled` and writes a `tool_audit` row.
+- In M10 tools are unreachable on staging and refused in production, so this switch is for M11.
+
+### 7.3 Redeploy: `api_allow_paid_llm`
+
+- `VECTAPILOT_API_ALLOW_PAID_LLM=false` makes `create_app` refuse every paid provider at startup.
+- **Staging:** it must already be false (PR 5), so there is nothing to switch.
+- **Production (M11) — read this carefully.** Production refuses a fake provider. So production
+  with this set to false **does not start at all**: no widget, not even a guided hand-off. And if
+  the platform keeps the old instances when new ones fail their health check [to verify], the
+  switch never takes effect and the old, paid instances keep serving. Until that is settled
+  (open question in section 18), use 7.1 for all businesses, then 7.4.
+
+> After PR 14: where the setting lives in the platform spec, and the redeploy that changes it.
+
+### 7.4 Global: deactivate the key
+
+- **Anthropic:** set the key's status to `inactive` in the Console or through the Admin API
+  (`status` accepts `"active"`, `"archived"` or `"inactive"`: a quote in the plan; [to verify on
+  the day]). The dedicated workspace's spend limit is the real cap (D4). A reached limit returns
+  a 400 the gateway never retries, which becomes a `paid_calls_off` hand-off.
+- **Voyage:** deactivating the server's Voyage key belongs with the global switch (ananya M3).
+  How: [to verify on the day, from Voyage's docs or dashboard]. shesha's own ingest key is
+  separate (PR 8), so deactivating the server key does not block a reindex.
+- What a customer sees right after a key is deactivated has not been drilled [to verify in M11].
+- Deactivating a key is shesha's alone, in the provider's console, never through an agent.
+
+## 8. Retention, purges and the scheduled purge
+
+### 8.1 What is kept, and for how long
+
+| Data | Kept for | Set in |
+|---|---|---|
+| trace spans | `span_retention_days` (14 [placeholder]) | `data/retention/businesses/<id>.json` |
+| LLM calls, embedding calls, stored drops | `call_retention_days` (90 [placeholder]) | same file |
+| hand-offs' text | `handoff_retention_days` (30 [placeholder]) | `data/widget/businesses/<id>.json` |
+| extractions (fields and review decisions go with them) | `retention_days` (30 [placeholder]) | `data/extraction/businesses/<id>.json` |
+| turns and ratings | 90-day column default (open question) | the database |
+| `tool_audit`, `owner_audit`, `business_switches` | never purged | — |
+| pending actions and sandbox bookings and tickets | not purged, unmasked (ledger E3, M11 with Q4c) | — |
+
+Rows are hidden from the app at expiry; a purge then removes them. A changed day count applies
+only to rows written after the API restarts.
+
+### 8.2 The scheduled purge
+
+```sh
+uv run python -m vectapilot_api.retention purge [--dry-run]
+```
+
+- **Daily** [proposal] (zara Q5), as the narrow `vectapilot_purge` role, never the owner.
+- One business per transaction. The businesses come from the corpus manifests, because
+  `businesses` is under FORCE row-level security and the role may read no registry.
+- **It deletes** each business's expired spans, LLM and embedding calls, stored drops, expired
+  turns and their ratings, and expired extractions (their fields and review decisions go by
+  cascade).
+- **It blanks, never deletes, expired hand-offs' text** (E3b, migration 0018): `message_masked`,
+  `guidance_shown`, `reply` and `replied_at` become NULL; status, label, priority and resolver
+  stay. It reaches only expired hand-offs that still hold text, so a second run changes nothing.
+- **It never touches** `tool_audit`, `owner_audit`, `business_switches`, any unexpired row, or any
+  table off its closed list.
+- Exit 0 every business purged, held or dry-run · 1 refused, or a business failed · 2 invalid
+  arguments. Output is counts and fixed text only.
+- On a deployed environment it refuses to run if its environment also holds the owner's or the
+  app's URL (any letter case).
+- **Alert on exit 1** (zara N5 on E3b). A business whose hand-off blank keeps failing rolls back
+  that business's deletes too (one transaction). A silent failure would let retention over-run for
+  every listed table, not only hand-offs. If App Platform cannot alert on a failed scheduled job
+  [to verify], shesha checks the job's log by hand once a week [proposal] for exit 1 or a
+  refusal line.
+
+> After PR 14: the platform schedule entry (written as code in the spec): the deploy image's
+> `python -m vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`,
+> `VECTAPILOT_PURGE_DATABASE_URL` (a secret, `ssl=verify-full`),
+> `VECTAPILOT_CORPUS_DIR=/app/data/sample` and `VECTAPILOT_RETENTION_CONFIG_DIR=/app/data/retention`,
+> never the owner's or the app's URL; how exit 1 raises an alert [to verify: whether App Platform
+> can alert on a failed scheduled job]; where its log is read.
+
+### 8.3 The M11 hold
+
+- A business whose retention file says `"m11_window_open": true` is skipped and reported `held`.
+  Its expired rows and its expired hand-offs' text are kept (still hidden from the app) until the
+  window closes. Nobody purges across an open M11 window.
+- **The hold starts at the deploy, not at the merge** (zara N8). The scheduled job reads the
+  retention files baked into the deployed image (`/app/data/retention`). So a window opens only
+  once the deploy carrying `m11_window_open: true` is live, and closes only once the deploy
+  carrying `false` is live. Merging the change does nothing on its own.
+- **The hold travels with the image, so a rollback can close it** (zara B3). Before a rollback or
+  an older-SHA deploy while a window is open, run section 4.4's check. A hold state that does
+  not travel with the image is an M11 ledger row in the plan [proposal].
+- The hold fails closed: the job needs a retention file for every configured business, so a
+  missing file can never hide an open window.
+- If a long hold builds a backlog, the first purge after it may hit the role's 60 s statement
+  timeout [proposal]. Batched deletes are not built.
+
+### 8.4 A business removed from the manifests (N7)
+
+- The scheduled purge never purges a business that is no longer in the corpus manifests. Its
+  rows stay.
+- The plan says they wait for "an owner purge". But the owner's purges (`trace purge`,
+  `staff purge-handoffs`) run only in local, test and ci. **On a deployed stack no command purges
+  a removed business's rows today** (open question in section 18; the plan proposes E3c, an
+  owner-run, audited erasure per departed business, M11 with Q4c).
+- Until that is decided [proposal]: do not remove a business from the manifests of a deployed
+  stack until its longest retention has passed and a scheduled purge has run. Remove its
+  retention file in the same change, because the API refuses a retention file for a business no
+  manifest configures.
+
+### 8.5 The first `--dry-run` on staging
+
+The purge role's limits are proposals: `statement_timeout` 60 s,
+`idle_in_transaction_session_timeout` 30 s, 2 connections. Measure them on staging before you
+trust them:
+
+1. From section 3's terminal, but **without** the owner's or the app's URL in the shell
+   (`unset VECTAPILOT_MIGRATION_DATABASE_URL VECTAPILOT_DATABASE_URL`):
+
+   ```sh
+   read -rs "PW?purge password (paste): "; echo
+   export VECTAPILOT_PURGE_DATABASE_URL="postgresql+asyncpg://vectapilot_purge:${PW}@<host>:<port>/vectapilot?ssl=verify-full"
+   unset PW; pbcopy < /dev/null
+   export VECTAPILOT_CORPUS_DIR=../../data/sample
+   export VECTAPILOT_RETENTION_CONFIG_DIR=../../data/retention
+   time uv run python -m vectapilot_api.retention purge --dry-run
+   ```
+
+2. Record the date, the commit, the duration and the counts per table in the PR. Note whether any
+   business failed with SQLSTATE 57014 (a statement timeout). A dry run sends the same statements
+   and rolls each transaction back.
+3. Run it from a checkout of the deployed commit, so the retention files match the image's.
+4. The same command **without** `--dry-run` is the by-hand purge to run right after a restore
+   is serving (section 10.4, step 6).
+
+## 9. Rotation: "rotate first"
+
+After any doubt about a secret, rotate it **first**, then investigate (M0's lesson). A secret in
+git history stays there forever: rotating is the only fix. **A suspected leak and a routine
+rotation follow different orders** (zara B2).
+
+### 9.1 A suspected leak: stop the damage first
+
+1. **Revoke the platform token first** (in the DigitalOcean console). Deploys can wait. The token
+   reaches every app in its team [to verify on the day], so whoever holds it could deploy a spec
+   or an image of their own.
+2. **Rotate every runtime secret the apps can read**: the app and purge passwords (9.3, the
+   emergency way), the Valkey password, and from M11 the model keys. For a model key, deactivate
+   the old key first (7.4), then create the new one. Secrets in the platform "can be visible to
+   other team members who can access the application's console" (a quote in the plan, facts (C)).
+3. **Check each app's deployment history** for a spec or an image you did not deploy (compare
+   with the GitHub Deployments record).
+4. Then create a new platform token (9.2's scopes), put it in the GitHub Environment, and deploy
+   the commit you trust.
+
+### 9.2 Routine rotation: create, replace, revoke
+
+| Secret | Where it lives | Routine order |
+|---|---|---|
+| **Anthropic key** (shesha's live runs now; a server key from M11) | shesha's terminal; from M11 the platform's secret store, pasted by shesha | create a new key in the dedicated workspace, put it in the secret store, redeploy, then deactivate the old key (7.4). In M10 no key is on any server. In a leak: 9.1 (deactivate first) |
+| **Voyage key** (the server's, from M11; shesha's own ingest key) | as above | the same order; how to create and deactivate: [to verify on the day] |
+| **Platform token** (the DigitalOcean API token the deploy uses) | a GitHub Environment secret, never a repository secret | create a new token in the VectaPilot-only team with the smallest scope set that can deploy (`app:read`, `app:update`, registry scopes only if DOCR; no `app:access_console`, no `database:*`) [to verify on the day], replace the Environment secret, revoke the old token, check the next deploy. It reaches every app in its team [to verify on the day], so the team holds nothing else. In a leak: 9.1 (revoke first) |
+| **App role password** | the platform's secret store (the app URL) | `vectapilot-db-provision` sets the role's password from the app URL, and running it again rotates it. Generate a new password (at least 32 characters, URL-safe [proposal]) in the secret store, then deploy: the release task provisions it. In a leak: 9.3 |
+| **Purge role password** | the secret store (the purge URL) | the same way; it must differ from the app's and the owner's |
+| **Owner password** | the secret store, and shesha's terminal | [to verify: how the provider's admin user resets it] |
+| **Valkey password** | the secret store (the Redis URLs) | [to verify: whether DigitalOcean can reset the default user's password] |
+| **A staff login link** | shesha's terminal only | it expires in 15 minutes and works once; if in doubt, `staff disable` revokes the member's sessions |
+
+GHCR needs no push secret: CI pushes with the workflow's own `GITHUB_TOKEN` on `main` only.
+
+> After PR 14: where each secret sits in the platform spec, and the order for a routine database
+> password change: whether the release task's new verifier and the instances' new URL change in
+> one deploy, and what customers see while old instances still hold the old password (new
+> connections fail until they are replaced).
+
+### 9.3 Emergency database password rotation (no green deploy needed)
+
+A leaked app or purge password must not wait for a deploy that may be red (zara S5):
+
+1. Generate the new password in the platform's secret store.
+2. From section 3's terminal, build the app and purge URLs with the new passwords (both are
+   required on a deployed database; an unchanged one is set again to the same value), then run
+   provisioning by hand, as in section 4.2:
+
+   ```sh
+   uv run vectapilot-db-provision        # must end "; database marked"
+   ```
+
+   The role now accepts only the new password. The running API's **new** connections fail until
+   it gets the new URL: accept that outage in a leak.
+3. **End the role's existing connections**, which keep working after a password change:
+   `SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename = 'vectapilot_app';`
+   [to verify: which role may terminate them on the managed database].
+4. Redeploy, so the instances read the new URL from the secret store.
+5. Check the database's trusted sources: only the apps and, for the moment, your own address.
+
+## 10. Backups, the restore drill, and what restoring does to purged rows
+
+### 10.1 What the platform keeps
+
+Managed daily backups and point-in-time recovery, "limited to the last 7 days", restored "to a
+new node" (quotes in the plan, facts (C); [to verify on the day]). Where backups are stored, and
+for how long daily backups are kept: [to verify].
+
+### 10.2 What restoring does to purged rows
+
+- **A restore brings purged rows back.** A backup taken before a purge still holds the rows that
+  purge deleted, and the text it blanked.
+- So **the real retention promise is row retention plus backup retention.** A hand-off's text
+  kept 30 days is really "30 days, then gone from the live database, then gone from backups after
+  the backup retention" (up to 7 more days of point-in-time recovery, plus the daily backups'
+  retention [to verify]).
+- After a restore, the returned rows are already past their expiry. The app does not show them.
+  Run one purge by hand right away (10.4, step 6) rather than waiting for the schedule: it
+  deletes them again and **blanks the hand-offs' text again**.
+- **The new cluster's backups now hold the reappeared text too**, for another backup retention
+  period, even after that purge.
+- **A restore rolls back every business together** (D20). There is no per-business restore.
+- Roles are cluster-wide. A whole-cluster restore should bring back the roles' passwords as they
+  were at the restore point [to verify on the managed service]. 10.4 provisions again.
+
+### 10.3 The restore drill (D20; PR 17)
+
+Once on staging in M10, timed and recorded (date, commit, platform) in the M10 note.
+
+1. **Keep staging idle** for the drill: no demo, no smoke, and **no purge** (suspend the
+   schedule; > After PR 14: how). Otherwise the counts move between the two readings.
+2. **Record the row counts per business** on the source and the time **T** (10.5).
+3. **Restore to a new node at T** (in the console; shesha's).
+4. Follow 10.4 on the restored node.
+5. **Compare row counts per business** with step 2's (10.5).
+6. Record the duration from the start of the restore to a passing preflight.
+7. **Destroy the drill node the same day** (zara S3). Its backups and its copy of every purged
+   row go with it (whether a destroyed cluster's backups survive, and for how long: [to verify]).
+
+> After PR 14: the mechanics of pointing the stack at a restored node (new host, so new URLs in
+> the secret store, then a deploy), and of destroying the drill node.
+
+### 10.4 After any restore: the checklist (zara S1)
+
+A restore to time T silently undoes every change made after T. Before you discard the old node:
+
+1. **Read the old node's `owner_audit` rows after T** (per business, as the owner, the same way
+   as 10.5). They say which owner commands to repeat. They, and `tool_audit`'s rows after T, are
+   **lost** on the restored node; keep the old node until you have read them.
+2. **Re-apply each change made after T:** every `owner paid-calls|tool-writes disable` and every
+   `staff disable` (section 6). Staff sessions revoked after T **come back** on the restored node:
+   `staff disable` revokes them again.
+3. **Re-rotate the owner password** (the restored cluster holds the old one).
+4. **Check the trusted sources** on the new node [to verify: whether a restore copies them].
+5. **Provision, then the preflight's second pass** (section 4.2's by-hand commands), from a
+   checkout of the deployed SHA, with the template's embedding settings exported:
+
+   ```sh
+   export VECTAPILOT_EMBEDDINGS_PROVIDER=<template value> VECTAPILOT_EMBEDDINGS_MODEL=<template value>
+   export VECTAPILOT_EMBEDDINGS_DIMENSION=<template value> VECTAPILOT_CORPUS_DIR=../../data/sample
+   uv run vectapilot-db-provision                                     # must end "; database marked"
+   uv run python -m vectapilot_api.deploy preflight --after-migrate   # must say "preflight passed"
+   ```
+
+   Then check the text-search probe: if it changed, or `datcollversion` differs from
+   `pg_database_collation_actual_version()`, rebuild `tsv` before serving (section 13).
+6. **Once the restored node is serving, run one purge by hand, not a dry run** (section 8.5's
+   terminal, without `--dry-run`). It deletes the reappeared expired rows and blanks the
+   hand-offs' text again.
+
+### 10.5 Row counts per business
+
+No command does this yet. The plan proposes one from diego, before PR 17, with zara's
+requirements (ledger). Until it exists [proposal, not tested]:
+
+- **Never a psql URL with a password in it.** `psql` is not installed on shesha's machine, and
+  installing it is a global install, which needs shesha's yes first (rule 1).
+- With `psql`, connect through its own variables and let it prompt for the password (pasted from
+  the secret store):
+
+  ```sh
+  export PGHOST=<host> PGPORT=<port> PGUSER=vectapilot PGDATABASE=vectapilot
+  export PGSSLMODE=verify-full PGSSLROOTCERT=<path to the provider's CA file>
+  psql
+  ```
+
+  then, per business, in one read-only transaction:
+
+  ```sql
+  BEGIN READ ONLY;
+  SELECT set_config('app.business_id', '<business id>', true);
+  SELECT count(*) FROM documents;   -- then chunks, handoffs, sessions, ... (the canary's table list)
+  COMMIT;
+  ```
+
+- Business ids come from configuration (`data/sample/*/manifest.json`), never from the database.
+  With no business set, FORCE row-level security shows the owner zero rows, which looks like an
+  empty database.
+
+## 11. Creating the database (first time; ananya M1, D10 (a))
+
+The provider's admin user does only three things, once [whether it can: to verify on the day]:
+
+1. Create the owner role `vectapilot`: LOGIN, NOSUPERUSER, CREATEROLE, NOBYPASSRLS.
+2. Create the database explicitly, not the provider's default database:
+   `CREATE DATABASE vectapilot TEMPLATE template0 ENCODING 'UTF8' LOCALE '<explicit locale>'
+   OWNER vectapilot;`. Which locale: [to decide on the day]. The preflight records it, and the
+   text-search probe decides whether it works.
+3. Create the `vector` extension in that database, if the owner cannot (migration 0001 runs
+   `CREATE EXTENSION IF NOT EXISTS vector`).
+
+Why it matters:
+- The owner must **own the database**. Provisioning writes the marker with `COMMENT ON DATABASE`,
+  which only the database's owner may do. Since PostgreSQL 15 `public` belongs to
+  `pg_database_owner` too.
+- The owner must **not** have BYPASSRLS. FORCE row-level security then binds it too, and the
+  preflight checks `rolbypassrls`.
+- A NOSUPERUSER owner needs CREATEROLE, and must have created the app role, to set its password
+  (PR 5's S1 finding).
+- If the admin user cannot do these steps, D10 and D1 return to shesha.
+
+## 12. Major Postgres upgrades: dump and restore only (ananya M2, ADR 0014)
+
+No major upgrade happens in M10. When one is due:
+
+- **Never the console's in-place major upgrade.** `pg_upgrade` refuses 0005's `regconfig` column
+  ("reg* data types in user tables"). 0005's own route (downgrade, upgrade, re-upgrade) fails
+  under a NOBYPASSRLS owner: the backfill sees no rows, and `SET NOT NULL` stops with 23502 as
+  soon as a chunk exists. Whether the console uses `pg_upgrade`: [to verify].
+- **Upgrade by dump and restore** to a new cluster. `pg_dump` writes `ts_config` by name and
+  leaves `tsv` out, so the restore recomputes `tsv` under the new server's library.
+- **The role that runs the dump must be able to read FORCE row-level-security tables**: a
+  superuser or a BYPASSRLS role (D10's criterion). The owner `vectapilot` cannot. DigitalOcean
+  gives no superuser [to verify; a quote in the plan says "users cannot access the `superuser`
+  role"]; whether its admin user has BYPASSRLS is [to verify] (only an unofficial community post
+  says so). **Name the role here once it is verified.** If no role can, D10 and D1 reopen.
+- **Never `--enable-row-security`.** Without it, `pg_dump` turns row-level security off for its
+  session, and a role that would be filtered gets an error, which is what you want. With it, the
+  policies apply: with no `app.business_id` set the business policy matches no row, so **every
+  table is written empty, with no error**. Worse, `PGOPTIONS='-c app.business_id=<id>'` makes a
+  dump of **one business that looks complete**. `COPY FROM` into a table with row-level security
+  is refused too, so the restore needs the same kind of role. (PostgreSQL behaviours to confirm on
+  18: [to verify].)
+
+**The procedure** [proposal; zara S4]:
+1. Create the new cluster and database as in section 11.
+2. **Create the roles before restoring**: the owner `vectapilot`, and `vectapilot_app` and
+   `vectapilot_purge` with the same attributes as migrations 0002 and 0017 (NOLOGIN; provisioning
+   gives them their logins). Roles are cluster-wide, so `pg_dump` does not carry them, and the
+   dump's grants and policies name them.
+3. **Stream, never store**: `pg_dump -Fc` from the old cluster piped straight into `pg_restore
+   --exit-on-error --single-transaction` on the new one, so no dump file is ever at rest. Run it
+   only on a machine where no agent runs, with both connections built as in 10.5 (no password in
+   a URL).
+4. **Check ownership**: every table's `tableowner` in `pg_tables` is `vectapilot` [to verify that
+   the restore preserves it].
+5. **Compare `pg_policies` counts** between the old and the new cluster.
+6. Provision (passwords and the marker; whether the database comment survives the dump: [to
+   verify]), then `preflight --after-migrate` (section 4.2).
+7. **Compare row counts per business** between the old and the new cluster (10.5). Business ids
+   come from configuration.
+
+## 13. Rebuilding `tsv` (ananya M2, m1)
+
+`tsv` is computed when a chunk is written, with the database's text library at that time. After
+a glibc, ICU or locale change, or a restore onto a newer library, stored values can differ from
+what the server would compute now.
+
+- **Trigger:** the preflight's text-search probe changes, or `datcollversion` differs from
+  `pg_database_collation_actual_version()`.
+- **Options** [proposal; to verify on PostgreSQL 18], each inside a migration:
+  - `ALTER TABLE chunks ALTER COLUMN tsv SET EXPRESSION AS (to_tsvector(ts_config, content))`,
+    a physical rewrite, so row-level security does not apply;
+  - or a `NO FORCE … FORCE` pair around the rebuild inside one migration transaction.
+- Rebuild before the stack serves again. It is a table rewrite under a lock (section 4.5).
+
+## 14. Changing the embedding model (ananya M4)
+
+Search refuses mixed models (`require_one_model` raises `ReindexRequired`). The widget turns that
+into a hand-off, never an error, so a mismatch is safe but **silent**.
+
+1. Commit the new model to the environment's template (`deploy/env/<environment>.env`) on `main`.
+2. **Reindex first**, per business, from section 3's terminal (paid templates need `--max-usd`;
+   shesha's alone):
+
+   ```sh
+   uv run python -m vectapilot_api.kb reindex --business <id> [--max-usd X]
+   ```
+
+   It re-embeds every chunk whose model is not the template's and switches them all in one
+   transaction.
+3. **Then deploy** the API with the new model. The release task carries the same embedding
+   settings as the API, so the preflight's model check now passes.
+4. **The window:** between step 2 and step 3, the running API still uses the old model, so every
+   `rag` turn of that business hands off. Keep the window short. In M10 every turn hands off
+   anyway (the router is off).
+
+If you deploy first instead, production's preflight fails (a chunk under another model) and
+staging's warns.
+
+> After PR 14: whether `kb reindex` may run from a `main` commit that is newer than the deployed
+> one. PR 8's follow-up N2 would pin HEAD to the deployed commit, which makes step 2 impossible
+> before step 3. zara's proposal (a ledger row in the plan; section 18): `kb reindex` alone may
+> read a newer `main` template, because it re-embeds stored chunks and reads no corpus file;
+> `kb ingest` stays pinned to the deployed commit.
+
+## 15. Staging's life cycle (R11, D5 (a))
+
+1. **Start** it only for a demo or a drill.
+   > After PR 14: how to resume or create the two apps and the databases, and what a fresh
+   > deploy needs.
+2. **Prepare** a fresh database: register the businesses, ingest their documents with the fake
+   embedder, add staff (section 6). Then run the smoke.
+3. **Demo or drill.** The pages say it is a synthetic, hand-off-only demo, with the "do not enter
+   personal information" banner.
+4. **Purge** its hand-offs and extractions after each demo or drill (R11). Today:
+   - the scheduled purge blanks hand-offs' text only once they have expired
+     (`handoff_retention_days`, at least 1 day; 30 in the sample files [placeholder]);
+   - **nothing on a deployed stack blanks an unexpired hand-off** (`staff purge-handoffs` is
+     refused there);
+   - extractions: the admin upload answers 503 until M7's H1, so staging holds none yet.
+5. **Destroy it; pausing is not enough for R11** (zara S9). A paused stack keeps every hand-off's
+   text for up to 30 days [placeholder] plus the backup retention. **Destroying staging is the
+   purge.** Whether App Platform apps and the managed databases can be paused, whether a paused database
+   still bills, and whether a destroyed cluster's backups survive (and for how long): [to verify
+   on the day].
+
+**Open question for shesha (E3b; recorded here, not decided):** how should staging's unexpired
+hand-offs be cleared after a demo? zara's view: neither a blanket `handoff_retention_days = 1`
+nor a "blank now" command in M10. `retention_days` is copied from the shared widget file when a
+hand-off is created, so a staging value needs a committed staging widget folder. **Destroying
+staging after a demo is the real purge.** A request-based erasure command belongs with E3 in M11
+(the plan proposes E3c), and never to the purge role.
+
+## 16. First runs: what to check and record
+
+### 16.1 The first staging deploy (PR 17)
+
+- The preflight's recorded lines: server major, pgvector version, the text-search probe and the
+  locale fields, role attributes (the owner's `rolbypassrls` included), FORCE on every
+  `business_id` table, the marker.
+- A `local` command pointed at staging's database refuses (the marker).
+- The digest deployed equals the one CI pushed for that SHA on `main`.
+- The smoke's output, with its "screen fails closed" line.
+- The container memory used, against the plan size (ledger A14). A plumbing measurement.
+- The first scheduled purge's `--dry-run` (section 8.5).
+
+### 16.2 The first live (paid) run, M11 (zara's PR 10 review)
+
+- **N9, Voyage's billed tokens:** compare the tokens Voyage bills with the bound the budgeted
+  embedder reserves for (`embedding_reservation_micro_usd`). A bill above the bound means the
+  reservation undercounts, and it must change before real traffic.
+- **N10, `tool_writes` at proposal time:** today the switch stops the write at confirm, so a
+  customer can still be shown a card that will fail. Hiding the proposal while writes are off is
+  a UX follow-up, not a safety gap (nothing is written).
+- **N11, every paid path through the budget and the switch:** extraction, knowledge-base
+  ingestion and any later paid path must call the budgeted gateway or the budgeted embedder, so
+  `paid_calls` and the per-business cap stop them too. Until then they stay behind
+  `api_allow_paid_llm` and the global switches.
+- **Before production's first paid boot** (D4 (a)): Q4c answered; `guard_routes = on` with M7's H1
+  matcher; the budgeted embedder; M5's and M4's H1s and the router; a dedicated Anthropic
+  workspace with its spend limit; a dedicated Voyage key with a verified spend limit, or a written
+  statement that none exists and the budget is the only cap; a non-synthetic spend file whose daily
+  caps × 31 fit `provider_monthly_limit_usd`.
+
+## 17. Facts to verify on the day
+
+Each one is [to verify]. Read it from the provider's own docs or console, date it, and record it.
+If one fails, D1 returns to shesha.
+
+**DigitalOcean: App Platform and edge**
+- [ ] The request timeout (community threads, unofficial, say 100 s). It must stay above
+  `widget_turn_bound_seconds` + 5 s.
+- [ ] Whether a rollback re-runs the pre-deploy (release) job.
+- [ ] Whether a failed pre-deploy job blocks the deploy (the plan quotes "blocks deployment").
+- [ ] Whether a new deployment whose health check fails leaves the old instances serving (7.3).
+- [ ] The health-check `timeout_seconds`, drain and SIGTERM grace, and how many instances are
+  replaced at a time.
+- [ ] The CDN's cache-status header name and values (`cf-cache-status`? `hit`, `stale`,
+  `updating`, `revalidated`?) (zara's answer 8).
+- [ ] Which client-address header the platform sets and trusts (`do-connecting-ip`?) (zara's
+  answer 8).
+- [ ] The platform proxy's addresses or networks, for `FORWARDED_ALLOW_IPS` (zara's answer 8).
+- [ ] That App Platform accepts a GHCR image by digest (known only from a search summary).
+- [ ] Whether a scheduled job can alert on failure (8.2).
+- [ ] Whether apps can be paused, and what a paused stack bills (15).
+- [ ] How App Platform decides cutover: does traffic move once `/healthz` passes (4.3)?
+- [ ] Log retention, and where logs, backups and the registry are stored.
+- [ ] The release job's cost.
+
+**DigitalOcean: accounts and tokens**
+- [ ] The smallest token scope set that can deploy (no `database:*`, no `app:access_console`), and
+  whether `app:read` returns environment values.
+- [ ] A short-lived trusted-source entry for shesha's address on the managed database.
+- [ ] That the token reaches every app in its team (the plan reads no per-project scope).
+
+**DigitalOcean: Managed PostgreSQL**
+- [ ] The installed `vector` version (the preflight needs at least 0.8.2), and whether the quoted
+  1 GiB node belongs to the product line whose page lists `vector`.
+- [ ] Whether the admin user `doadmin` has BYPASSRLS.
+- [ ] Whether the admin user can create the owner role, the database explicitly (`TEMPLATE
+  template0`, `ENCODING 'UTF8'`, an explicit locale, `OWNER vectapilot`) and the `vector`
+  extension.
+- [ ] Which role can dump and restore the FORCE row-level-security tables.
+- [ ] Whether the console's in-place major upgrade uses `pg_upgrade`.
+- [ ] Point-in-time recovery's 7 days, restore to a new node, on-demand backups, daily backup
+  retention.
+- [ ] The backend connections of the chosen node (the plan quotes 22 on 1 GiB).
+- [ ] Where to download the CA certificate, and that `verify-full` works with it.
+- [ ] How the owner's password is reset.
+- [ ] That "users cannot access the `superuser` role" still holds (12).
+- [ ] Whether a restore copies the trusted sources (10.4), and whether the restored cluster
+  brings back the roles' passwords as of the restore point (10.2).
+- [ ] Whether a destroyed cluster's backups survive, and for how long (10.3, 15).
+- [ ] Which role may end another role's connections (`pg_terminate_backend`) (9.3).
+
+**DigitalOcean: Managed Valkey**
+- [ ] Whether it persists data, and its eviction policy (budget and limit keys need
+  `noeviction`).
+- [ ] Whether its certificate chains to a public CA (if not, PR 14 adds a CA-file setting).
+- [ ] Whether the default user's password can be reset.
+
+**PostgreSQL 18 behaviours**
+- [ ] `pg_dump` errors on FORCE row-level-security tables for a role without BYPASSRLS; with
+  `--enable-row-security` it writes silently empty tables; `COPY FROM` into a table with
+  row-level security is refused.
+- [ ] Whether a database comment survives a dump and restore.
+- [ ] Whether `pg_restore` keeps `tableowner = 'vectapilot'` when run as the admin role (12).
+- [ ] The two `tsv` rebuild options (section 13).
+
+**GitHub**
+- [ ] Whether required reviewers on Environments are available for this repository's plan.
+- [ ] The GraphQL mutation that approves a pending deployment (`approveDeployments`?) in
+  GitHub's GraphQL reference (section 1).
+- [ ] DigitalOcean's deploy action: its name, publisher and commit SHA, checked with `gh api`,
+  then proposed under rule 11.
+
+**Anthropic and Voyage** (shesha, from their docs or dashboards)
+- [ ] Anthropic: the Admin API key `status` values, the workspace spend-limit error (both quoted
+  in the plan; re-read).
+- [ ] Voyage: API region and data residency, whether a provider spend limit exists, whether the
+  training opt-out is done, Hindi and Telugu support, how to deactivate a key, and how billed
+  tokens are reported (16.2, N9).
+
+## 18. Open questions for shesha
+
+Each one is a question, not a decision. The recommendation comes first: zara's view from her
+review of this runbook (2026-12-17), unless it says otherwise. The plan records each as a
+proposal for shesha.
+
+1. **A global stop for production** (7.3). With `api_allow_paid_llm` false, production does not
+   start, and the old instances may keep serving. Recommendation: before production's first paid
+   boot, build and drill a global stop that keeps production handing off. Smallest design:
+   `owner paid-calls disable --all-configured` [proposal; not built: today the command takes one
+   `--business`]. Drop the redeploy switch from PR 10's "three switches" wording (the plan's
+   ledger E5).
+2. **Staging's unexpired hand-offs** (E3b, section 15). Recommendation: destroy staging after each
+   demo. Pausing does not satisfy R11.
+3. **Erasure on a deployed stack** (8.4, 10.2): a business removed from the manifests, and a
+   request to erase one person's data, have no path today. Recommendation: E3c, an owner-run,
+   audited erasure per request and per departed business, never the purge role, in M11 with Q4c.
+   Until then, the interim rule in 8.4.
+4. **Reindex before deploy versus HEAD pinned to the deployed commit** (section 14).
+   Recommendation: `kb reindex` alone may read a newer `main` template, because it re-embeds
+   stored chunks and reads no corpus file; `kb ingest` stays pinned.
+5. **A per-business row-count command** (10.5). Recommendation: diego builds a small read-only
+   owner command before PR 17's restore drill, to zara's requirements (ledger), instead of manual
+   SQL.
+6. **zara's smoke recommendations** (4.3): five stay undecided; she withdrew the one about
+   purging the smoke's hand-offs.
+7. **D35 (b) before the first real deploy** (section 1). Recommendation: the separate agent token
+   comes before the first real deploy, not "later", and more deny patterns are added meanwhile.
+   This blocks PR 14's merge.
+8. **An explicit smoke environment allowlist** (4.3). Recommendation: in code before PR 14 writes
+   `deploy/env/production.env`, so production stays refused by a rule, not by a missing file.
+9. **Refuse `SSLKEYLOGFILE` in code** (section 3). Recommendation: `require_tls` refuses a set
+   `SSLKEYLOGFILE` outside the plain environments, so a TLS key log can never record an owner
+   session (a ledger row; a code change for diego).
+10. **A hold that does not travel with the image** (4.4, 8.3). Recommendation: an M11 ledger row,
+    so a rollback can never close an open window by accident.
+
+## 19. Placeholders left for PR 14
+
+1. 4.1: the repository-only dry run and its report.
+2. 4.2: the deploy command, its inputs, the Environment approval and the app order.
+3. 4.3: where the smoke runs and how exit 1 starts the rollback.
+4. 4.3: the GitHub Deployments record and the run summary.
+5. 4.4: the rollback command and how it resolves the target digest.
+6. 4.4: suspending and resuming the purge schedule; refusing a rollback that closes an open
+   window.
+7. 5: graceful shutdown, drain, instances replaced at a time.
+8. 6: `VECTAPILOT_STAFF_PUBLIC_ORIGIN` in `staging.env`, and `production.env`.
+9. 7.3: where `api_allow_paid_llm` lives in the spec, and the redeploy.
+10. 8.2: the purge's schedule entry, its alert on exit 1, and its log.
+11. 9.2: where each secret sits in the spec, and the order for a routine database password change.
+12. 10.3: pointing the stack at a restored node, and destroying the drill node.
+13. 14: whether `kb reindex` may run ahead of the deployed commit.
+14. 15: starting, resuming, pausing and destroying staging in platform terms.

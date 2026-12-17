@@ -47,5 +47,6 @@ Errors name the file and the location, never a value.
 **The scheduled purge** (`python -m vectapilot_api.retention purge [--dry-run]`) runs as the narrow
 `vectapilot_purge` role (migration 0017): it deletes each business's expired rows from a closed
 list of tables (the trace store, expired turns and their ratings, expired extractions with their
-fields and review decisions), one business per transaction, and never touches hand-offs,
-`tool_audit` or `owner_audit`.
+fields and review decisions), one business per transaction. Since E3b (migration 0018) it also
+blanks the text columns of expired hand-offs that still hold text (the row, its status and labels
+stay). It never touches `tool_audit` or `owner_audit`.
