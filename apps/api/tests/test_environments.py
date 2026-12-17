@@ -1,8 +1,8 @@
 """M10 PR 5 (R6, D3, D11; ADR 0021 decision 3): the environments, named in one place.
 
-- `staging` and `production` are absent from every local-only set, with one named exception
-  (`SANDBOX_RESET_ENVIRONMENTS`, D11), table-driven; a new `*_ENVIRONMENTS` set fails here until
-  it is classified.
+- `staging` and `production` are absent from every local-only set, with two named exceptions
+  (`SANDBOX_RESET_ENVIRONMENTS`, D11; `config.SMOKE_ENVIRONMENTS`, ledger N9), table-driven; a
+  new `*_ENVIRONMENTS` set fails here until it is classified.
 - No `"production"` literal outside `config.py`, no comparison with a deployed environment's
   name anywhere (static: the sets are the only place a deployed environment is named).
 - Every settings class reads `.env` only outside the deployed environments.
@@ -59,9 +59,10 @@ LOCAL_ONLY: Final[dict[str, frozenset[str]]] = {
 """Every local-only allowlist, with the value it must hold (none names a deployed environment)."""
 EXCEPTION: Final[dict[str, frozenset[str]]] = {
     "tools.sandbox.SANDBOX_RESET_ENVIRONMENTS": frozenset({"local", "test", "ci", "staging"}),
+    "config.SMOKE_ENVIRONMENTS": frozenset({"local", "test", "ci", "staging"}),
 }
-"""The one named exception (D11 (a), D34 (a)): the sandbox reset runs on staging, never in
-production."""
+"""The named exceptions, each on staging and never in production: the sandbox reset (D11 (a),
+D34 (a)) and the deploy smoke (ledger N9, 2026-12-17)."""
 DEPLOYED_RULES: Final[dict[str, frozenset[str]]] = {
     "config.DEPLOYED_ENVIRONMENTS": frozenset({"staging", "production"}),
     "config.ZERO_COST_ENVIRONMENTS": frozenset({"staging"}),
@@ -135,10 +136,18 @@ def test_no_local_only_set_names_a_deployed_environment(name: str) -> None:
     assert not environment_sets()[name] & {"staging", "production"}
 
 
-def test_the_one_exception_admits_staging_and_never_production() -> None:
-    [(name, value)] = EXCEPTION.items()
-    assert environment_sets()[name] == value
-    assert "production" not in value
+def test_the_exceptions_are_the_sandbox_reset_and_the_smoke() -> None:
+    assert sorted(EXCEPTION) == [
+        "config.SMOKE_ENVIRONMENTS",
+        "tools.sandbox.SANDBOX_RESET_ENVIRONMENTS",
+    ]
+
+
+@pytest.mark.parametrize("name", sorted(EXCEPTION))
+def test_each_exception_admits_staging_and_never_production(name: str) -> None:
+    assert environment_sets()[name] == EXCEPTION[name]
+    assert "staging" in EXCEPTION[name]
+    assert "production" not in EXCEPTION[name]
 
 
 # ── R6: no deployed environment's name outside config.py ─────────────────────────────────────

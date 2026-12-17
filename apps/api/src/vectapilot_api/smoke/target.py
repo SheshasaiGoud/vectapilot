@@ -4,7 +4,13 @@ A `Target` is the environment, the two origins (D7 (a): the widget app and the s
 its own hostname), the sample businesses it probes and the client window it expects. `target()`
 builds one or raises `Refused`, whose message names rules and arguments, never a value (R7):
 
-- **The environment** is one of `config.Environment`'s names. **Local, test and ci**
+- **The environment** is one of `config.SMOKE_ENVIRONMENTS`, written out: local, test, ci and
+  staging (the M10 plan's ledger N9; zara S7 on the runbook draft). **Production is refused by
+  decision**, first, before an origin is checked or a template read, and whether or not
+  `deploy/env/production.env` exists: on production the smoke would queue urgent hand-offs for
+  real staff and open real session windows. Until 2026-12-17 it was refused only because no
+  production template existed, which PR 14 will change; the allowlist makes it a rule that
+  changes only when that ledger row does. **Local, test and ci**
   (`config.LOCAL_ENVIRONMENTS`) need both origins on a loopback host (127.0.0.1, localhost or
   ::1), as the convoeval driver does. A **deployed** one (`config.DEPLOYED_ENVIRONMENTS`) needs
   both on https and on a DNS name (zara's review, S4): letters, digits and hyphens in two or more
@@ -22,8 +28,8 @@ builds one or raises `Refused`, whose message names rules and arguments, never a
   environment's committed template, `deploy/env/<environment>.env` at HEAD
   (`envtemplate.SESSION_LIMIT_CLIENT` and `SESSION_LIMIT_BUSINESS`), the file PR 14 renders the
   platform spec from, so the smoke probes the number the stack runs; `--session-client-limit` and
-  `--session-business-limit` are then only an assertion, refused on a mismatch. No template (today:
-  production) is refused. On local, test and ci (no template) the two arguments are required.
+  `--session-business-limit` are then only an assertion, refused on a mismatch. No template is
+  refused. On local, test and ci (no template) the two arguments are required.
   N is at most `MAX_CLIENT_WINDOW` [proposal]: the check sends N + 1 session creations. M must be
   larger than N, or a 429 at N + 1 could come from the business's window and prove nothing about
   the client's (Settings already requires client <= business; equal is the case refused here).
@@ -45,6 +51,7 @@ from vectapilot_api.config import (
     LOCAL_ENVIRONMENTS,
     PROCESS_ENV_ONLY,
     PROVIDER_KEY_ENV_VARS,
+    SMOKE_ENVIRONMENTS,
     Environment,
 )
 from vectapilot_api.deploy.envtemplate import (
@@ -56,6 +63,11 @@ from vectapilot_api.deploy.envtemplate import (
 )
 
 ENVIRONMENTS: Final[tuple[str, ...]] = get_args(Environment)
+NOT_ALLOWED: Final = (
+    "--environment must be local, test, ci or staging: production is refused by decision (the M10"
+    " plan's ledger N9: the smoke queues urgent hand-offs for staff and opens session windows),"
+    " with or without a committed template, until that ledger row changes"
+)
 LOOPBACK_HOSTS: Final = frozenset({"127.0.0.1", "localhost", "::1"})
 """As `convoeval.driver.LOOPBACK_HOSTS`: this machine, written three ways."""
 DNS_NAME: Final = re.compile(r"[a-z0-9-]+(\.[a-z0-9-]+)+")
@@ -211,6 +223,8 @@ def target(
     """A checked `Target` (module docstring), or `Refused`."""
     if environment not in ENVIRONMENTS:
         raise Refused("--environment is not a known environment")
+    if environment not in SMOKE_ENVIRONMENTS:  # ledger N9: before any origin or template read
+        raise Refused(NOT_ALLOWED)
     widget = origin(widget_origin, "--widget-origin", environment)
     staff = origin(staff_origin, "--staff-origin", environment)
     if len(set(businesses)) != len(businesses) or len(businesses) < MIN_BUSINESSES:
