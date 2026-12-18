@@ -179,6 +179,11 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
 - `uv run python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` —
   M10 PR 7 read-only owner check of a target database before migrating (the release task, the
   restore drill); exit 0 no miss · 1 a miss, refused or failed · 2 bad arguments
+- `uv run python -m vectapilot_api.rowcount count [--corpus-dir DIR] [--summary FILE]` — ledger N7
+  read-only owner row counts per configured business (the canary's tables, plus expired hand-offs
+  still holding text) for the restore drill (runbook §10.5); one node, or two with
+  `VECTAPILOT_RESTORED_DATABASE_URL` (refuses the same database twice); exit 0 equal or counted ·
+  1 differ, incomplete, unregistered (deployed) or refused · 2 bad arguments or cannot run
 
 Team site (run inside `apps/web/`):
 - `npm run dev` — local dev server at http://localhost:3000
@@ -439,8 +444,10 @@ Planned: `scripts/`.
   shesha decided 2026-12-16 (ADR 0021's amendments): "no verdict" and an unreviewed leak exit
   block `pilot`; deployed KB ingest reads only HEAD's files; dashboard polls never renew the idle
   window. E3b (release blocker): the scheduled purge blanks expired hand-offs' text as
-  `vectapilot_purge` (migration 0018, head; `m10/handoff-purge`). Still to build: PR 14 deploy
-  workflow (waits on D35's deny rules), PR 15 smoke, PR 16 runbook.
+  `vectapilot_purge` (#129, migration 0018, head). 2026-12-17: PR 15 smoke (#130), PR 16 runbook
+  (#131, `docs/runbooks/deploy.md`, drafted before PR 14), smoke allowlist (#132, ledger N9);
+  2026-12-18: `SSLKEYLOGFILE` refused for database TLS (#133, N8), the row-count command (N7,
+  `m10/rowcount`). Still to build: PR 14 deploy workflow (waits on D35's deny rules).
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings
   (D35's deny rules, `main`-only GitHub Environments with reviewers, the GHCR package public,
