@@ -87,13 +87,15 @@ pattern (D11 (a)):
    [to verify on the day: whether a short-lived entry is possible]). Remove it afterwards.
 3. Work from a checkout of the deployed commit, in `apps/api/`. The knowledge-base commands read
    the template and the corpus from HEAD, so HEAD decides what they do.
-4. Turn off shell history and TLS key logging, set the target and the provider's CA file
+4. Turn off shell history, TLS key logging and the TLS variables that could change what a TLS
+   client trusts or which versions it allows, set the target and the provider's CA file
    (public, not a secret), then build the URL in the shell. The password is **pasted from the
    secret store, never typed**, and never goes into a file, an editor, Notes, a profile or
    history (macOS zsh):
 
    ```sh
-   unset HISTFILE SSLKEYLOGFILE                 # no history file; no TLS key log
+   unset HISTFILE SSLKEYLOGFILE SSL_CERT_FILE SSL_CERT_DIR OPENSSL_CONF PGSSLCRL PGSSLMINPROTOCOLVERSION PGSSLMAXPROTOCOLVERSION
+                                                # no history file; no TLS key log, planted CA, OpenSSL config or TLS version change
    export VECTAPILOT_ENVIRONMENT=staging        # the target: the marker must agree
    export VECTAPILOT_OWNER_ACTOR=<your-slug>    # self-asserted, never an e-mail; not "local"
    export PGSSLROOTCERT=<path to the provider's CA file>   # [to verify: where to download it]
@@ -103,9 +105,14 @@ pattern (D11 (a)):
    pbcopy < /dev/null                           # clear the clipboard
    ```
 
-   The commands refuse a set `SSLKEYLOGFILE` before connecting to a staging or production
-   database (ledger N8); the `unset` stays as defence in depth, because not every TLS client in
-   the process checks it (Redis' does not yet).
+   The commands refuse these before connecting to a staging or production database or Redis
+   (ledger N8): the database's TLS refuses `SSLKEYLOGFILE`, `PGSSLCRL`,
+   `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION` and `OPENSSL_CONF`, Redis' TLS (the API,
+   `cache purge`) `SSLKEYLOGFILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and `OPENSSL_CONF`. The `unset`
+   stays as defence in depth, because not every TLS client checks them: on Linux (PR 14's
+   runner) the deploy smoke's HTTPS client trusts a CA named by `SSL_CERT_FILE`/`SSL_CERT_DIR`
+   through truststore (and reads `OPENSSL_CONF`'s settings); it never writes a key log.
+   `PGSSLROOTCERT` is set on purpose: it is the trust anchor.
 
    **The URL shape is exact:** `postgresql+asyncpg://<role>:<password>@<host>:<port>/vectapilot?ssl=verify-full`.
    The console's own connection string (`postgresql://…?sslmode=require`) is refused: only
@@ -1046,6 +1053,10 @@ If one fails, D1 returns to shesha.
 - [ ] Whether a destroyed cluster's backups survive, and for how long (10.3, 15).
 - [ ] Which role may end another role's connections (`pg_terminate_backend`) (9.3).
 
+- [ ] That the platform sets none of `OPENSSL_CONF`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
+  `SSLKEYLOGFILE` or `PGSSL*` in the apps' or the jobs' environment: a deployed API and every
+  command refuse them (ledger N8), so one set by the platform stops startup.
+
 **DigitalOcean: Managed Valkey**
 - [ ] Whether it persists data, and its eviction policy (budget and limit keys need
   `noeviction`).
@@ -1110,10 +1121,16 @@ proposal for shesha.
    choice to build it before PR 14): production is refused by a rule in code, not by a missing
    file. What stays open: whether the smoke should ever run on production, and in what form
    (it queues urgent hand-offs for real staff); until shesha decides, it is refused.
-9. **Refuse `SSLKEYLOGFILE` in code** (section 3). Built for the database on 2026-12-17 (ledger
-   N8): `require_tls` refuses a set `SSLKEYLOGFILE` outside the plain environments, so a TLS key
-   log can never record an owner session's database traffic. Still open: the same refusal for
-   Redis' TLS, whose client also reads it. Keep the `unset` in section 3 either way.
+9. **Refuse `SSLKEYLOGFILE` in code** (section 3). Built for the database on 2026-12-17 and for
+   Redis on 2026-12-18 (ledger N8): outside the plain environments `require_tls` refuses a set
+   `SSLKEYLOGFILE`, `PGSSLCRL`, `PGSSLMINPROTOCOLVERSION`, `PGSSLMAXPROTOCOLVERSION` or
+   `OPENSSL_CONF`, and the API's Settings and `cache purge` refuse `SSLKEYLOGFILE`,
+   `SSL_CERT_FILE`, `SSL_CERT_DIR` or `OPENSSL_CONF` for Redis. So, outside local, test and ci,
+   for the variables named, a TLS key log can never record an owner session and no planted CA,
+   OpenSSL configuration or version setting reaches either TLS client. Still open (proposals,
+   ledger N11-N14): requiring and pinning `PGSSLROOTCERT`, the deploy smoke's HTTPS client,
+   `~/.postgresql/root.crl` on an owner's machine, and a local-host rule for Redis. Keep the
+   `unset` in section 3 either way.
 10. **A hold that does not travel with the image** (4.4, 8.3). Recommendation: an M11 ledger row,
     so a rollback can never close an open window by accident.
 

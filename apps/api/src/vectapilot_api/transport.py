@@ -23,6 +23,19 @@ Outside the plain environments the process's environment must also not hold `SSL
 written to that file, and the file plus a capture decrypts the traffic. `SSL_CERT_FILE` and
 `SSL_CERT_DIR` are not refused here: asyncpg's context loads only `PGSSLROOTCERT` (or
 `~/.postgresql/root.crt`), never the default verify paths those two variables change.
+Nor may it hold `POSTGRES_TLS_ENV_VARS` (N8's follow-up, 2026-12-18), which asyncpg reads into
+the same context when the URL does not name them (and the query allowlist keeps them out of it):
+`PGSSLCRL`'s file goes through `load_verify_locations` (`connect_utils.py:750-753`), so every
+certificate in it becomes a trusted CA beside `PGSSLROOTCERT`'s, and a file holding another CA
+and a CRL that CA signed makes verify-full accept that CA's certificates;
+`PGSSLMINPROTOCOLVERSION` replaces asyncpg's own TLS 1.2 floor (`connect_utils.py:801-808`;
+OpenSSL's security level 2 still refuses TLS 1.0 and 1.1 today, measured with OpenSSL 3.5.9);
+`PGSSLMAXPROTOCOLVERSION` caps the version (`TLSv1.2` switches TLS 1.3 off). Each is pinned in
+`tests/test_tls_env.py` without a network; the handshakes (the CRL file's CA accepted, TLS 1.3
+off) were measured by hand on 2026-12-18 with throwaway keys that were never committed.
+`OPENSSL_CONFIG_ENV_VARS` too (zara's review S1): OpenSSL reads `OPENSSL_CONF` once, at process
+start, and its `system_default` section applies to every context, asyncpg's and redis-py's
+included (`MaxProtocol = TLSv1.2` caps both at TLS 1.2; measured, and pinned in a subprocess).
 
 In the plain environments (zara's N3): the URL's host is one of `LOCAL_POSTGRES_HOSTS` (or none:
 a local socket), and the query names no `host` or `dsn`, so a shell that says `local` never opens a
@@ -37,9 +50,17 @@ this code). The query is an allowlist, `db` alone (S2): redis-py's defaults veri
 certificate against the system's trust store and the host name, and no key may change them (not
 `ssl_cert_reqs`, not `ssl_ca_*`, not `ssl_ciphers`). Whether DigitalOcean's Valkey certificate
 chains to a public CA is [to verify]: if it does not, PR 14 adds a CA-file setting.
+
+Nor may the process's environment change them (ledger N8's Redis part, 2026-12-18): redis-py
+8.1.0 builds its TLS context with `ssl.create_default_context()` (`redis/asyncio/connection.py:
+1661`), which reads `DEFAULT_CONTEXT_ENV_VARS`: the key log, and through `load_default_certs`
+OpenSSL's default verify paths, which `SSL_CERT_FILE` and `SSL_CERT_DIR` replace (a CA planted
+there is trusted), and `OPENSSL_CONF` (above). Outside the plain environments none may be set,
+an empty value included (`redis_tls_env_problem`). redis-py itself reads no environment
+variable.
 """
 
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Final
 from urllib.parse import parse_qs, urlsplit
 
@@ -78,6 +99,35 @@ read it."""
 POSTGRES_KEY_LOG_REFUSED: Final = (
     "SSLKEYLOGFILE must not be set on this environment, empty included: asyncpg would write every"
     " database TLS session key to that file (M10 ledger N8): unset it"
+)
+
+DEFAULT_CONTEXT_ENV_VARS: Final = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
+"""What Python's `ssl.create_default_context()` reads from the process environment (N8): OpenSSL's
+default CA file and directory (each replaces the system trust store) and the key log. The Redis
+rule refuses them; `config.TLS_ENV_VARS` (the providers' HTTP client) is this tuple."""
+OPENSSL_CONFIG_ENV_VARS: Final = ("OPENSSL_CONF",)
+"""OpenSSL's configuration file, read once at process start; its `system_default` section changes
+every TLS context of the process (versions, ciphers). Both rules below refuse it (zara's S1).
+`OPENSSL_MODULES` and `OPENSSL_ENGINES` are not measured: a proposal in the plan's ledger."""
+REDIS_TLS_ENV_VARS: Final = (*DEFAULT_CONTEXT_ENV_VARS, *OPENSSL_CONFIG_ENV_VARS)
+"""What the Redis rule refuses (N8's Redis part)."""
+POSTGRES_TLS_ENV_VARS: Final = (
+    "PGSSLCRL",
+    "PGSSLMINPROTOCOLVERSION",
+    "PGSSLMAXPROTOCOLVERSION",
+    *OPENSSL_CONFIG_ENV_VARS,
+)
+"""What could weaken asyncpg 0.32.0's verify-full context beside `SSLKEYLOGFILE` (N8's
+follow-up, module docstring): three variables asyncpg reads, and OpenSSL's configuration."""
+POSTGRES_TLS_ENV_REFUSED: Final = (
+    "{names} must not be set on this environment, empty included: they change asyncpg's"
+    " verify-full context (a CRL file's certificates become trusted CAs; the TLS versions or"
+    " ciphers change) (M10 ledger N8): unset them"
+)
+REDIS_TLS_ENV_REFUSED: Final = (
+    "{names} must not be set on this environment, empty included: they change redis-py's TLS"
+    " context (they replace the trust store, write the TLS session keys or change OpenSSL's TLS"
+    " settings) (M10 ledger N8): unset them"
 )
 
 REDIS_TLS_REQUIRED: Final = (
@@ -120,6 +170,29 @@ def postgres_key_log_problem(environ: Mapping[str, str]) -> str | None:
     the rule should not depend on that. The fixed text names the variable, never its value."""
     if KEY_LOG_VARIABLE in environ:
         return POSTGRES_KEY_LOG_REFUSED
+    return None
+
+
+def variables_set(environ: Mapping[str, str], names: Sequence[str]) -> list[str]:
+    """Those of `names` that `environ` holds, in `names`' order: the exact name, as OpenSSL,
+    Python's `ssl` and asyncpg read it, an empty value included (fail closed). Only names from
+    `names` come back, never a value, so a refusal built from them names no path."""
+    return [name for name in names if name in environ]
+
+
+def postgres_tls_env_problem(environ: Mapping[str, str]) -> str | None:
+    """Why `environ` (the process's) would weaken asyncpg's verify-full context, or None (N8's
+    follow-up): any of `POSTGRES_TLS_ENV_VARS` set. Fixed text naming the variables only."""
+    if found := variables_set(environ, POSTGRES_TLS_ENV_VARS):
+        return POSTGRES_TLS_ENV_REFUSED.format(names=", ".join(found))
+    return None
+
+
+def redis_tls_env_problem(environ: Mapping[str, str]) -> str | None:
+    """Why `environ` (the process's) would weaken redis-py's TLS or log its session keys, or None
+    (N8's Redis part): any of `REDIS_TLS_ENV_VARS` set. Fixed text naming the variables."""
+    if found := variables_set(environ, REDIS_TLS_ENV_VARS):
+        return REDIS_TLS_ENV_REFUSED.format(names=", ".join(found))
     return None
 
 

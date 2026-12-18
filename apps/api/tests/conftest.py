@@ -14,11 +14,16 @@ os.environ.pop("ANTHROPIC_AUTH_TOKEN", None)
 os.environ.pop("ANTHROPIC_BASE_URL", None)
 os.environ.pop("ANTHROPIC_LOG", None)
 os.environ.pop("ANTHROPIC_CUSTOM_HEADERS", None)
-# Settings refuses these with the anthropic provider (config.TLS_ENV_VARS); a developer's shell may
-# set them, which would break the tests that build anthropic settings.
+# Settings refuses these with the anthropic provider (config.TLS_ENV_VARS), and outside local, test
+# and ci for Redis and the database (ledger N8); a developer's shell may set them, which would break
+# the tests that build anthropic or deployed settings.
 os.environ.pop("SSL_CERT_FILE", None)
 os.environ.pop("SSL_CERT_DIR", None)
 os.environ.pop("SSLKEYLOGFILE", None)
+os.environ.pop("PGSSLCRL", None)
+os.environ.pop("PGSSLMINPROTOCOLVERSION", None)
+os.environ.pop("PGSSLMAXPROTOCOLVERSION", None)
+os.environ.pop("OPENSSL_CONF", None)
 
 from collections.abc import Iterator, Mapping
 from typing import Any, Final

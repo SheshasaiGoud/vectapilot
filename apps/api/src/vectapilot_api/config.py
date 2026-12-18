@@ -17,7 +17,16 @@ from vectapilot_api.gateway.types import OpaqueId, RetryPolicy, Seconds
 from vectapilot_api.proxy import proxy_trust_problems
 from vectapilot_api.retrieval.fusion import RRF_K
 from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
-from vectapilot_api.transport import postgres_tls_problem, redis_pool_problem, redis_tls_problem
+from vectapilot_api.transport import (
+    DEFAULT_CONTEXT_ENV_VARS,
+    postgres_key_log_problem,
+    postgres_tls_env_problem,
+    postgres_tls_problem,
+    redis_pool_problem,
+    redis_tls_env_problem,
+    redis_tls_problem,
+    variables_set,
+)
 
 Environment = Literal["local", "test", "ci", "staging", "production"]
 """Where the process runs. `staging` and `production`, and any environment added later, are
@@ -122,7 +131,7 @@ transport logs (ADR 0007), and `ANTHROPIC_CUSTOM_HEADERS` is read even with an e
 sent after it, so it could replace the key or turn on beta features (anthropic 1.12.0
 `_client.py:685-692`, `_base_client.py:729-730`)."""
 
-TLS_ENV_VARS: Final = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
+TLS_ENV_VARS: Final = DEFAULT_CONTEXT_ENV_VARS
 """TLS variables the HTTP client reads (decided 2026-10-15, ADR 0007). With the anthropic provider
 (and, ADR 0008, the voyage embeddings provider: the same httpx2 client), none may be set:
 `SSL_CERT_FILE` and `SSL_CERT_DIR` replace the OS trust store (a proxy that holds a planted
@@ -130,7 +139,10 @@ certificate could read the key and the prompts; `httpx2/_config.py:35-38`), and 
 `SSLKEYLOGFILE` writes the TLS session keys to a file. Proxies (`HTTP_PROXY`,
 `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, the macOS system proxy) are not refused: they keep
 working. The database's TLS (asyncpg) reads `SSLKEYLOGFILE` too, whatever the providers: outside
-`PLAIN_TRANSPORT_ENVIRONMENTS` `db.require_tls` refuses it before any connection (ledger N8)."""
+`PLAIN_TRANSPORT_ENVIRONMENTS` `db.require_tls` refuses it before any connection (ledger N8). So
+does Redis' (redis-py, through `ssl.create_default_context()`), all three: outside them
+`_transport_errors` refuses them (and `OPENSSL_CONF`) for the API, `cache purge` for itself (N8's
+Redis part). One tuple, `transport.DEFAULT_CONTEXT_ENV_VARS`, for both."""
 
 GUARD_OFF_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 """Where `guard_routes = "off"` is allowed (M7 PR 1, D2 (a)): `business.HEADER_ENVIRONMENTS`, the
@@ -950,7 +962,7 @@ class Settings(VectaPilotSettings):
                     f"{', '.join(found)} must not be set when llm_provider is 'anthropic'"
                     " (the SDK would read them): unset them"
                 )
-            if found := [name for name in TLS_ENV_VARS if name in os.environ]:
+            if found := variables_set(os.environ, TLS_ENV_VARS):
                 problems.append(
                     f"{', '.join(found)} must not be set when llm_provider is 'anthropic'"
                     " (they replace the OS trust store or write TLS session keys): unset them"
@@ -1092,7 +1104,7 @@ class Settings(VectaPilotSettings):
                     "voyage_api_key (VECTAPILOT_VOYAGE_API_KEY) is required when"
                     " embeddings_provider is 'voyage'"
                 )
-            if found := [name for name in TLS_ENV_VARS if name in os.environ]:
+            if found := variables_set(os.environ, TLS_ENV_VARS):
                 problems.append(
                     f"{', '.join(found)} must not be set when embeddings_provider is 'voyage'"
                     " (they replace the OS trust store or write TLS session keys): unset them"
@@ -1294,13 +1306,24 @@ class Settings(VectaPilotSettings):
 
     def _transport_errors(self) -> list[tuple[PydanticCustomError, str]]:
         """D15 (a') (`transport`): nothing in `PLAIN_TRANSPORT_ENVIRONMENTS`; elsewhere the
-        database URL uses TLS and each Redis URL set is D15 (a')'s. Fixed text, never a URL."""
+        database URL uses TLS and each Redis URL set is D15 (a')'s, and (ledger N8's Redis part)
+        the process's environment holds none of the variables redis-py's TLS context reads
+        (`transport.redis_tls_env_problem`): `redis_url` is required, so every API has a Redis
+        client, and the limiter, the session idle window, `/readyz` and the cache store all use
+        clients built from these URLs in `create_app` (`tests/test_environments.py` pins where
+        Redis clients are built). The database's environment rules (`db.require_tls`'s, which
+        the engines apply again in the lifespan) are reported here too, so a deployed API names
+        every problem at once (zara's review nit). Fixed text, never a URL or a value."""
         if self.environment in PLAIN_TRANSPORT_ENVIRONMENTS:
             return []
         errors: list[tuple[PydanticCustomError, str]] = []
         database = str(self.database_url.get_secret_value())
         if problem := postgres_tls_problem(database):
             errors.append((PydanticCustomError("database_tls", problem), "database_url"))
+        for problem in filter(
+            None, (postgres_key_log_problem(os.environ), postgres_tls_env_problem(os.environ))
+        ):
+            errors.append((PydanticCustomError("database_tls_env", problem), "database_url"))
         for setting, secret in (
             ("redis_url", self.redis_url),
             ("cache_redis_url", self.cache_redis_url),
@@ -1309,6 +1332,8 @@ class Settings(VectaPilotSettings):
                 problem := redis_tls_problem(str(secret.get_secret_value()), setting)
             ):
                 errors.append((PydanticCustomError("redis_tls", problem), setting))
+        if problem := redis_tls_env_problem(os.environ):
+            errors.append((PydanticCustomError("redis_tls_env", problem), "environment"))
         return errors
 
     def llm_retry_policy(self) -> RetryPolicy:
