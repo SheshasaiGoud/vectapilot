@@ -103,6 +103,10 @@ pattern (D11 (a)):
    pbcopy < /dev/null                           # clear the clipboard
    ```
 
+   The commands refuse a set `SSLKEYLOGFILE` before connecting to a staging or production
+   database (ledger N8); the `unset` stays as defence in depth, because not every TLS client in
+   the process checks it (Redis' does not yet).
+
    **The URL shape is exact:** `postgresql+asyncpg://<role>:<password>@<host>:<port>/vectapilot?ssl=verify-full`.
    The console's own connection string (`postgresql://…?sslmode=require`) is refused: only
    `ssl=verify-full` may appear in the query (PR 6). The roles are `vectapilot` (owner),
@@ -1013,9 +1017,10 @@ proposal for shesha.
    choice to build it before PR 14): production is refused by a rule in code, not by a missing
    file. What stays open: whether the smoke should ever run on production, and in what form
    (it queues urgent hand-offs for real staff); until shesha decides, it is refused.
-9. **Refuse `SSLKEYLOGFILE` in code** (section 3). Recommendation: `require_tls` refuses a set
-   `SSLKEYLOGFILE` outside the plain environments, so a TLS key log can never record an owner
-   session (a ledger row; a code change for diego).
+9. **Refuse `SSLKEYLOGFILE` in code** (section 3). Built for the database on 2026-12-17 (ledger
+   N8): `require_tls` refuses a set `SSLKEYLOGFILE` outside the plain environments, so a TLS key
+   log can never record an owner session's database traffic. Still open: the same refusal for
+   Redis' TLS, whose client also reads it. Keep the `unset` in section 3 either way.
 10. **A hold that does not travel with the image** (4.4, 8.3). Recommendation: an M11 ledger row,
     so a rollback can never close an open window by accident.
 

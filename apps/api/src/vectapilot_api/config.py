@@ -129,7 +129,8 @@ TLS_ENV_VARS: Final = ("SSL_CERT_FILE", "SSL_CERT_DIR", "SSLKEYLOGFILE")
 certificate could read the key and the prompts; `httpx2/_config.py:35-38`), and only on that path
 `SSLKEYLOGFILE` writes the TLS session keys to a file. Proxies (`HTTP_PROXY`,
 `HTTPS_PROXY`, `ALL_PROXY`, `NO_PROXY`, the macOS system proxy) are not refused: they keep
-working."""
+working. The database's TLS (asyncpg) reads `SSLKEYLOGFILE` too, whatever the providers: outside
+`PLAIN_TRANSPORT_ENVIRONMENTS` `db.require_tls` refuses it before any connection (ledger N8)."""
 
 GUARD_OFF_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 """Where `guard_routes = "off"` is allowed (M7 PR 1, D2 (a)): `business.HEADER_ENVIRONMENTS`, the
