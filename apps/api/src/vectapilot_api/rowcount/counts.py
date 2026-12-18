@@ -54,7 +54,7 @@ from vectapilot_api.config import Environment
 from vectapilot_api.db import business_transaction, create_command_engine
 from vectapilot_api.deploy.catalog import BUSINESS_RELATIONS, TABLE_KINDS
 from vectapilot_api.deploy.preflight import read_only_on_connect
-from vectapilot_api.staff.purge import TEXT_COLUMNS
+from vectapilot_api.staff.purge import HELD_COLUMNS
 
 ROW_COUNT_TIMEOUT_S: Final = 300.0
 """The whole run on one node, connecting included [proposal, not a measurement]. Each statement is
@@ -62,11 +62,13 @@ bounded by the preflight's session `statement_timeout`."""
 
 HANDOFFS: Final = "handoffs"
 EXPIRED_TEXT: Final = "handoffs: expired, text held"
-"""The extra row per business (zara): expired hand-offs that still hold text. Not a table name: a
-plain identifier holds no colon or space, so it never collides with one."""
-HOLDS_TEXT: Final = "(" + " OR ".join(f"{column} IS NOT NULL" for column in TEXT_COLUMNS) + ")"
-"""The owner's hand-off purge's own text filter (`staff.purge.PURGE_HANDOFFS`, migration 0018's
-`HOLDS_TEXT`), built from the same columns; a test compares."""
+"""The extra row per business (zara): expired hand-offs that still hold text, the queue's network
+key counted as text (ledger N5, migration 0019: both purges blank it with the text, so a restore's
+re-blank must reach it too). Not a table name: a plain identifier holds no colon or space, so it
+never collides with one."""
+HOLDS_TEXT: Final = "(" + " OR ".join(f"{column} IS NOT NULL" for column in HELD_COLUMNS) + ")"
+"""The owner's hand-off purge's own filter (`staff.purge.HOLDS`, migration 0019's `HOLDS`: text or
+the network key), built from the same columns; a test compares."""
 EXPIRED_TEXT_COUNT: Final = text(
     f"SELECT count(*) FROM {HANDOFFS} WHERE business_id = :business_id"  # noqa: S608 (constants)
     f" AND expires_at < CAST(:as_of AS timestamptz) AND {HOLDS_TEXT}"

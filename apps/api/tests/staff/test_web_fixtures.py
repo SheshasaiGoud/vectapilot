@@ -18,9 +18,13 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   `takes_label` and `takes_reply` compute from its priority, reason and origin, so a fixture can
   never show an urgent or unscreened item as plain "system", a label control the API would
   refuse, or a reply box on a row the widget never polls. A page's items are in the API's order
-  (`queue_rank`: urgent, unscreened below urgent, high, normal; then `created_at`, then `id`); its
-  `urgent_open` is at least its own unresolved urgent items and its `unscreened_open` at least its
-  own unresolved unscreened items below urgent; a cursor has the form the route gives. Its
+  (`queue_rank`: urgent, unscreened below urgent, high, normal; then `group_position`, ledger N5;
+  then `created_at`, then `id`); its `urgent_open` is at least its own unresolved urgent items and
+  its `unscreened_open` at least its own unresolved unscreened items below urgent; an item's
+  `group_size` is null exactly on a resolved item and never below its `group_position` (both null,
+  and position 0 in the cursor, exactly on a page whose `order` is `arrival`); the burst
+  numbers (`urgent_groups`, `urgent_recent`) are at most `urgent_open`, and `urgent_groups` is at
+  least 1 while one is open; a cursor has the form the route gives. Its
   `ahead_marks` (M9 PR 6b) are what one snapshot gives: rank 0 then rank 1, distinct ids,
   exactly `urgent_open` of rank 0 and `unscreened_open` of rank 1 (up to `AHEAD_MAX`), none for
   a resolved item on the page, and, while not cut, every unresolved item of rank 0 or 1 on the
@@ -70,7 +74,8 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   `staff.handoffs.UNSCREENED_REASONS` (the dashboard's page-1 unseen rule takes the items of rank
   0 or 1 by it), and `QUEUE_CURSOR` in `src/staff/api/routes.ts` is
   `staff.handoffs.CURSOR_PATTERN` itself (a page with a next cursor of another form is
-  unreadable).
+  unreadable), with `QUEUE_CURSOR_MAX` its `CURSOR_MAX` (N5: a `v3` cursor can be longer than an
+  id).
 
 The red proofs (`test_the_guard_refuses_*`) run the same check on broken copies of real cases.
 """
@@ -333,14 +338,32 @@ def _check_page(case: Mapping[str, Any], method: str, path: str) -> None:
     assert page.unscreened_open >= unscreened, (
         "unscreened_open counts at least this page's unscreened items below urgent"
     )
+    arrival = page.order is staff_handoffs.QueueOrder.ARRIVAL
+    for item in page.items:
+        if arrival:
+            assert (item.group_position, item.group_size) == (None, None), "arrival: no group"
+            continue
+        assert item.group_position is not None, "a fair page's item has its group_position"
+        resolved = item.status.value == "resolved"
+        assert (item.group_size is None) is resolved, "group_size is null on a resolved item only"
+        assert item.group_size is None or item.group_position <= item.group_size, "in its group"
+    assert page.urgent_groups <= page.urgent_open, "urgent_groups: at most one per urgent item"
+    assert page.urgent_recent <= page.urgent_open, "urgent_recent: urgent items, recent ones"
+    assert (page.urgent_groups >= 1) is (page.urgent_open >= 1), "a group per open urgent item set"
     order = [
-        (staff_handoffs.queue_rank(item.priority, item.reason), item.created_at, item.id)
+        (
+            staff_handoffs.queue_rank(item.priority, item.reason),
+            0 if arrival else item.group_position,
+            item.created_at,
+            item.id,
+        )
         for item in page.items
     ]
-    assert order == sorted(order), "the page is in queue_rank, created_at, id order"
+    assert order == sorted(order), "the page is in queue_rank, group_position, created_at, id order"
     if page.next_cursor is not None:
         assert re.fullmatch(staff_handoffs.CURSOR_PATTERN, page.next_cursor), "queue cursor form"
-        staff_handoffs.QueueCursor.parse(page.next_cursor)
+        cursor = staff_handoffs.QueueCursor.parse(page.next_cursor)
+        assert (cursor.position == 0) is arrival, "an arrival page's cursor carries position 0"
     _check_marks(page)
 
 
@@ -645,6 +668,24 @@ def _mark_resolved(body: dict[str, Any]) -> None:
     body["unscreened_open"] += 1
 
 
+def _one_network(first: int, second: int) -> Callable[[dict[str, Any]], None]:
+    """Ledger N5: first-page's normal items `first` and `second` (in that age order) from one
+    network: the first its group's 1st, the second its 2nd, both of a group of 2."""
+
+    def change(body: dict[str, Any]) -> None:
+        items = body["items"]
+        items[first].update(group_position=1, group_size=2)
+        items[second].update(group_position=2, group_size=2)
+
+    return change
+
+
+def _second_before_a_first(body: dict[str, Any]) -> None:
+    """Ledger N5: the oldest normal item as its network's 2nd, still shown before another
+    network's 1st: the order the API never gives (each network's first before any second)."""
+    body["items"][2].update(group_position=2, group_size=2)
+
+
 BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     (
         "urgent guard_error shown as plain system",
@@ -658,6 +699,54 @@ BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     ("an unknown priority", "queue:first-page", _first_item("priority", "critical")),
     ("urgent_open below the page's urgent items", "queue:first-page", _set("urgent_open", 0)),
     ("a page without urgent_open", "queue:first-page", _drop("urgent_open")),
+    # Ledger N5: the group fields and the burst numbers.
+    ("a page without urgent_groups", "queue:first-page", _drop("urgent_groups")),
+    ("a page without urgent_recent", "queue:first-page", _drop("urgent_recent")),
+    ("urgent_groups above urgent_open", "queue:first-page", _set("urgent_groups", 2)),
+    ("no group while urgent is open", "queue:first-page", _set("urgent_groups", 0)),
+    ("urgent_recent above urgent_open", "queue:first-page", _set("urgent_recent", 2)),
+    (
+        "an item without group_position",
+        "queue:first-page",
+        lambda b: b["items"][0].pop("group_position"),
+    ),
+    ("an item without group_size", "queue:first-page", lambda b: b["items"][0].pop("group_size")),
+    ("a group position of 0", "queue:first-page", _first_item("group_position", 0)),
+    # N5's cost redesign: the order flag, and an arrival page without groups.
+    ("a page without order", "queue:first-page", _drop("order")),
+    ("an unknown order", "queue:first-page", _set("order", "network")),
+    ("a fair page without positions", "queue:first-page", _first_item("group_position", None)),
+    ("an arrival page with a position", "queue:arrival-page", _first_item("group_position", 1)),
+    ("an arrival page with a size", "queue:arrival-page", _first_item("group_size", 1)),
+    (
+        "an arrival page out of arrival order",
+        "queue:arrival-page",
+        lambda b: b["items"].reverse(),
+    ),
+    (
+        "an arrival page with a fair cursor",
+        "queue:arrival-page",
+        lambda b: b.update(next_cursor=b["next_cursor"].replace("v3.3.0.", "v3.3.1.")),
+    ),
+    (
+        "a fair page with an arrival cursor",
+        "queue:first-page",
+        lambda b: b.update(next_cursor=b["next_cursor"].replace("v3.3.1.", "v3.3.0.")),
+    ),
+    ("an open item without a group size", "queue:first-page", _first_item("group_size", None)),
+    ("a position past its group", "queue:first-page", _first_item("group_position", 2)),
+    (
+        "a resolved item with a group size",
+        "queue:resolved",
+        lambda b: b["items"][2].update(group_size=1),
+    ),
+    ("an item with the network key", "queue:first-page", _first_item("client_group", "0" * 16)),
+    ("a network's second before another's first", "queue:first-page", _second_before_a_first),
+    (
+        "a v2 next cursor",
+        "queue:first-page",
+        _set("next_cursor", "v2.3.1795520520000000.a1000000000040008000000000000005"),
+    ),
     ("a cursor of another form", "queue:first-page", _set("next_cursor", "page-2")),
     (
         "a retired PR 3 cursor",
@@ -872,6 +961,7 @@ def _resolved_unscreened(body: dict[str, Any]) -> None:
         created_at="2026-11-24T11:46:00Z",
         resolved_at="2026-11-24T11:55:00Z",
         expires_at="2026-12-24T11:46:00Z",
+        group_size=None,  # N5: a resolved item has no group size
     )
     body["items"].insert(2, item)
 
@@ -884,6 +974,10 @@ def _fewer_abstain_reasons(body: dict[str, Any]) -> None:
 
 ACCEPTED: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     ("a resolved unscreened item beside the count", "queue:resolved", _resolved_unscreened),
+    # N5: two normal items from one network, the younger one last (2nd of its group).
+    ("one network's two normal items", "queue:first-page", _one_network(2, 4)),
+    ("a burst of urgent items", "queue:z5-before", _set("urgent_recent", 2)),
+    ("two urgent items from one network", "queue:z5-before", _set("urgent_groups", 1)),
     ("metrics: abstain reasons short of the rest", "metrics:data", _fewer_abstain_reasons),
     ("metrics: a 429 beside the turns", "metrics:data", _set("rate_limited_turns", 3)),
 ]
@@ -1381,6 +1475,9 @@ def check_queue_rules(types_source: str, routes_source: str) -> None:
     assert ts_regex(routes_source, "QUEUE_CURSOR") == staff_handoffs.CURSOR_PATTERN, (
         "routes.ts QUEUE_CURSOR != staff.handoffs.CURSOR_PATTERN"
     )
+    assert ts_int(routes_source, "QUEUE_CURSOR_MAX") == staff_handoffs.CURSOR_MAX, (
+        "routes.ts QUEUE_CURSOR_MAX != staff.handoffs.CURSOR_MAX"
+    )
     assert ts_int(types_source, "AHEAD_MAX") == staff_handoffs.AHEAD_MAX, (
         "types.ts AHEAD_MAX != staff.handoffs.AHEAD_MAX"
     )
@@ -1398,14 +1495,26 @@ QUEUE_RULES_BROKEN: Final[list[tuple[str, str, str, str]]] = [
     (
         "the retired cursor form",
         "routes",
+        r"/^v3\.[0-3]\.(?:0|[1-9][0-9]{0,9})\.[0-9]{1,17}\.[0-9a-f]{32}$/",
         r"/^v2\.[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/",
-        r"/^[1-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/",
     ),
     (
         "a cursor pattern not anchored at its end",
         "routes",
-        r"[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/",
-        r"[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}/",
+        r"[0-9]{0,9})\.[0-9]{1,17}\.[0-9a-f]{32}$/",
+        r"[0-9]{0,9})\.[0-9]{1,17}\.[0-9a-f]{32}/",
+    ),
+    (
+        "a position with a leading zero",
+        "routes",
+        r"\.(?:0|[1-9][0-9]{0,9})\.",
+        r"\.[0-9]{1,10}\.",
+    ),
+    (
+        "the cursor cut at an id's length",
+        "routes",
+        "QUEUE_CURSOR_MAX = 66;",
+        "QUEUE_CURSOR_MAX = 64;",
     ),
 ]
 

@@ -369,6 +369,7 @@ async def test_store_handoff_sends_the_rows_values_and_reads_the_open_row() -> N
         "guidance_shown": ["Call the emergency line.", "Do not wait for a reply in the chat."],
         "message_masked": "My dog ate rat poison, call [PHONE]",
         "retention_days": 30,
+        "client_group": None,  # N5: the network key, None without one (any failure: I1)
     }
 
 

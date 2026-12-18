@@ -10,12 +10,14 @@ expired extractions (`extraction.purge.PURGE`), whose fields and review decision
 test compares). Never `tool_audit`, `owner_audit` or `business_switches` (`NEVER_PURGED`).
 
 **Hand-offs are blanked, never deleted** (`BLANK_STATEMENTS`, E3b): last in the same transaction,
-`staff.purge.PURGE_ROLE_HANDOFFS` NULLs the text and the reply's time of the business's expired
-hand-offs and keeps every other column, the semantics of the owner's `staff purge-handoffs` (which
-stays local, test and ci). Migration 0018 grants UPDATE on exactly those columns, SELECT on the key
-and the expiry, and a restrictive policy under which the role reaches only expired rows that still
-hold text and may leave them only blank (`WITH CHECK`), so a second run changes nothing. Its count
-is reported beside the deletes (`COUNTED_TABLES`).
+`staff.purge.PURGE_ROLE_HANDOFFS` NULLs the text, the reply's time and (ledger N5, migration 0019)
+the queue's network key of the business's expired hand-offs and keeps every other column, the
+semantics of the owner's `staff purge-handoffs` (which stays local, test and ci). Migrations 0018
+and 0019 grant UPDATE on exactly those columns, SELECT on the key and the expiry, and a restrictive
+policy under which the role reaches only expired rows that still hold text or a network key and
+may leave the text only blank (`WITH CHECK`; the key is left free there so the previous release's
+purge still runs, 0019's R4 note), so a second run changes nothing. Its count is reported beside
+the deletes (`COUNTED_TABLES`).
 
 **Three fences, each enough on its own for one thing:**
 1. the role (migrations 0017 and 0018): DELETE on the listed tables only, UPDATE on the hand-offs'
@@ -75,8 +77,8 @@ CASCADED: Final = ("extraction_fields", "extraction_reviews")
 holds nothing on them."""
 HANDOFFS: Final = "handoffs"
 BLANK_STATEMENTS: Final = ((HANDOFFS, staff_purge.PURGE_ROLE_HANDOFFS),)
-"""The UPDATEs after the deletes: expired hand-offs' text blanked, never the row (module
-docstring; migration 0018)."""
+"""The UPDATEs after the deletes: expired hand-offs' text and key blanked, never the row (module
+docstring; migrations 0018 and 0019)."""
 BLANKED_TABLES: Final = tuple(table for table, _ in BLANK_STATEMENTS)
 """Never deleted from: migration 0018 grants no DELETE there."""
 ROLE_STATEMENTS: Final = (*PURGE_ROLE_STATEMENTS, *BLANK_STATEMENTS)

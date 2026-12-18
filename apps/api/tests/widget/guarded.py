@@ -95,17 +95,19 @@ def serve_guarded(
     matcher: Matcher | None = None,
     limiter: FakeLimiter | None = None,
     provider: FakeProvider | None = None,
+    peer: tuple[str, int] = ("testclient", 50000),
     **overrides: Any,
 ) -> Iterator[GuardedServed]:
     """The real app with the sample businesses' folders and the guards on (module docstring); the
-    database starts untouched (any statement raises) until a test scripts it."""
+    database starts untouched (any statement raises) until a test scripts it. `peer` is the ASGI
+    scope's client (the TestClient's own by default: no IP address, so no network key)."""
     fake = limiter or FakeLimiter()
     model = provider or FakeProvider()
     settings = widget_settings(**({"tools_config_dir": SANDBOX_DIR} | overrides))
     with pytest.MonkeyPatch.context() as patch:
         use_answer_key_selftest(patch)
         app = create_app(settings, agent_provider=model, limiter=fake, matcher=matcher or lookup())
-        with TestClient(app, base_url="https://testserver") as client:
+        with TestClient(app, base_url="https://testserver", client=peer) as client:
             app.state.database = ScriptedDatabase()
             yield GuardedServed(client, app, fake, model)
 
@@ -148,7 +150,9 @@ class RecordingHandoffStore:
             return found.stored
         open_row = (found.stored.priority, found.stored.reason)
         raised = rises(handoff.priority, handoff.reason, over=open_row)
-        kept = handoff if raised else found.handoff
+        # N5 (migration 0019): a raise never names `client_group`, so the row keeps its first key.
+        first_key = found.handoff.client_group
+        kept = replace(handoff, client_group=first_key) if raised else found.handoff
         stored = replace(
             found.stored, count=found.stored.count + 1, priority=kept.priority, reason=kept.reason
         )

@@ -171,3 +171,62 @@ Staff keep one-time owner-issued links with an idle timeout (30 minutes, a propo
 8 h lifetime (D12 (a)); session creation and staff login get an in-app limiter (D19 (b)). The
 header seam stays a local, test and ci seam, refused on deployed stacks. The API still serves
 the UI builds (decision 4), now from one deploy image.
+
+**Amended 2026-12-18 (shesha: ledger N5, Q-N5-1 to Q-N5-6, and zara's review of the API, each
+as recommended; `docs/plans/m10-pr-checks.md`, "N5 — m10/queue-grouping").** The staff queue
+groups an urgent-queue flood by the customer's network, so one network's planted red flags
+cannot push another network's urgent hand-off off page 1:
+- **The key.** A hand-off row stores `client_group` (migration 0019): 16 hex characters of an
+  HMAC-SHA256, under the limiter's in-memory key that is replaced every hour and at every
+  restart, over a domain tag, the business id and the network (an IPv4 address, an IPv4-mapped
+  address as IPv4, any other IPv6 address as its /48); NULL for a client that is no IP address
+  or on any failure. It is written once, after the guarded response, and a failure never
+  refuses, delays or changes that response or the red-flag path. It is never sent, logged,
+  traced, exported, counted in a metric or written to `owner_audit`, and both purges blank it
+  with the text at expiry.
+- **Fair order, every row kept.** Within each rank a hand-off's place is its position among its
+  network's unresolved items, then its age, then its id: every network's oldest item comes
+  before any network's second. Nothing is hidden, merged or collapsed; one key for all, or none,
+  gives the previous order. Items carry `group_position` and `group_size` (never the key), pages
+  carry `urgent_groups` and `urgent_recent` beside the existing counts, and `?group_of=<id>`
+  lists one group. Claim and resolve stay per item: there is no group action.
+- **The trade-off, accepted (zara S1).** A network's second item sorts behind every newer
+  network's first: two patients on one clinic Wi-Fi at 09:00 and 09:05, then 60 other networks,
+  put the 09:05 item 62nd (page 2), where the previous order kept it 2nd. So the dashboard's
+  "n − 1 more from the same network" and Show all on a group's first item are required, not
+  optional.
+- **Privacy, accepted (zara N10).** The key is never shown, but the group fields tell staff that
+  two customers' open hand-offs came from one network within one hour (a household, a
+  workplace, a clinic's Wi-Fi). Nothing links rows across hours or processes, and the key leaves
+  the row at expiry.
+- **R4.** 0019 widens 0018's purge policy's `USING` to expired rows holding text or a key and
+  keeps its `WITH CHECK` (the text blank, the key free), so the previous release's purge still
+  runs during a rollback. The cost, pinned by a test: the purge role may write a 16-hex key into
+  an expired row it blanks. **Follow-up (ledger N15):** after PR 17's rollback drill, once no
+  rollback can reach a release older than 0019, a new migration adds `client_group IS NULL` to
+  the `WITH CHECK`, restoring 0018's blank-only rule.
+- **The cost, bounded (shesha's cost redesign, 2026-12-19; built 2026-12-20).** A position
+  counts older rows, so reading the fair order grows with the business's unresolved hand-offs
+  (the previous order reads a page by index). The fair read is one statement, with JIT off,
+  under a `statement_timeout` of half the route's bound inside a savepoint; past it, the same
+  page and marks are read in arrival order (the order before this amendment, by migration
+  0019's `handoffs_queue_arrival`) in the same transaction and snapshot, and the page carries
+  `order: "arrival"` (no positions or sizes). The budget never runs past the route's deadline
+  less a reserve for the arrival page and the counts (0.5 s [proposal], from their measured
+  329 ms at 259,200 open rows), never loosens the role's own `statement_timeout`, and is not
+  spent at all when less than the reserve is left; an arrival walk stays arrival, so a walk
+  changes order at most once. So **the grouping is never the reason the queue is a 503 within
+  the reserve**, and I2 holds on every page served `fair`; how many rows the fair read holds
+  within its budget is measured in the runbook (§7.5), not promised here. **Accepted by shesha
+  2026-12-20** with zara's re-review, including the horizon: the fair order holds for two to
+  three days of an unworked flood at the session cap, laptop numbers to be re-measured on
+  staging's managed Postgres in M10's PR 17. A cheaper stored position (a round per row with
+  each network's head promoted) was measured and is ledgered (M10 N16) as the later fix if
+  staging's crossover comes too early, not decided: it changes S1, I5 under raises and
+  concurrency, and what `group_position` means.
+- **Known limits.** A flood from 50 or more networks (a botnet, rented proxies) still pushes a
+  new network's item off page 1: only the counts, the burst line and the session cap help. The
+  arrival page and the counts grow with the open rows too: at around a million (zara's
+  arithmetic, not measured) even the fallback reaches the route's bound.
+  Behind an untrusted proxy every request has one client per proxy address, so the order is
+  close to the previous one. Customers behind one carrier address or /48 share a group.

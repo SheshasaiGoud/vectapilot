@@ -76,20 +76,41 @@ class ScriptedResult:
 
 
 @dataclass
+class ScriptedSavepoint:
+    """`AsyncConnection.begin_nested()`'s savepoint: records its rollback on its connection."""
+
+    connection: "ScriptedConnection"
+
+    async def rollback(self) -> None:
+        self.connection.savepoints.append("rollback")
+
+
+@dataclass
 class ScriptedConnection:
-    """Each `execute` takes the next item of `script`: a list of rows, or an exception to raise."""
+    """Each `execute` takes the next item of `script`: a list of rows, or an exception to raise.
+    `savepoints`: each `begin_nested` ("begin") and each rollback of one ("rollback"), in order."""
 
     script: list[list[Any] | BaseException] = field(default_factory=list)
     executed: list[tuple[str, Mapping[str, Any]]] = field(default_factory=list)
+    savepoints: list[str] = field(default_factory=list)
+    fixed: Mapping[str, list[Any]] = field(default_factory=dict)
+    """Statements answered with these rows every time, without taking a script item (a route
+    test's: the staff queue's local `statement_timeout`, which reads no row)."""
 
     async def execute(
         self, statement: TextClause, params: Mapping[str, Any] | None = None
     ) -> ScriptedResult:
         self.executed.append((statement.text, dict(params or {})))
+        if statement.text in self.fixed:
+            return ScriptedResult(list(self.fixed[statement.text]))
         item = self.script.pop(0)
         if isinstance(item, BaseException):
             raise item
         return ScriptedResult(item)
+
+    async def begin_nested(self) -> ScriptedSavepoint:
+        self.savepoints.append("begin")
+        return ScriptedSavepoint(self)
 
 
 def as_connection(connection: ScriptedConnection) -> AsyncConnection:

@@ -25,13 +25,20 @@ that still hold text are touched, so a second purge changes nothing. `now()` is 
 start: a row that expires during the purge waits for the next one. An unexpired hand-off is never
 touched, whatever its status.
 
+**The network key goes with the text** (ledger N5, Q-N5-3 (a), migration 0019): a hand-off's
+`client_group` (the queue's flood grouping, `guards.clients`) is NULLed by the same statement, and
+a row "still holds" something to purge while it holds text **or** a key (`HOLDS`), so a row whose
+text an earlier purge blanked but whose key it left (the previous release's purge during a
+rollback, 0019's R4 note) is reached once more and then never again.
+
 **On a deployed environment** (M10 release blocker E3b) this owner command stays refused (local,
 test and ci only, `cli.STAFF_DATA_ENVIRONMENTS`); the scheduled purge (`retention.purge`) sends
 `PURGE_ROLE_HANDOFFS` as `vectapilot_purge` instead. That role may UPDATE only `BLANKED_COLUMNS`
-and read only the keys and `expires_at` (migration 0018), so its statement cannot carry the "still
-holds text" filter above: the role's restrictive policy carries it (`USING` expired and holding
-text, `WITH CHECK` every blanked column NULL), so both statements change the same rows and report
-the same count.
+and read only the keys and `expires_at` (migrations 0018 and 0019), so its statement cannot carry
+the "still holds" filter above: the role's restrictive policy carries it (`USING` expired and
+holding text or a key, `WITH CHECK` every blanked text column NULL; the key is left free there
+for the previous release's purge, 0019's R4 note), so both statements change the same rows and
+report the same count.
 """
 
 from typing import Final
@@ -43,23 +50,24 @@ PURGE_REFUSED: Final = "the purge runs inside business_transaction for the named
 _CURRENT_BUSINESS: Final = text("SELECT current_setting('app.business_id', true)")
 TEXT_COLUMNS: Final = ("message_masked", "guidance_shown", "reply")
 """S11's text columns (migration 0009)."""
-PURGE_HANDOFFS: Final = text(
-    "UPDATE handoffs SET message_masked = NULL, guidance_shown = NULL, reply = NULL,"
-    " replied_at = NULL"
-    " WHERE business_id = :business_id AND expires_at < now()"
-    " AND (message_masked IS NOT NULL OR guidance_shown IS NOT NULL OR reply IS NOT NULL)"
+KEY_COLUMN: Final = "client_group"
+"""The queue's network key (migration 0019): blanked with the text (module docstring)."""
+HELD_COLUMNS: Final = (*TEXT_COLUMNS, KEY_COLUMN)
+"""A row still holds something to purge while one of these is not NULL."""
+HOLDS: Final = "(" + " OR ".join(f"{column} IS NOT NULL" for column in HELD_COLUMNS) + ")"
+"""The owner's filter (migration 0019's `HOLDS`, which the purge role's policy carries)."""
+BLANKED_COLUMNS: Final = (*TEXT_COLUMNS, "replied_at", KEY_COLUMN)
+"""What a purge NULLs: the text, the reply's time and the key (module docstring); migrations 0018
+and 0019 grant the purge role UPDATE on exactly these."""
+_BLANK: Final = "UPDATE handoffs SET " + ", ".join(  # noqa: S608 (constants only)
+    f"{column} = NULL" for column in BLANKED_COLUMNS
 )
+_EXPIRED: Final = " WHERE business_id = :business_id AND expires_at < now()"
+PURGE_HANDOFFS: Final = text(f"{_BLANK}{_EXPIRED} AND {HOLDS}")
 """The one statement a purge sends (module docstring)."""
-BLANKED_COLUMNS: Final = (*TEXT_COLUMNS, "replied_at")
-"""What a purge NULLs: the text and the reply's time (module docstring); migration 0018 grants the
-purge role UPDATE on exactly these."""
-PURGE_ROLE_HANDOFFS: Final = text(
-    "UPDATE handoffs SET message_masked = NULL, guidance_shown = NULL, reply = NULL,"
-    " replied_at = NULL"
-    " WHERE business_id = :business_id AND expires_at < now()"
-)
+PURGE_ROLE_HANDOFFS: Final = text(f"{_BLANK}{_EXPIRED}")
 """The scheduled purge's statement, as `vectapilot_purge` (module docstring): `PURGE_HANDOFFS`
-without the text filter, which the role's policy applies instead."""
+without the "still holds" filter, which the role's policy applies instead."""
 
 
 class PurgeRefused(RuntimeError):

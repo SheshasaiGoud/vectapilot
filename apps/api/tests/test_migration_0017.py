@@ -14,7 +14,9 @@ M10 E3b: migration 0018 gives the same role UPDATE on expired hand-offs' text an
 key and expiry (tests/test_migration_0018.py). The checks here that read the database at head
 therefore expect 0018's column grants and policies on `handoffs` as well, and
 this file's round trip steps down through 0018 first and back up through it last, as alembic would
-(0018's grants and policies name the role 0017's downgrade drops).
+(0018's grants and policies name the role 0017's downgrade drops). M10 N5: migration 0019 adds
+UPDATE on the hand-offs' network key (its blank with the text) and alters 0018's blank policy, so
+the same holds for it (`tests.test_migrations.purge_role_steps`).
 """
 
 from collections.abc import Mapping
@@ -39,8 +41,10 @@ from tests.test_migrations import (
     RecordingOp,
     migration_0017,
     migration_0018,
+    migration_0019,
     new_business,
     owner_rolled_back,
+    purge_role_steps,
     refused_sqlstate,
 )
 from vectapilot_api.db import APP_ROLE, PURGE_ROLE, role_problems
@@ -191,18 +195,19 @@ async def purge_catalog(connection: AsyncConnection) -> dict[str, list[tuple[obj
 @integration
 @pytest.mark.anyio
 async def test_migration_0017_downgrades_and_upgrades_to_the_same_catalog() -> None:
-    module, later = migration_0017(), migration_0018()  # 0018 down first, up last (docstring)
+    # 0019 and 0018 down first, up last (docstring): the three as alembic steps through them.
+    module, steps = migration_0017(), purge_role_steps()
     async with owner_rolled_back() as connection:
         facts = (await connection.execute(ROLE_FACTS, {"role": PURGE_ROLE})).one()
         before = await purge_catalog(connection)
-        for statement in (*later.DOWNGRADE, *module.DOWNGRADE):
+        for statement in steps.DOWNGRADE:
             await connection.execute(text(statement))  # as op.execute does
         gone = await purge_catalog(connection)
         role_after_downgrade = await connection.scalar(
             text("SELECT count(*) FROM pg_catalog.pg_roles WHERE rolname = :role"),
             {"role": PURGE_ROLE},
         )
-        for statement in (*module.UPGRADE, *later.UPGRADE):
+        for statement in steps.UPGRADE:
             await connection.execute(text(statement))  # as op.execute does
         after = await purge_catalog(connection)
 
@@ -214,8 +219,9 @@ async def test_migration_0017_downgrades_and_upgrades_to_the_same_catalog() -> N
 
 def column_grants_at_head() -> set[tuple[str, str, str]]:
     """Every column privilege the role holds at head: 0017's SELECT on keys and expiry, and 0018's
-    SELECT on the hand-offs' key and expiry and UPDATE on their blanked columns (E3b)."""
-    module, later = migration_0017(), migration_0018()
+    SELECT on the hand-offs' key and expiry and UPDATE on their blanked columns (E3b), and 0019's
+    UPDATE on their network key (N5)."""
+    module, later, latest = migration_0017(), migration_0018(), migration_0019()
     return (
         {
             (table, column, "SELECT")
@@ -224,6 +230,7 @@ def column_grants_at_head() -> set[tuple[str, str, str]]:
         }
         | {(later.TABLE, column, "SELECT") for column in later.SELECT_COLUMNS}
         | {(later.TABLE, column, "UPDATE") for column in later.BLANKED_COLUMNS}
+        | {(latest.TABLE, latest.COLUMN, "UPDATE")}
     )
 
 

@@ -35,9 +35,13 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 const FIELD = /^[a-z][a-z0-9]*(?:_[a-z0-9]+)*$/;
 /** The queue's cursor (`staff.handoffs.CURSOR_PATTERN`, the fixture guard checks it is that
  * pattern) and the review list's (`staff.extractions.CURSOR_PATTERN`): opaque, but never put in a
- * URL unchecked. The queue's is `v2` only (m8/staff-unscreened): PR 3's retired form is never
- * sent by a page, and the API refuses it with a 422 on which the dashboard reloads page 1. */
-const QUEUE_CURSOR = /^v2\.[0-3]\.[0-9]{1,17}\.[0-9a-f]{32}$/;
+ * URL unchecked. The queue's is `v3` only (ledger N5: its order has a network position, 0 on a
+ * page served in arrival order): PR 3's form and `v2` are never sent by a page, and the API
+ * refuses them with a 422 on which the dashboard reloads page 1. */
+const QUEUE_CURSOR = /^v3\.[0-3]\.(?:0|[1-9][0-9]{0,9})\.[0-9]{1,17}\.[0-9a-f]{32}$/;
+/** `staff.handoffs.CURSOR_MAX` (the fixture guard checks it): a `v3` cursor can be longer than
+ * an id's 64 characters. */
+export const QUEUE_CURSOR_MAX = 66;
 const REVIEW_CURSOR = /^[0-9]{1,17}\.[0-9a-f]{32}$/;
 
 function segment(value: string, pattern: RegExp, max = 64): string {
@@ -64,7 +68,7 @@ export function queueQuery({ status, system, cursor }: QueueQuery): string {
   const params = new URLSearchParams();
   if (status !== "working") params.set("status", status);
   if (system !== "all") params.set("system", system === "only" ? "true" : "false");
-  if (cursor !== null) params.set("cursor", segment(cursor, QUEUE_CURSOR));
+  if (cursor !== null) params.set("cursor", segment(cursor, QUEUE_CURSOR, QUEUE_CURSOR_MAX));
   const text = params.toString();
   return text === "" ? "" : `?${text}`;
 }

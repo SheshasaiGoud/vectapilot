@@ -9,7 +9,8 @@ same-origin` when sent; a body only as `application/json`), checked before the s
 logout. Every response carries `Cache-Control: no-store` and every 422 echoes nothing
 (`auth.http.SessionRoute`); bodies are closed.
 
-- **`GET /v1/staff/handoffs?status=&system=&cursor=&limit=`**: one page of the business's queue
+- **`GET /v1/staff/handoffs?status=&system=&group_of=&cursor=&limit=`**: one page of the
+  business's queue
   (`staff.handoffs`): urgent, then unscreened below urgent, then high, normal, then oldest; an
   urgent item never hidden by a filter, an unscreened one never by the `system` filter, and
   neither shown as plain "system" (`urgent_notice`); keyset paging by an opaque `cursor` (one that
@@ -17,7 +18,16 @@ logout. Every response carries `Cache-Control: no-store` and every 422 echoes no
   with `urgent_open` and `unscreened_open` beside every page (paging can miss an item raised or
   created meanwhile), and `ahead_marks`, the (id, count, rank) of every item those count, up to
   100 (M9 PR 6b: one resolved while another arrived leaves both counts equal), all four read in
-  one snapshot.
+  one snapshot. Ledger N5: within each rank, each network's oldest item before any network's
+  second (`group_position`, never the network key), each item with its `group_position` and
+  `group_size`, and `urgent_groups` and `urgent_recent` beside the counts in the same snapshot;
+  `group_of=<id>` narrows the page to that item's group (`staff.handoffs.group_page`), and an id
+  that is not one of the business's unexpired hand-offs is the one 404 `handoff_not_found`. N5's
+  cost redesign: the fair order is read within `FAIR_BUDGET_SHARE` of the route's bound, never
+  past the route's deadline less `FAIR_RESERVE_SECONDS`; past it the same page and marks are read
+  in arrival order, in the same snapshot, `order` says which (`fair` or `arrival`), and an
+  arrival walk stays arrival; the request that fell back logs `staff_queue_fair_fallback` (no
+  field). So, within the reserve, the grouping is never the reason for the 503 below.
 - **`GET /v1/staff/handoffs/{handoff_id}`**: one hand-off with its masked message, the guidance as
   sent, its label and reply, and its session's pending actions, read-only (`staff.actions`).
 - **`POST /v1/staff/handoffs/{handoff_id}/claim`** (no body): one atomic update from `open`; a
@@ -66,15 +76,19 @@ from vectapilot_api.kb.types import KbError
 from vectapilot_api.staff.actions import action_views
 from vectapilot_api.staff.handoffs import (
     CURSOR_MAX,
+    FAIR_BUDGET_DEFAULT_SECONDS,
+    FAIR_BUDGET_SHARE,
     PAGE_DEFAULT,
     PAGE_MAX,
     QUERY_CURSOR_PATTERN,
     QueueCursor,
+    QueueOrder,
     QueuePage,
     QueueRow,
     Refusal,
     StaffLabel,
     claim_handoff,
+    group_page,
     handoff_detail,
     queue_page,
     resolve_handoff,
@@ -83,6 +97,7 @@ from vectapilot_api.staff.models import (
     AheadMarkItem,
     HandoffDetailResponse,
     QueueItem,
+    QueuePageItem,
     QueuePageResponse,
     ResolveRequest,
 )
@@ -94,6 +109,11 @@ logger = logging.getLogger("vectapilot_api.staff")
 router = APIRouter(prefix="/v1/staff", tags=["staff"], route_class=SessionRoute)
 
 STORE_FAILED: Final = "staff_store_failed"
+FAIR_FALLBACK: Final = "staff_queue_fair_fallback"
+"""Logged once per page request served in arrival order because the fair read did not fit
+(Postgres cancelled it at its budget, or the deadline left it no budget), never for the next
+pages of an arrival walk; no field (no id, key, count or value: zara's re-review N3). Runbook
+§7.5's trigger."""
 """The warning a failed or hung store call logs, with `reason` (the error's class name) only."""
 STORE_UNAVAILABLE: Final = "hand-offs cannot be read or changed now; try again later"
 INVALID_CURSOR: Final = "the cursor is not one this queue gave"
@@ -144,7 +164,9 @@ class StaffQueue(Protocol):
         system: bool | None,
         after: QueueCursor | None,
         limit: int,
-    ) -> QueuePage: ...
+        group_of: UUID | None = None,
+        deadline: float | None = None,
+    ) -> QueuePage | Refusal: ...
 
     async def detail(self, business_id: str, handoff_id: UUID) -> HandoffDetailResponse | None: ...
 
@@ -179,10 +201,15 @@ class PostgresStaffQueue:
     configuration (`app.state.tools`), for the actions view's summaries."""
 
     def __init__(
-        self, database: SnapshotTransactions, tools: Mapping[str, BusinessTools] | None
+        self,
+        database: SnapshotTransactions,
+        tools: Mapping[str, BusinessTools] | None,
+        *,
+        fair_budget: float = FAIR_BUDGET_DEFAULT_SECONDS,
     ) -> None:
         self._database = database
         self._tools = tools or {}
+        self._fair_budget = fair_budget
 
     def _config(self, business_id: str) -> ToolsConfig | None:
         loaded = self._tools.get(business_id)
@@ -196,13 +223,35 @@ class PostgresStaffQueue:
         system: bool | None,
         after: QueueCursor | None,
         limit: int,
-    ) -> QueuePage:
-        # One snapshot (REPEATABLE READ READ ONLY) for the page, both counts (shesha, 2026-11-30)
-        # and the marks (M9 PR 6b): a hand-off stored between them can no longer be announced
-        # twice or late, and the marks are exactly the rows the counts count.
+        group_of: UUID | None = None,
+        deadline: float | None = None,
+    ) -> QueuePage | Refusal:
+        # One snapshot (REPEATABLE READ READ ONLY) for the page, both counts (shesha, 2026-11-30),
+        # the marks (M9 PR 6b) and the burst numbers (N5), and a group's anchor: a hand-off stored
+        # between them can no longer be announced twice or late, and the marks are exactly the
+        # rows the counts count.
         async with self._database.business_transaction(business_id, snapshot=True) as connection:
+            if group_of is not None:
+                return await group_page(
+                    connection,
+                    business_id,
+                    group_of,
+                    status=status,
+                    system=system,
+                    after=after,
+                    limit=limit,
+                    budget=self._fair_budget,
+                    deadline=deadline,
+                )
             return await queue_page(
-                connection, business_id, status=status, system=system, after=after, limit=limit
+                connection,
+                business_id,
+                status=status,
+                system=system,
+                after=after,
+                limit=limit,
+                budget=self._fair_budget,
+                deadline=deadline,
             )
 
     async def detail(self, business_id: str, handoff_id: UUID) -> HandoffDetailResponse | None:
@@ -245,8 +294,14 @@ class PostgresStaffQueue:
 
 
 def get_staff_queue(request: Request) -> StaffQueue:
-    """The queue over the app's database (a dependency, so a test can replace it)."""
-    return PostgresStaffQueue(request.app.state.database, request.app.state.tools)
+    """The queue over the app's database (a dependency, so a test can replace it); the fair-order
+    reads get `FAIR_BUDGET_SHARE` of the route's bound, so a page served in arrival order after
+    them still fits inside it (`staff.handoffs`, "The cost")."""
+    return PostgresStaffQueue(
+        request.app.state.database,
+        request.app.state.tools,
+        fair_budget=_bound(request) * FAIR_BUDGET_SHARE,
+    )
 
 
 def _error(status_code: int, code: str, message: str) -> KbError:
@@ -282,6 +337,7 @@ async def list_handoffs(
     queue: Queue,
     status_filter: Annotated[HandoffStatus | None, Query(alias="status")] = None,
     system: bool | None = None,
+    group_of: UUID | None = None,
     cursor: Annotated[
         str | None, Query(min_length=1, max_length=CURSOR_MAX, pattern=QUERY_CURSOR_PATTERN)
     ] = None,
@@ -295,19 +351,33 @@ async def list_handoffs(
             status.HTTP_422_UNPROCESSABLE_CONTENT, "invalid_cursor", INVALID_CURSOR
         ) from None
     try:
-        async with asyncio.timeout(_bound(request)):
+        async with asyncio.timeout(_bound(request)) as scope:
             page = await queue.page(
-                session.business_id, status=status_filter, system=system, after=after, limit=limit
+                session.business_id,
+                status=status_filter,
+                system=system,
+                after=after,
+                limit=limit,
+                group_of=group_of,
+                deadline=scope.when(),
             )
     except (OSError, SQLAlchemyError) as error:  # TimeoutError is an OSError
         failure = store_unavailable(error)
     else:
+        if isinstance(page, Refusal):  # `group_of`: unknown, another business's, or expired
+            raise refused(page)
+        # This request fell back; an arrival walk's next pages never tried, so they log nothing.
+        if page.order is QueueOrder.ARRIVAL and (after is None or after.position != 0):
+            logger.warning(FAIR_FALLBACK)
         return QueuePageResponse(
-            items=[QueueItem.of(row) for row in page.rows],
+            items=[QueuePageItem.placed(row) for row in page.rows],
             next_cursor=None if page.next_cursor is None else page.next_cursor.encode(),
             urgent_open=page.urgent_open,
             unscreened_open=page.unscreened_open,
             ahead_marks=[AheadMarkItem.of(mark) for mark in page.ahead],
+            urgent_groups=page.urgent_groups,
+            urgent_recent=page.urgent_recent,
+            order=page.order,
         )
     raise failure  # outside the `except`: nothing (and no message) is chained to it
 

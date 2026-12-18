@@ -39,6 +39,13 @@ answers a `guards_not_configured` hand-off (urgent with the guidance for a healt
   it) to the response built: the store write (at most `handoff_store_timeout_seconds`) and the
   serialization are not in it, and a turn whose store failed has no row. It is not §6's "message
   received → reply sent", which M9's traces measure.
+- **The network key** (ledger N5, Q-N5-1 (a)): only after the guarded response is final (a 429
+  included: it returns before), `client_group_of` hashes the request's client into the queue's
+  network key (`guards.clients.ClientHasher.network_key`) for the new hand-off row, or gives None.
+  It never raises and never waits (no I/O): a missing hasher, a hasher that raises, or a value that
+  is not 16 hex characters is None, stored as NULL (I1: the key never refuses, delays or changes the
+  response, `queued` or the red-flag path). The failure is logged as `widget_group_failed` with the
+  error's class name and the trace id only; the key itself is never logged.
 - A 429 writes no row: no turn ran, and a refused request must not cost a write [proposal]. A
   red-flag message skips the limiter (M7 G1), so its turn rows are bounded only per request;
   its hand-off rows are bounded by S17.
@@ -47,6 +54,7 @@ answers a `guards_not_configured` hand-off (urgent with the guidance for a healt
 **`POST /v1/widget/handoffs`** ("talk to a person"): no body, no guard, no limiter and no model
 call (S17). It stores a `customer_asked` hand-off (`origin = button`, normal, no message, no
 guidance) or returns the session's open one, whatever made it, unchanged: idempotent per session.
+A new button row stores the request's network key the same way (`client_group_of`).
 `{id, queued: true, follow_up}` (the open row's D11, as the message route's), or `{id: null,
 queued: false, follow_up: false}` when the store failed (never a 5xx: the widget then shows its
 cached guidance and the contact fallback, S14, S16).
@@ -92,6 +100,7 @@ from vectapilot_api.auth.http import SessionRoute
 from vectapilot_api.auth.store import CustomerSession
 from vectapilot_api.config import Settings
 from vectapilot_api.guards.agent import AgentGuard, GuardedResponse
+from vectapilot_api.guards.clients import CLIENT_GROUP_PATTERN, ClientGroup, ClientHasher
 from vectapilot_api.guards.limits import GuardRefused, Limiter, RefusalKind, limited_response
 from vectapilot_api.guards.types import DecidedBy, RouteSlug
 from vectapilot_api.handoffs.at_rest import mask_at_rest
@@ -129,6 +138,9 @@ STORE_FAILED: Final = "widget_store_failed"
 id only."""
 TURN_BOUND: Final = "widget_turn_bound"
 """The warning D15's bound logs when it ends a turn, with the trace id only."""
+GROUP_FAILED: Final = "widget_group_failed"
+"""The warning a failed network key logs (`client_group_of`), with `reason` (the error's class
+name) and the trace id only: never the key, the address or the hasher."""
 HANDOFF_NOT_FOUND: Final = "there is no hand-off with this id for this session"
 LIMITS_UNAVAILABLE: Final = "hand-off status cannot be checked now; try again later"
 STORE_UNAVAILABLE: Final = "hand-offs cannot be read now; try again later"
@@ -271,11 +283,31 @@ def turn_row(session: CustomerSession, turn: Turn, latency_ms: int) -> TurnRow:
     )
 
 
+def client_group_of(request: Request, business_id: str, trace_id: str) -> ClientGroup | None:
+    """The request's network key in `business_id` for a new hand-off row, or None (module
+    docstring, I1): never raises but a cancel, never waits."""
+    try:
+        hasher: ClientHasher = request.app.state.client_hasher
+        client = request.client
+        group = hasher.network_key(business_id, None if client is None else client.host)
+    except Exception as error:  # I1: never refuse the store; a cancel is not an Exception
+        logger.warning(GROUP_FAILED, extra={"reason": type(error).__name__, "trace_id": trace_id})
+        return None
+    if group is None or not isinstance(group, str) or not CLIENT_GROUP_PATTERN.fullmatch(group):
+        return None  # migration 0019's CHECK would refuse it, and with it the whole store
+    return group
+
+
 def turn_handoff(
-    session: CustomerSession, widget: WidgetBusiness, turn: HandoffResponse, message: str
+    session: CustomerSession,
+    widget: WidgetBusiness,
+    turn: HandoffResponse,
+    message: str,
+    client_group: ClientGroup | None = None,
 ) -> NewHandoff:
     """The session's hand-off for a turn that handed off: S11's masked message, the guidance
-    lines exactly as sent (S8), the reason, priority and intent of the response."""
+    lines exactly as sent (S8), the reason, priority and intent of the response, and the
+    request's network key (`client_group_of`)."""
     return NewHandoff(
         business_id=session.business_id,
         session_id=session.session_id,
@@ -288,6 +320,7 @@ def turn_handoff(
         guidance_shown=turn.guidance,
         message_masked=mask_at_rest(message),
         retention_days=widget.file.handoff_retention_days,
+        client_group=client_group,
     )
 
 
@@ -340,7 +373,14 @@ async def post_message(
         return turn
     latency_ms = round((time.perf_counter() - started) * 1000)
     handoff = (
-        turn_handoff(session, widget, turn, body.message)
+        turn_handoff(
+            session,
+            widget,
+            turn,
+            body.message,
+            # After the guarded response is final (N5, I1): never raises, never waits.
+            client_group_of(request, session.business_id, trace_id),
+        )
         if isinstance(turn, HandoffResponse)
         else None
     )
@@ -382,6 +422,7 @@ async def talk_to_a_person(
         guidance_shown=(),
         message_masked=None,
         retention_days=widget.file.handoff_retention_days,
+        client_group=client_group_of(request, session.business_id, trace_id),
     )
     try:
         async with asyncio.timeout(settings.handoff_store_timeout_seconds):

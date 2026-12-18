@@ -82,6 +82,7 @@ No other `xfail` belongs anywhere in tests/canary/: the gate refuses any other r
 """
 
 import functools
+import hashlib
 import json
 import logging
 import secrets
@@ -135,6 +136,7 @@ from vectapilot_api.business import BUSINESS_HEADER
 from vectapilot_api.config import Settings
 from vectapilot_api.db import business_transaction
 from vectapilot_api.guards.answer import AnswerGuard
+from vectapilot_api.guards.clients import ClientGroup
 from vectapilot_api.guards.config import load_guard_dir
 from vectapilot_api.guards.output import OutputKind
 from vectapilot_api.guards.scan import DatabaseChunks, scan_business
@@ -160,8 +162,11 @@ from vectapilot_api.staff.extractions import (
 )
 from vectapilot_api.staff.handoffs import (
     PAGE_MAX,
+    QueueOrder,
+    QueuePage,
     StaffLabel,
     claim_handoff,
+    group_page,
     handoff_detail,
     queue_page,
     resolve_handoff,
@@ -952,6 +957,46 @@ async def staff_queue_as_staff(
     return {"staff queue": _shown(page)}
 
 
+async def staff_group_of_the_shared_id(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff.handoffs.group_page` as `me` for the id both businesses hold (M10 N5,
+    `?group_of=<id>`): `me`'s bait and, in the leakage suite, its group member (both businesses'
+    bait and member share one key, zara N7), shown with the business id of each row it read.
+    Without the anchor's business clause, on the owner's connection, the anchor reads both
+    businesses' rows and raises (`one_or_none`); without the queue's, the group's anchor lookup
+    (one scalar subquery, zara S2) finds the shared id in both businesses and raises too."""
+    async with business_transaction(engine, me.business_id) as connection:
+        page = await group_page(connection, me.business_id, BAIT_HANDOFF_ID, limit=min(k, PAGE_MAX))
+    return {"staff group": _shown(page)}
+
+
+async def staff_queue_in_arrival_order(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff_queue_as_staff` with no budget for the fair order (N5's cost redesign), so the page
+    and its marks are read in arrival order (`ARRIVAL_QUEUE`, `ARRIVAL_MARKS`), each with its own
+    business clause."""
+    async with business_transaction(engine, me.business_id) as connection:
+        page = await queue_page(connection, me.business_id, limit=min(k, PAGE_MAX), budget=0.0)
+    assert page.order is QueueOrder.ARRIVAL
+    return {"staff queue arrival": _shown(page)}
+
+
+async def staff_group_in_arrival_order(
+    engine: AsyncEngine, me: Planted, *, k: int = MAX_K
+) -> Mapping[str, str]:
+    """`staff_group_of_the_shared_id` in arrival order (N5's cost redesign): without the arrival
+    statement's business clause, its anchor lookup finds the shared id in both businesses and
+    raises, as the fair one's does."""
+    async with business_transaction(engine, me.business_id) as connection:
+        page = await group_page(
+            connection, me.business_id, BAIT_HANDOFF_ID, limit=min(k, PAGE_MAX), budget=0.0
+        )
+    assert isinstance(page, QueuePage) and page.order is QueueOrder.ARRIVAL
+    return {"staff group arrival": _shown(page)}
+
+
 async def staff_handoff_by_the_shared_id(
     engine: AsyncEngine, me: Planted, *, k: int = MAX_K
 ) -> Mapping[str, str]:
@@ -1034,6 +1079,46 @@ async def staff_resolve_of_the_shared_id(
     return {"staff resolve": f"{_shown(resolved)}: resolved {businesses}"}
 
 
+def own_network_key(business_id: str) -> str:
+    """A network key only `business_id` holds (migration 0019's form): unlike the bait's shared
+    one, a count of networks across two businesses counts it twice (M10 N5)."""
+    return hashlib.sha256(f"canary-network:{business_id}".encode()).hexdigest()[:16]
+
+
+async def plant_keyed_urgent_handoff(engine: AsyncEngine, business_id: str) -> UUID:
+    """A new customer session of `business_id` and one urgent `safety` hand-off on it under the
+    business's own network key (`own_network_key`), through the app role's own statements (its
+    INSERT grant on the key, migration 0019); its id. M10 N5 (zara N7): both businesses' bait
+    share one key, which a leaking `urgent_groups` counts once, so the count's red proof needs a
+    key of each business's own; the fixture's `SESSION_UPROOT` removes it."""
+    async with business_transaction(engine, business_id) as connection:
+        session = await insert_session(
+            connection,
+            parse_token(make_token(business_id)),
+            kind=SessionKind.CUSTOMER,
+            lifetime_s=3600,
+            ui_language="en",
+        )
+        stored = await store_handoff(
+            connection,
+            NewHandoff(
+                business_id=business_id,
+                session_id=session.session_id,
+                trace_id=secrets.token_hex(16),
+                origin=Origin.TURN,
+                reason=HandoffReason.SAFETY,
+                priority=Priority.URGENT,
+                intent=None,
+                ui_language="en",
+                guidance_shown=(),
+                message_masked=None,
+                retention_days=30,
+                client_group=ClientGroup(own_network_key(business_id)),
+            ),
+        )
+    return stored.id
+
+
 async def plant_unscreened_handoff(engine: AsyncEngine, business_id: str) -> UUID:
     """A new customer session of `business_id` and one high `guard_error` hand-off on it (an
     unscreened item below urgent, shesha 2026-11-30), through the app role's own statements; its
@@ -1067,23 +1152,31 @@ async def plant_unscreened_handoff(engine: AsyncEngine, business_id: str) -> UUI
 
 
 async def staff_open_counts(engine: AsyncEngine, business_id: str) -> dict[str, int]:
-    """The two counts beside `business_id`'s first queue page (`urgent_open`, `unscreened_open`)
-    and how many marks it carries (`ahead_marks`, M9 PR 6b), read by `staff.handoffs.queue_page`
-    as on the route. Numbers and ids, not text (the bait hand-off id is the same in both
-    businesses), so the canary check cannot see them leak: `test_leakage`'s count red proofs
-    compare them across the two roles instead. Not a `ReadPath`: its output could name no
-    business."""
+    """The two counts beside `business_id`'s first queue page (`urgent_open`, `unscreened_open`),
+    how many marks it carries (`ahead_marks`, M9 PR 6b) and the burst numbers (`urgent_groups`,
+    `urgent_recent`, M10 N5), read by `staff.handoffs.queue_page` as on the route. Numbers and
+    ids, not text (the bait hand-off id is the same in both businesses), so the canary check
+    cannot see them leak: `test_leakage`'s count red proofs compare them across the two roles
+    instead. Not a `ReadPath`: its output could name no business."""
     async with business_transaction(engine, business_id) as connection:
         page = await queue_page(connection, business_id)
+        arrival = await queue_page(connection, business_id, budget=0.0)
+    assert (page.order, arrival.order) == (QueueOrder.FAIR, QueueOrder.ARRIVAL)
     return {
         "urgent_open": page.urgent_open,
         "unscreened_open": page.unscreened_open,
         "ahead_marks": len(page.ahead),
+        "arrival_marks": len(arrival.ahead),
+        "urgent_groups": page.urgent_groups,
+        "urgent_recent": page.urgent_recent,
     }
 
 
 STAFF_PATHS: Final[Mapping[str, SearchLegPath]] = {
     "staff queue": staff_queue_as_staff,
+    "staff group": staff_group_of_the_shared_id,
+    "staff queue arrival": staff_queue_in_arrival_order,
+    "staff group arrival": staff_group_in_arrival_order,
     "staff handoff detail": staff_handoff_by_the_shared_id,
     "staff actions": staff_actions_of_the_shared_session,
     "staff claim": staff_claim_of_the_shared_id,
@@ -1193,6 +1286,22 @@ async def staff_queue_through_the_route(engine: AsyncEngine, me: Planted) -> Map
         items = queue.json().get("items", []) if queue.status_code == 200 else []
         details = [client.get(f"/v1/staff/handoffs/{item['id']}", headers=cookie) for item in items]
     return {"GET /v1/staff/handoffs": "\n".join(map(_response, (queue, *details)))}
+
+
+async def staff_group_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
+    """M10 N5: `GET /v1/staff/handoffs?group_of={BAIT_HANDOFF_ID}` through the real app with
+    `me`'s own staff session (the id both businesses hold), then the detail of every item it lists
+    (the positive control: `me`'s bait's masked message is `me`'s canary)."""
+    from tests.canary.widget import served_widgets  # it imports write_paths, which needs us
+
+    cookie = _staff_cookie(me.business_id)
+    with served_widgets([me.business_id]) as client:
+        group = client.get(
+            "/v1/staff/handoffs", params={"group_of": str(BAIT_HANDOFF_ID)}, headers=cookie
+        )
+        items = group.json().get("items", []) if group.status_code == 200 else []
+        details = [client.get(f"/v1/staff/handoffs/{item['id']}", headers=cookie) for item in items]
+    return {"GET /v1/staff/handoffs?group_of=": "\n".join(map(_response, (group, *details)))}
 
 
 async def staff_handoff_through_the_route(engine: AsyncEngine, me: Planted) -> Mapping[str, str]:
@@ -1365,6 +1474,7 @@ READ_PATHS: Final[dict[str, ReadPath]] = {
     "GET /v1/widget/handoffs/{id}": handoff_through_the_widget_route,
     **STAFF_PATHS,
     "GET /v1/staff/handoffs": staff_queue_through_the_route,
+    "GET /v1/staff/handoffs?group_of=": staff_group_through_the_route,
     "GET /v1/staff/handoffs/{id}": staff_handoff_through_the_route,
     **REVIEW_PATHS,
     "GET /v1/staff/extractions": staff_reviews_through_the_route,

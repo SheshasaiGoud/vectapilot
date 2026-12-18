@@ -174,6 +174,7 @@ def test_an_emergency_hands_off_urgent_with_guidance_and_the_hand_off_is_queued(
         "guidance_shown": GUIDANCE,  # the lines sent (S8), never re-read later
         "message_masked": mask_at_rest(RAT_POISON),  # S11's helper
         "retention_days": 30,  # P5's default, from the widget file
+        "client_group": None,  # N5: the TestClient's peer is no IP address, so no network key
     }
     assert row["trace_id"] == turn["trace_id"] and row["kind"] == "handoff"
     assert (row["reason"], row["priority"], row["session_id"]) == ("safety", "urgent", SESSION_ID)

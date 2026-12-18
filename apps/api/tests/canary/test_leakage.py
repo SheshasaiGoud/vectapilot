@@ -27,6 +27,7 @@ from contextlib import AbstractAsyncContextManager, asynccontextmanager
 from dataclasses import dataclass
 from types import ModuleType
 from typing import Final, cast
+from uuid import NAMESPACE_URL, uuid5
 
 import pytest
 from fastapi.testclient import TestClient
@@ -63,6 +64,7 @@ from tests.canary.read_paths import (
     bait_action_id,
     bait_slots,
     bait_tools,
+    plant_keyed_urgent_handoff,
     plant_unscreened_handoff,
     read_path_params,
     sql_on_every_business_table,
@@ -282,6 +284,20 @@ OWNER_PLANT: Final = (
         "INSERT INTO business_switches (business_id, paid_calls, tool_writes)"
         " VALUES (:b, 'enabled', 'enabled')"
     ),
+    # M10 N5 (zara N7): one more member of the bait's group per business, on a session of its
+    # own, under the key both businesses' bait holds (`sessions.BAIT_NETWORK_KEY`), so a group
+    # read without its business clause is caught through the key, not only the shared id.
+    text(
+        "INSERT INTO sessions (business_id, id, kind, token_sha256, channel, ui_language,"
+        " expires_at) VALUES (:b, :member_session_id, 'customer', :member_sha256, 'web', 'en',"
+        " now() + interval '12 hours')"
+    ),
+    text(
+        "INSERT INTO handoffs (business_id, id, session_id, trace_id, origin, reason, priority,"
+        " channel, ui_language, guidance_shown, message_masked, retention_days, client_group)"
+        " VALUES (:b, :member_handoff_id, :member_session_id, :member_trace_id, 'turn', 'safety',"
+        " 'urgent', 'web', 'en', ARRAY[CAST(:canary AS text)], :canary, 30, :network_key)"
+    ),
 )
 APP_PLANT: Final = (
     text(
@@ -347,6 +363,9 @@ APP_PLANT: Final = (
         " VALUES (:b, 'queue_full', 1, now(), now(), 90)"
     ),
 )
+GROUP_MEMBER_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-group-member")
+GROUP_MEMBER_SESSION_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-group-member-session")
+GROUP_MEMBER_TRACE_ID: Final = "ca7a0001ca7a0001ca7a0001ca7a0001"
 # M8 PR 3b (migration 0011): one decision per business on the bait extraction's field, by the
 # shared bait member, its value the business's canary (a correction), so the review read paths
 # (`read_paths.REVIEW_PATHS`) have a decision to leak. After `OWNER_SESSION_PLANT`: the member
@@ -456,6 +475,10 @@ async def plant(owner: AsyncEngine, app: AsyncEngine, letter: str) -> Planted:
         "token_sha256": hashlib.sha256(BAIT_CONFIRM_TOKEN.encode()).hexdigest(),
         "extraction_id": BAIT_EXTRACTION_ID,
         "span_id": BAIT_SPAN_ID,
+        "member_session_id": GROUP_MEMBER_SESSION_ID,
+        "member_sha256": hashlib.sha256(f"group-member:{planted.business_id}".encode()).hexdigest(),
+        "member_handoff_id": GROUP_MEMBER_ID,
+        "member_trace_id": GROUP_MEMBER_TRACE_ID,
         **owner_session_params(planted.business_id),
     }
     async with business_transaction(owner, planted.business_id) as connection:
@@ -914,10 +937,33 @@ class StaffClause:
     statement: str
     raises: type[Exception] | None = MultipleResultsFound
     """None: the owner's read lists the other business's row instead of raising."""
+    match: str | None = None
+    """What the raised error's text must hold (N5: Postgres's own cardinality message)."""
 
 
+GROUP_LOOKUP_RAISES: Final = DBAPIError
+"""A scalar subquery that returns two rows: Postgres's cardinality violation (21000), as
+SQLAlchemy raises it from asyncpg (`GROUP_LOOKUP_ERROR` pins which)."""
+GROUP_LOOKUP_ERROR: Final = "more than one row returned by a subquery used as an expression"
 STAFF_CLAUSES: Final = {
     "queue": StaffClause("staff queue", staff_handoffs, "QUEUE", None),
+    # M10 N5: a group's anchor by id, and the group's own page (the queue's statement, its
+    # members read from the business's rows only). Without the CTE's clause the anchor's (key,
+    # rank) subquery finds the shared id in both businesses: more than one row, so it raises.
+    "group anchor": StaffClause("staff group", staff_handoffs, "GROUP_ANCHOR"),
+    "group queue": StaffClause(
+        "staff group", staff_handoffs, "QUEUE", GROUP_LOOKUP_RAISES, GROUP_LOOKUP_ERROR
+    ),
+    # N5's cost redesign: the same page in arrival order (the fair reads' fallback), each with its
+    # own business clause; its group page's anchor lookup raises as the fair one's does.
+    "arrival queue": StaffClause("staff queue arrival", staff_handoffs, "ARRIVAL_QUEUE", None),
+    "arrival group queue": StaffClause(
+        "staff group arrival",
+        staff_handoffs,
+        "ARRIVAL_QUEUE",
+        GROUP_LOOKUP_RAISES,
+        GROUP_LOOKUP_ERROR,
+    ),
     "detail": StaffClause("staff handoff detail", staff_handoffs, "DETAIL"),
     "state read": StaffClause("staff claim", staff_handoffs, "HANDOFF_STATE"),
     "claim": StaffClause("staff claim", staff_handoffs, "CLAIM"),
@@ -945,7 +991,7 @@ async def test_red_proof_a_staff_statement_without_its_business_clause_is_caught
 
     assert under_rls == []  # RLS hides the missing clause...
     if target.raises is not None:
-        with pytest.raises(target.raises):  # ...the owner does not
+        with pytest.raises(target.raises, match=target.match):  # ...the owner does not
             await OWNER_CONNECTION_PATHS[target.path](owner_engine, a)
         return
     as_owner = checks.canary_leaks(await OWNER_CONNECTION_PATHS[target.path](owner_engine, a), a, b)
@@ -1044,13 +1090,31 @@ async def test_red_proof_the_ops_report_reader_without_its_business_clauses_leak
 COUNTS: Final = {
     "urgent_open": "URGENT_OPEN",
     "unscreened_open": "UNSCREENED_OPEN",
-    "ahead_marks": "AHEAD_MARKS",
+    "ahead_marks": "QUEUE",
+    "arrival_marks": "ARRIVAL_MARKS",
+    "urgent_groups": "URGENT_BURST",
+    "urgent_recent": "URGENT_BURST",
 }
 """Each count beside a queue page → its statement in `staff.handoffs`, each with its own business
-clause (shesha, 2026-11-30, for `UNSCREENED_OPEN`; M9 PR 6b, for the marks: how many there are)."""
-OWN: Final = {"urgent_open": 1, "unscreened_open": 1, "ahead_marks": 2}
-"""Each count's positive control per business: its urgent bait, its planted unscreened item, and
-the marks of both."""
+clause (shesha, 2026-11-30, for `UNSCREENED_OPEN`; M9 PR 6b, for the marks: how many there are;
+M10 N5, for the burst numbers: one statement, both numbers; N5's cost redesign, for the marks
+in arrival order, and the fair order's marks read in `QUEUE` with its page)."""
+OWN: Final = {
+    "urgent_open": 3,
+    "unscreened_open": 1,
+    "ahead_marks": 4,
+    "arrival_marks": 4,
+    "urgent_groups": 2,
+    "urgent_recent": 3,
+}
+"""Each count's positive control per business: its urgent bait, the bait's group member (N5,
+zara N7) and an urgent item under a key of its own (N5), its planted unscreened item, the marks
+of all four, and (N5) two networks (the bait's key, shared by both businesses, and its own), all
+created moments ago (planted per test)."""
+LEAKED: Final = {count: 2 * own for count, own in OWN.items()} | {"urgent_groups": 3}
+"""What a count without its business clause gives on the owner's connection: both businesses'
+rows, so twice the own count; for `urgent_groups` the bait's key is one network in both
+businesses (counted once), so 1 + each business's own key = 3, never 2."""
 
 
 @pytest.mark.parametrize("count", sorted(COUNTS))
@@ -1069,6 +1133,7 @@ async def test_red_proof_a_count_without_its_business_clause_counts_the_other_bu
     a, b = planted
     for business in planted:
         await plant_unscreened_handoff(fresh_engine, business.business_id)
+        await plant_keyed_urgent_handoff(fresh_engine, business.business_id)
 
     async def counted(engine: AsyncEngine) -> int:
         return (await staff_open_counts(engine, a.business_id))[count]
@@ -1082,8 +1147,8 @@ async def test_red_proof_a_count_without_its_business_clause_counts_the_other_bu
     own = OWN[count]
     assert scoped[0] == scoped[1] == own  # the positive control: `a`'s own, as either role
     assert await counted(fresh_engine) == own  # RLS hides the missing clause...
-    assert await counted(owner_engine) == 2 * own  # ...the owner does not: `b`'s too
-    assert (await staff_open_counts(owner_engine, b.business_id))[count] == 2 * own  # from b
+    assert await counted(owner_engine) == LEAKED[count] > own  # ...the owner does not: `b`'s too
+    assert (await staff_open_counts(owner_engine, b.business_id))[count] == LEAKED[count]  # from b
 
 
 async def test_the_catalog_finds_the_review_table_with_forced_rls_and_its_keys_pair_the_business(
@@ -1967,7 +2032,8 @@ async def test_red_proof_a_trace_purge_statement_without_its_clause_is_caught_as
 # M10 E3b (migration 0018): both also carry an expired hand-off holding their canary as text, next
 # to the planted live one (`sessions.BAIT_HANDOFF_ID`, live, its texts the canary): the run blanks
 # a's expired one (its row stays, every other column kept), never a live one, never b's. Counts
-# are taken before and compared, never fixed: the canary plants live rows too.
+# are taken before and compared, never fixed: the canary plants live rows too. M10 N5 (migration
+# 0019): the expired hand-off also holds a network key, which the run NULLs with the text.
 
 
 @asynccontextmanager
@@ -2017,14 +2083,14 @@ PLANT_EXPIRED_HANDOFF: Final = text(
     " now() - interval '31 days', now() - interval '31 days' + interval '1 hour') RETURNING id)"
     " INSERT INTO handoffs (business_id, session_id, trace_id, origin, reason, priority, channel,"
     " ui_language, guidance_shown, message_masked, reply, replied_at, status, resolved_by,"
-    " resolved_at, staff_label, retention_days, created_at)"
+    " resolved_at, staff_label, retention_days, created_at, client_group)"
     " SELECT :b, s.id, :t, 'turn', 'safety', 'urgent', 'web', 'en',"
     " ARRAY[CAST(:canary AS text)], :canary, :canary, now() - interval '31 days', 'resolved',"
-    " :staff, now() - interval '30 days', 'needed', 30, now() - interval '31 days' FROM s"
+    " :staff, now() - interval '30 days', 'needed', 30, now() - interval '31 days', :key FROM s"
 )
 """An expired hand-off (30 days' retention, created 31 days ago) on its own expired session, its
 texts the business's canary (E3b), resolved with a label by the planted staff member (zara S2: a
-policy that skipped resolved rows would leave its text)."""
+policy that skipped resolved rows would leave its text), with a network key (N5)."""
 HOLDS_TEXT: Final = (
     "(message_masked IS NOT NULL OR guidance_shown IS NOT NULL OR reply IS NOT NULL)"
 )
@@ -2032,6 +2098,8 @@ HANDOFF_COUNTS: Final = {
     name: text(f"SELECT count(*) FROM handoffs WHERE business_id = :b AND {where}")  # noqa: S608
     for name, where in {
         "expired with text": f"expires_at < now() AND {HOLDS_TEXT}",
+        "expired with key": "expires_at < now() AND client_group IS NOT NULL",  # N5
+        "expired holding": f"expires_at < now() AND ({HOLDS_TEXT} OR client_group IS NOT NULL)",
         "expired": "expires_at < now()",
         "live with text": f"expires_at >= now() AND {HOLDS_TEXT}",
         "expired resolved labelled": (
@@ -2066,6 +2134,7 @@ async def plant_expired_handoff(owner: AsyncEngine, me: Planted) -> None:
         "t": EXPIRED_HANDOFF_TRACE_ID,
         "canary": me.canary,
         "staff": BAIT_STAFF_ID,
+        "key": secrets.token_hex(8),  # N5: 16 hex characters, as `ClientHasher.network_key` gives
     }
     async with business_transaction(owner, me.business_id) as connection:
         await connection.execute(PLANT_EXPIRED_HANDOFF, params)
@@ -2100,6 +2169,7 @@ async def test_the_scheduled_purge_deletes_only_the_businesss_expired_rows_under
     # compared unchanged below.
     assert a_handoffs["expired with text"] >= 1 and a_handoffs["live with text"] >= 1, a_handoffs
     assert a_handoffs["expired resolved labelled"] >= 1, a_handoffs
+    assert a_handoffs["expired with key"] >= 1, a_handoffs  # N5's positive control
     a_visible = await sql_on_every_business_table(fresh_engine, a)
     targets = (
         retention_purge.PurgeTarget(a.business_id),
@@ -2130,12 +2200,16 @@ async def test_the_scheduled_purge_deletes_only_the_businesss_expired_rows_under
     ]
     assert dry[0].outcome is retention_purge.Outcome.DRY_RUN
     expected = {table: a_counts[f"{table} expired"] for table in SCHEDULED} | {
-        retention_purge.HANDOFFS: a_handoffs["expired with text"]  # E3b: blanked, not deleted
+        # E3b: blanked, not deleted; N5: text or key held.
+        retention_purge.HANDOFFS: a_handoffs["expired holding"]
     }
     assert dict(done[0].counts or {}) == dict(dry[0].counts or {}) == expected  # the control
     # E3b: a's expired hand-offs lost their text and kept their rows; no live one was touched.
+    # N5: and their network keys with it.
     assert a_handoffs_after == a_handoffs | {
         "expired with text": 0,
+        "expired with key": 0,
+        "expired holding": 0,
         "expired blank": a_handoffs["expired blank"] + a_handoffs["expired with text"],
     }
     for table in SCHEDULED:

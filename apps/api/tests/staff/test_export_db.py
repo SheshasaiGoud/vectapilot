@@ -280,8 +280,11 @@ async def test_the_export_reads_one_businesss_labels_and_latest_decisions_inside
 
 # ── The purge ────────────────────────────────────────────────────────────────────────────────
 
-PURGED: Final = frozenset({"message_masked", "guidance_shown", "reply", "replied_at"})
-"""What the purge may change: S11's text columns, and the reply's time with the reply."""
+PURGED: Final = frozenset(
+    {"message_masked", "guidance_shown", "reply", "replied_at", "client_group"}
+)
+"""What the purge may change: S11's text columns, the reply's time with the reply, and the queue's
+network key (ledger N5, migration 0019)."""
 METADATA: Final = frozenset(
     {
         "staff_label",
@@ -328,7 +331,7 @@ async def test_the_purge_nulls_expired_text_keeps_labels_and_touches_nothing_els
         None,
     )
     assert expired["replied_at"] is None  # with its reply (0009's CHECK pairs them)
-    assert {*staff_purge.TEXT_COLUMNS, "replied_at"} == PURGED
+    assert set(staff_purge.BLANKED_COLUMNS) == PURGED
     kept = set(old) - PURGED  # every other column of the table, as `SELECT *` reads it
     assert kept >= METADATA
     for column in ("claimed_by", "claimed_at", "raised_at", "pressed_at"):

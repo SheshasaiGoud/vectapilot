@@ -60,7 +60,7 @@ describe("the staff pages' API routes", () => {
       paths.login(),
       paths.logout(),
       paths.me(),
-      paths.queue({ status: "open", system: "only", cursor: "v2.3.1795520520000000.a1000000000040008000000000000005" }),
+      paths.queue({ status: "open", system: "only", cursor: "v3.3.1.1795520520000000.a1000000000040008000000000000005" }),
       paths.handoff(UUID),
       paths.claim(UUID),
       paths.resolve(UUID),
@@ -92,11 +92,24 @@ describe("the staff pages' API routes", () => {
     assert.throws(() => paths.decide(UUID, "Patient"));
     assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "x&status=resolved" }));
     assert.throws(() => paths.extractions("needs_review", "3.1.a"));
-    // PR 3's retired form: no page gives it any more, and a v2 cursor only ranks 0 to 3.
+    // PR 3's and v2's retired forms (ledger N5): no page gives them any more, and a v3 cursor
+    // only ranks 0 to 3, with a position of at most 10 digits and no leading zero (0 alone: a page
+    // served in arrival order, N5's cost redesign).
     assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "3.1795520520000000.a1000000000040008000000000000005" }));
-    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v2.4.1795520520000000.a1000000000040008000000000000005" }));
-    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v2.3.179552052000000000.a1000000000040008000000000000005" }));
-    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v2.3.1795520520000000.a1000000000040008000000000000005x" }));
+    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v2.3.1795520520000000.a1000000000040008000000000000005" }));
+    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v3.4.1.1795520520000000.a1000000000040008000000000000005" }));
+    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v3.3.00.1795520520000000.a1000000000040008000000000000005" }));
+    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v3.3.01.1795520520000000.a1000000000040008000000000000005" }));
+    assert.match(
+      paths.queue({ status: "working", system: "all", cursor: "v3.3.0.1795520520000000.a1000000000040008000000000000005" }),
+      /cursor=v3\.3\.0\./,
+    );
+    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v3.3.1.179552052000000000.a1000000000040008000000000000005" }));
+    assert.throws(() => paths.queue({ status: "working", system: "all", cursor: "v3.3.1.1795520520000000.a1000000000040008000000000000005x" }));
+    // The longest cursor the API gives (`CURSOR_MAX`, 66 characters) is still accepted.
+    const longest = "v3.3.9999999999.99999999999999999.a1000000000040008000000000000005";
+    assert.equal(longest.length, 66);
+    assert.match(paths.queue({ status: "working", system: "all", cursor: longest }), /cursor=v3\.3\.9999999999\./);
   });
 
   test("the metrics query is the window alone, and only one the server offers (S18)", () => {

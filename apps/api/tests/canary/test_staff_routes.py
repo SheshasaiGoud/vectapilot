@@ -997,7 +997,7 @@ async def test_neither_count_takes_an_expired_row_even_on_the_owners_connection(
         async with business_transaction(engine, a.business_id) as connection:
             page = await queue_page(connection, a.business_id, limit=100)
         counts.append((page.urgent_open, page.unscreened_open))
-        assert not {row.id for row in page.rows} & set(expired)
+        assert not {placed.item.id for placed in page.rows} & set(expired)
     assert counts == [(1, 0), (1, 0)]  # the bait's urgent `safety` only
     assert {row["id"] for row in await handoff_rows(owner_engine, a.business_id)} >= set(expired)
 

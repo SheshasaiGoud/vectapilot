@@ -32,7 +32,7 @@ function page(name: string, change: (page: Page) => void = () => {}) {
 }
 
 const NEW_UNSCREENED = "a1000000-0000-4000-8000-00000000000a";
-const Z5_CURSOR = "v2.0.1795521000000000.a1000000000040008000000000000001";
+const Z5_CURSOR = "v3.0.1.1795521000000000.a1000000000040008000000000000001";
 const RELOADED = "The queue was reloaded from the first page.";
 const UNSCREENED_NEWS = "new or updated unscreened hand-off: its safety check could not run";
 const BEYOND_UNSCREENED = "An unscreened one is past the first page: use Load more hand-offs to reach it.";

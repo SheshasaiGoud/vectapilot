@@ -28,6 +28,9 @@ both as uvicorn does.
   template, `[unmatched]` for a 404 (`guards.redact.AccessLine`), so no canary part at all is
   left, not only the PII ones.
 
+**Ledger N5 (zara S5):** the widget routes also run once from a real IP peer, with a hasher
+that keeps every network key it makes: no line holds the peer's address or a key.
+
 **M8 PR 1's session routes** (the widget's and the staff's) run here too, on `ScriptedDatabase`
 (`tests/auth/fakes.py`) and the fake limiter, with the canary in the query, the user agent and,
 where there is one, the body; **PR 2's widget routes** too, the message route with the canary as
@@ -94,18 +97,24 @@ from tests.retrieval.standins import build_search, hit
 from tests.staff.rows import EXTRACTION_ID as STAFF_EXTRACTION_ID
 from tests.staff.rows import HANDOFF_ID as STAFF_HANDOFF_ID
 from tests.staff.rows import action_row as staff_action_row
+from tests.staff.rows import (
+    burst_row,
+    cancelled_at_budget,
+    page_item_row,
+    unscreened_row,
+    urgent_row,
+)
 from tests.staff.rows import decision_row as staff_decision_row
 from tests.staff.rows import detail_row as staff_detail_row
 from tests.staff.rows import extraction_row as staff_extraction_row
 from tests.staff.rows import field_row as staff_field_row
 from tests.staff.rows import item_row as staff_item_row
 from tests.staff.rows import review_row as staff_review_row
-from tests.staff.rows import unscreened_row, urgent_row
 from tests.tools.helpers import CORPUS_DIR, SANDBOX_DIR
 from tests.ui.helpers import SCRIPT_PATH, write_ui
 from tests.widget.guarded import HANDOFF_ID, stored_row
 from tests.widget.helpers import ORIGIN, WIDGET_DIR
-from tests.widget.served import inserted
+from tests.widget.served import LOCAL_SETTINGS, inserted
 from vectapilot_api import health, main
 from vectapilot_api.actions.confirm import ConfirmService
 from vectapilot_api.agent.profiles import build_profile
@@ -129,6 +138,7 @@ from vectapilot_api.db import Database
 from vectapilot_api.extraction.extractor import FieldExtractor
 from vectapilot_api.extraction.service import ExtractionService
 from vectapilot_api.gateway.providers.fake import FakeProvider
+from vectapilot_api.guards.clients import ClientGroup, ClientHasher
 from vectapilot_api.guards.fake_limiter import FakeLimiter
 from vectapilot_api.guards.redact import METADATA_RECORDS, UNMATCHED, RedactingJsonFormatter
 from vectapilot_api.guards.selftest import SelftestStatus
@@ -137,6 +147,7 @@ from vectapilot_api.intents.policy import BusinessType
 from vectapilot_api.log import JsonFormatter
 from vectapilot_api.main import create_app
 from vectapilot_api.retrieval.router import get_search_service
+from vectapilot_api.staff.queue import FAIR_FALLBACK
 from vectapilot_api.surfaces import surface_routers
 from vectapilot_api.tools.config import ToolName
 from vectapilot_api.ui.pages import UiFiles
@@ -199,9 +210,12 @@ class Server:
             path = quote(scope["path"])
             if scope["query_string"]:
                 path += "?" + scope["query_string"].decode("ascii")
+            client = scope.get("client")
             logging.getLogger("uvicorn.access").info(
                 '%s - "%s %s HTTP/%s" %d',
-                "127.0.0.1:50000",
+                # As uvicorn passes it (`get_client_addr`): the peer, which `AccessLine` replaces
+                # with `-` (N5: the IP-peer run below gives it a real address).
+                "-" if client is None else f"{client[0]}:{client[1]}",
                 scope["method"],
                 path,
                 scope["http_version"],
@@ -241,7 +255,18 @@ class Logged:
     """The raw records behind every line (for the detector's own positive control only)."""
 
 
-def run(exchange: Exchange) -> Logged:
+TESTCLIENT_PEER: Final = ("testclient", 50000)
+"""The TestClient's own peer: no IP address, so no network key (ledger N5)."""
+
+
+def run(
+    exchange: Exchange,
+    *,
+    peer: tuple[str, int] = TESTCLIENT_PEER,
+    hasher: ClientHasher | None = None,
+) -> Logged:
+    """`exchange` on its app, its records captured. `peer` is the ASGI scope's client; `hasher`
+    replaces the app's (after the exchange's own state) so a test knows every key it made."""
     root = logging.getLogger()
     [handler] = root.handlers  # `configure_logging`'s, installed by `create_app`
     formatter = handler.formatter
@@ -253,8 +278,11 @@ def run(exchange: Exchange) -> Logged:
             Server(exchange.app),
             raise_server_exceptions=False,
             headers={"User-Agent": CANARY},
+            client=peer,
         ) as client:
             exchange.started(exchange.app)
+            if hasher is not None:
+                exchange.app.state.client_hasher = hasher
             response = exchange.send(client)
     finally:
         root.removeHandler(capture)
@@ -554,10 +582,11 @@ def session_app(
     settings: Settings, script: list[list[Any] | BaseException]
 ) -> tuple[FastAPI, Callable[[FastAPI], None]]:
     """The app on the fake limiter, and the `started` hook that gives it a database answering
-    `script` (each statement takes the next item)."""
+    `script` (each statement takes the next item; the queue's local settings take none)."""
 
     def started(app: FastAPI) -> None:
-        app.state.database = ScriptedDatabase(ScriptedConnection(list(script)))
+        connection = ScriptedConnection(list(script), fixed=LOCAL_SETTINGS)
+        app.state.database = ScriptedDatabase(connection)
 
     return create_app(settings, limiter=FakeLimiter()), started
 
@@ -689,8 +718,9 @@ def staff_queue(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch)
     def send(client: TestClient) -> httpx2.Response:
         return client.get("/v1/staff/handoffs", params=params, headers=STAFF_COOKIE_HEADER)
 
-    counts: tuple[list[Any], ...] = ([urgent_row()], [unscreened_row()], [])  # no marks
-    return staff_route(kind, settings, [staff_item_row()], send, (200, 422), counts)
+    # The page and its marks (none) are one statement since N5's cost redesign; the burst last.
+    counts: tuple[list[Any], ...] = ([urgent_row()], [unscreened_row()], [burst_row()])
+    return staff_route(kind, settings, [page_item_row()], send, (200, 422), counts)
 
 
 def staff_detail(kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch) -> Exchange:
@@ -1149,6 +1179,63 @@ def test_the_servers_error_line_holds_no_canary(
     assert "forced failure" not in line  # nothing of the message, canary or not
 
 
+IP_PEER: Final = ("198.51.100.23", 51000)
+"""Ledger N5 (zara S5): a real IP peer (RFC 5737's TEST-NET-2), so the widget routes make a
+network key as on a deployed host."""
+WIDGET_API_ROUTES: Final = sorted(route for route in ROUTES if route[1].startswith("/v1/widget/"))
+
+
+class KeptKeys(ClientHasher):
+    """A fixed-key hasher that keeps every network key it gave: what the lines are searched for."""
+
+    def __init__(self) -> None:
+        super().__init__(clock=lambda: 0.0, salt=lambda size: b"k" * size)
+        self.given: list[str] = []
+
+    def network_key(self, business_id: str, host: str | None) -> ClientGroup | None:
+        key = super().network_key(business_id, host)
+        if key is not None:
+            self.given.append(str(key))
+        return key
+
+
+@pytest.mark.parametrize(("route", "kind"), [(r, k) for r in WIDGET_API_ROUTES for k in KINDS])
+def test_a_widget_route_from_an_ip_peer_logs_neither_its_network_key_nor_the_address(
+    route: tuple[str, str], kind: Kind, settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # N5 (zara S5): every widget route once from a real IP peer, its keys kept; no line, the
+    # server's included, holds the canary, the peer's address or any key made on the request.
+    hasher = KeptKeys()
+    exchange = ROUTES[route](kind, settings, monkeypatch)
+
+    logged = run(exchange, peer=IP_PEER, hasher=hasher)
+
+    assert logged.response.status_code == exchange.status, logged.response.text
+    assert logged.lines, "no line at all: the capture is broken"
+    written = [*logged.lines, *logged.server_errors]
+    assert [(line, parts_in(line)) for line in written if parts_in(line)] == []
+    assert [line for line in written if IP_PEER[0] in line] == []
+    assert [line for line in written if any(key in line for key in hasher.given)] == []
+
+
+def test_the_ip_peer_run_makes_a_key_and_the_access_line_writes_no_client(
+    settings: Settings, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # The positive control for the cases above: a press made a key on that run, and the server's
+    # access record (given the peer as uvicorn gives it) names no client (`AccessLine`).
+    hasher = KeptKeys()
+    logged = run(
+        ROUTES[("POST", "/v1/widget/handoffs")]("success", settings, monkeypatch),
+        peer=IP_PEER,
+        hasher=hasher,
+    )
+
+    assert len(hasher.given) == 1 and len(hasher.given[0]) == 16
+    [access] = [record for record in logged.records if record.name == "uvicorn.access"]
+    assert isinstance(access.args, tuple) and access.args[0] == "-"  # replaced before capture
+    assert logged.access and IP_PEER[0] not in logged.access[0]
+
+
 @pytest.mark.parametrize(
     "route", [("POST", "/v1/widget/messages"), ("POST", "/v1/widget/handoffs")], ids=" ".join
 )
@@ -1164,6 +1251,35 @@ def test_a_widget_store_failing_with_the_canary_logs_its_class_name_only(
     assert record.exc_info is None
     body = logged.response.json()
     assert body.get("handoff", body) == {"id": None, "queued": False, "follow_up": False}
+    assert logged.server_errors == []
+
+
+def test_a_queue_page_that_falls_back_logs_its_event_and_no_canary(settings: Settings) -> None:
+    # zara's re-review N3: the fallback's one warning (runbook §7.5's trigger) holds no field and
+    # no canary: the request's query carries one, and the arrival page's row is the queue's own.
+    def send(client: TestClient) -> httpx2.Response:
+        return client.get(
+            "/v1/staff/handoffs", params={"note": CANARY}, headers=STAFF_COOKIE_HEADER
+        )
+
+    script: list[list[Any] | BaseException] = [
+        [staff_row()],
+        cancelled_at_budget(),
+        [page_item_row()],
+        [],
+        [urgent_row()],
+        [unscreened_row()],
+        [burst_row()],
+    ]
+    app, started = session_app(settings, script)
+
+    logged = run(Exchange(app, send, 200, started))
+
+    assert logged.response.status_code == 200, logged.response.text
+    assert logged.response.json()["order"] == "arrival"
+    [record] = [r for r in logged.records if r.getMessage() == FAIR_FALLBACK]
+    assert record.exc_info is None
+    assert [(line, parts_in(line)) for line in logged.lines if parts_in(line)] == []
     assert logged.server_errors == []
 
 
