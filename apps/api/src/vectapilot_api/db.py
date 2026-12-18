@@ -45,6 +45,7 @@ from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.transport import (
     postgres_key_log_problem,
     postgres_local_problem,
+    postgres_tls_env_problem,
     postgres_tls_problem,
 )
 
@@ -305,11 +306,18 @@ def require_tls(url: str, environment: str) -> None:
     not hold `SSLKEYLOGFILE` either (`transport.postgres_key_log_problem`: asyncpg would write
     every database TLS session key to it), read here at each call, so every path that connects
     inherits it: both engine constructors, `db_provision.require_transport` (provisioning,
-    `deploy preflight`), `migrations/env.py` and `require_markers` (evalrun's entry check)."""
+    `deploy preflight`), `migrations/env.py` and `require_markers` (evalrun's entry check).
+    N8's follow-up (2026-12-18): nor `PGSSLCRL`, `PGSSLMINPROTOCOLVERSION`,
+    `PGSSLMAXPROTOCOLVERSION` or `OPENSSL_CONF` (`transport.postgres_tls_env_problem`), after the
+    key log. A deployed API's Settings report the same at `create_app` (`_transport_errors`)."""
     if environment in PLAIN_TRANSPORT_ENVIRONMENTS:
         problem = postgres_local_problem(url)
     else:
-        problem = postgres_tls_problem(url) or postgres_key_log_problem(os.environ)
+        problem = (
+            postgres_tls_problem(url)
+            or postgres_key_log_problem(os.environ)
+            or postgres_tls_env_problem(os.environ)
+        )
     if problem is not None:
         raise InsecureTransport(problem)
 

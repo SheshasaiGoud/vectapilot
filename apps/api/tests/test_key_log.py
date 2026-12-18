@@ -62,6 +62,11 @@ VERIFIED: Final = REMOTE + "?ssl=verify-full"
 LOCAL: Final = f"postgresql+asyncpg://vectapilot:{SECRET}@127.0.0.1:5432/vectapilot"
 BUSINESS: Final = "paws-and-co"
 ACTOR: Final = "n8-test"
+REDIS_TLS_ENV_REFUSED_KEY_LOG: Final = (
+    "SSLKEYLOGFILE must not be set on this environment, empty included: they change redis-py's"
+    " TLS context (they replace the trust store, write the TLS session keys or change OpenSSL's"
+    " TLS settings) (M10 ledger N8): unset them"
+)
 WINDOW: Final = ReportWindow(
     since=datetime(2026, 12, 1, tzinfo=UTC), until=datetime(2026, 12, 2, tzinfo=UTC)
 )
@@ -382,16 +387,22 @@ def test_the_preflight_runs_with_the_key_log_on_local_test_and_ci(
 # ── The API's startup ───────────────────────────────────────────────────────────────────────
 
 
-def test_a_staging_api_stops_at_startup_with_the_key_log(
+def test_a_staging_api_stops_in_create_app_with_the_key_log(
     deployed_process: pytest.MonkeyPatch, factories: None
 ) -> None:
     # Staging runs the fakes, so no provider rule (`config.TLS_ENV_VARS`) catches it: N8's gap.
+    # Since N8's Redis part (2026-12-18) Settings stop it in `create_app`, before the lifespan's
+    # engine (whose own refusal is pinned by `ENTRIES["db.create_api_engine"]`), naming both
+    # clients' rules at once.
     deployed_process.setenv(KEY_LOG_VARIABLE, CANARY)
-    app = main.create_app(deployed_settings("staging"))
-    with pytest.raises(InsecureTransport) as refused, TestClient(app):
-        pass  # pragma: no cover (startup raises)
+    with pytest.raises(ValidationError) as refused:
+        main.create_app(deployed_settings("staging"))
 
-    assert str(refused.value) == POSTGRES_KEY_LOG_REFUSED
+    assert [e["msg"] for e in refused.value.errors()] == [
+        POSTGRES_KEY_LOG_REFUSED,
+        REDIS_TLS_ENV_REFUSED_KEY_LOG,
+    ]
+    assert CANARY not in str(refused.value)
 
 
 def test_a_production_api_is_refused_by_its_provider_rule_first(

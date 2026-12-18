@@ -362,6 +362,25 @@ def test_raw_engines_exist_only_in_db_provisioning_and_the_fenced_harness() -> N
     ]
 
 
+REDIS_CONSTRUCTORS: Final = ("from_url", "Redis", "StrictRedis", "ConnectionPool", "RedisCluster")
+"""Ways to build a Redis client or pool (redis-py 8.1.0), by the called name."""
+
+
+def test_redis_clients_are_built_only_where_the_transport_rules_reach() -> None:
+    """Ledger N8 (zara's review S3, 2026-12-18): the Redis TLS rules hold only where every client
+    comes from a checked URL. `main.py` and `cache/config.py` build from Settings' URLs after
+    `require_deployed_settings` (`_transport_errors`; `connect_cache` also serves `cache purge`,
+    which checks first); the red-team limiter's two take their URL from an app `create_app` built.
+    A new call site is a decision: route it through one of those checks, then list it here."""
+    found = sorted(
+        str(path.relative_to(SRC)) if path.is_relative_to(SRC) else str(path)
+        for path in python_files(SRC, MCP_SRC)
+        for name in REDIS_CONSTRUCTORS
+        for _ in calls(path, name)
+    )
+    assert found == ["cache/config.py", "main.py", "redteam/agent.py", "redteam/limiter.py"]
+
+
 def test_every_api_engine_outside_the_fence_names_its_environment() -> None:
     def named_by_a_value(call: ast.Call) -> bool:
         # zara's S2: `environment=None` or `environment="staging"` would pass a presence check;

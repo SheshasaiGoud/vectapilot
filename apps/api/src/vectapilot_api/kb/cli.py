@@ -121,6 +121,7 @@ from vectapilot_api.llm_cli import (
 from vectapilot_api.measure.budget import MAX_USD_CEILING
 from vectapilot_api.owner.audit import error_name
 from vectapilot_api.owner.corpus import find_corpus_dir, manifest_path, read_manifest_bytes
+from vectapilot_api.transport import variables_set
 
 Action = Literal["ingest", "reindex"]
 ENVIRONMENT_REFUSED: Final = "set VECTAPILOT_ENVIRONMENT to local, test, ci, staging or production"
@@ -429,7 +430,7 @@ def main(
         key = cli_settings.voyage_api_key
         if key is None or not key.get_secret_value().strip():
             return refuse("a paid run needs VECTAPILOT_VOYAGE_API_KEY (shesha's own key, D4)")
-        if found := [name for name in TLS_ENV_VARS if name in os.environ]:
+        if found := variables_set(os.environ, TLS_ENV_VARS):
             return refuse(f"unset {', '.join(found)}: they replace the trust store of the client")
         paid = PaidCap(cap, key)
     if cli_settings.database_url is None:
