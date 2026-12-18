@@ -313,6 +313,7 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     from vectapilot_api.owner.audit import OwnerActorSettings
     from vectapilot_api.owner.cli import OwnerCliSettings
     from vectapilot_api.retention.cli import PurgeJobSettings
+    from vectapilot_api.rowcount.cli import RowCountSettings
     from vectapilot_api.staff.cli import StaffCliSettings
     from vectapilot_api.tools.cli import ToolsCliSettings
     from vectapilot_api.trace.cli import TraceCliSettings
@@ -322,6 +323,7 @@ def test_the_base_class_is_what_every_cli_settings_class_uses() -> None:
     classes += (ToolsCliSettings, TraceCliSettings, PreflightSettings)
     classes += (KbCliSettings, OwnerActorSettings, OwnerCliSettings)  # M10 PR 8
     classes += (PurgeJobSettings,)  # M10 PR 11
+    classes += (RowCountSettings,)  # ledger N7
     assert all(issubclass(c, VectaPilotSettings) for c in classes)
 
 

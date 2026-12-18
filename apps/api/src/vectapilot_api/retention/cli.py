@@ -12,7 +12,8 @@ says whether an M11 window holds it.
 **Refused** (exit 1) before any connection: an environment outside
 `config.SCHEDULED_PURGE_ENVIRONMENTS`, or none (`VECTAPILOT_ENVIRONMENT` has no default here); on
 a deployed environment, a job whose environment holds the owner's or the app's URL
-(`VECTAPILOT_MIGRATION_DATABASE_URL`, `VECTAPILOT_DATABASE_URL`, any letter case, as
+(`VECTAPILOT_MIGRATION_DATABASE_URL`, `VECTAPILOT_DATABASE_URL`,
+`VECTAPILOT_RESTORED_DATABASE_URL`, any letter case, as
 `config.Settings` refuses them in a deployed API: zara S2); no purge URL, or one that does not log
 in as `vectapilot_purge` (an owner URL in the wrong variable is refused here, and again by the
 role check after connecting); no corpus folder; a retention folder that cannot be used (in every
@@ -67,11 +68,19 @@ from vectapilot_api.retention.purge import (
 )
 
 PROG = "python -m vectapilot_api.retention"
-OTHER_URLS = frozenset({"VECTAPILOT_MIGRATION_DATABASE_URL", "VECTAPILOT_DATABASE_URL"})
-"""The owner's and the app's URLs: never in a deployed purge job's environment (zara S2)."""
+OTHER_URLS = frozenset(
+    {
+        "VECTAPILOT_MIGRATION_DATABASE_URL",
+        "VECTAPILOT_DATABASE_URL",
+        "VECTAPILOT_RESTORED_DATABASE_URL",
+    }
+)
+"""The owner's and the app's URLs, and the row-count command's second owner URL (ledger N7):
+never in a deployed purge job's environment (zara S2)."""
 OTHER_URLS_REFUSED = (
-    "a deployed purge job's environment must not hold VECTAPILOT_MIGRATION_DATABASE_URL or"
-    " VECTAPILOT_DATABASE_URL (the owner's and the app's URLs): only the purge role's"
+    "a deployed purge job's environment must not hold VECTAPILOT_MIGRATION_DATABASE_URL,"
+    " VECTAPILOT_DATABASE_URL or VECTAPILOT_RESTORED_DATABASE_URL (the owner's and the app's"
+    " URLs): only the purge role's"
 )
 
 

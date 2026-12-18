@@ -335,6 +335,27 @@ def test_a_deployed_api_refuses_the_purge_url_in_its_environment(
     assert "vectapilot_purge:x" not in str(refused.value)
 
 
+@pytest.mark.parametrize(
+    "name", ["VECTAPILOT_RESTORED_DATABASE_URL", "vectapilot_restored_database_url"]
+)
+def test_a_deployed_api_refuses_the_restored_owner_url_in_its_environment(
+    name: str, deployed_process: pytest.MonkeyPatch
+) -> None:
+    # Ledger N7, zara S2: the row-count command's second owner URL (after a restore, the live
+    # owner URL) is refused as R5 refuses the owner's.
+    from tests.deployed import deployed_settings
+
+    settings = deployed_settings("staging")
+    settings.require_deployed_settings()  # positive control: everything else holds
+    deployed_process.setenv(name, "postgresql+asyncpg://vectapilot:x@db/vectapilot")
+
+    with pytest.raises(ValidationError) as refused:
+        settings.require_deployed_settings()
+
+    assert config.RESTORED_URL_REFUSED in str(refused.value)
+    assert "vectapilot:x" not in str(refused.value)
+
+
 # ── zara N1: no key twice; not JSON ──────────────────────────────────────────────────────────
 
 

@@ -288,6 +288,8 @@ def test_a_refused_role_check_disposes_and_purges_nothing(monkeypatch: pytest.Mo
         "vectapilot_migration_database_url",
         "VECTAPILOT_DATABASE_URL",
         "Vectapilot_Database_Url",
+        "VECTAPILOT_RESTORED_DATABASE_URL",  # ledger N7: the row count's second owner URL
+        "vectapilot_restored_database_url",
     ],
 )
 @pytest.mark.parametrize("environment", ["staging", "production"])

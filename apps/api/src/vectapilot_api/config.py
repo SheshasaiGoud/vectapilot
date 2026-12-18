@@ -252,6 +252,12 @@ PURGE_URL_REFUSED: Final = (
     " (M10 PR 11, R5's rule): the purge role's URL lives only in the scheduled purge and the"
     " release task"
 )
+RESTORED_URL_IN_API: Final = "VECTAPILOT_RESTORED_DATABASE_URL"
+RESTORED_URL_REFUSED: Final = (
+    "VECTAPILOT_RESTORED_DATABASE_URL must not be in the API's environment on a deployed"
+    " environment (R5's rule): it is an owner URL (the row-count command's second node, ledger"
+    " N7) and lives only in an owner's terminal"
+)
 RETENTION_REQUIRED: Final = (
     "retention_config_dir (VECTAPILOT_RETENTION_CONFIG_DIR) is required on a deployed environment"
     " (M10 PR 11, rule 9): each business's retention comes from its own file"
@@ -1277,6 +1283,10 @@ class Settings(VectaPilotSettings):
         if any(name.upper() == PURGE_URL_IN_API for name in os.environ):
             errors.append(
                 (PydanticCustomError("purge_url_in_api", PURGE_URL_REFUSED), "environment")
+            )
+        if any(name.upper() == RESTORED_URL_IN_API for name in os.environ):
+            errors.append(
+                (PydanticCustomError("restored_url_in_api", RESTORED_URL_REFUSED), "environment")
             )
         for problem in proxy_trust_problems(os.environ):  # M10 PR 9 (D19 (b)): `proxy`
             errors.append((PydanticCustomError("proxy_trust", problem), "environment"))

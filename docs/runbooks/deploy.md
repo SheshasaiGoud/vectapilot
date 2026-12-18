@@ -354,6 +354,7 @@ failed · 2 invalid arguments. A refusal names settings, never values (R7).
 | `kb ingest`, `kb reindex` | yes (fake embedder) | yes (the template's fake embedder) | refused until PR 14 commits a template; then paid, shesha's alone | app role |
 | `tools sandbox reset` | yes | yes (`SANDBOX_RESET_ENVIRONMENTS`) | **never** (refused and audited) | owner |
 | `opsreport report` | yes | yes | yes | app role (refuses an owner URL) |
+| `rowcount count` (read-only, no `owner_audit` row; exit 0 equal · 1 differ or refused · 2 cannot run) | yes | yes | yes | owner (section 10.5) |
 | `retention purge` | yes | yes | yes | purge role (section 8) |
 | `staff export-candidates`, `staff purge-handoffs` | yes | **refused** (audited) | **refused** | owner |
 | `trace purge` | yes | refused | refused | owner |
@@ -671,12 +672,28 @@ Once on staging in M10, timed and recorded (date, commit, platform) in the M10 n
 
 1. **Keep staging idle** for the drill: no demo, no smoke, and **no purge** (suspend the
    schedule; > After PR 14: how). Otherwise the counts move between the two readings.
-2. **Record the row counts per business** on the source and the time **T** (10.5).
+2. **Record the row counts per business** on the source and the time **T** (10.5, one node,
+   with `--summary`).
 3. **Restore to a new node at T** (in the console; shesha's).
-4. Follow 10.4 on the restored node.
-5. **Compare row counts per business** with step 2's (10.5).
-6. Record the duration from the start of the restore to a passing preflight.
-7. **Destroy the drill node the same day** (zara S3). Its backups and its copy of every purged
+4. **Compare row counts per business** (10.5, two nodes) as soon as the restored node is
+   reachable, before 10.4's step 2 (its re-applied disables write `owner_audit` rows there) and
+   before any purge on it [proposal; zara S1, S3]:
+   - the last line must read `row counts: equal`;
+   - every table row, in both columns, must match step 2's file (otherwise staging was not idle);
+   - only `handoffs: expired, text held` may have grown since step 2's file, never shrunk: the
+     comparison counts expiry as of a later instant, which sees more hand-offs expired.
+
+   If the restored node carries no deployment marker yet, the command refuses it (an unmarked
+   database is local, test or ci only; whether a point-in-time restore keeps the database's
+   comment is [to verify], section 17): then compare after 10.4's step 5 provisioning, and read
+   `owner_audit`'s difference knowing that step 2's re-applied commands added rows.
+5. Follow 10.4 on the restored node.
+6. **After 10.4's step 6 purge**, if it runs, count the restored node alone (10.5, one node):
+   `handoffs: expired, text held` must read 0 for every business (the re-blank). If it does not,
+   run the purge by hand again, then count again: it must then read 0.
+7. Record the duration from the start of the restore to a passing preflight, and the command's
+   own run time (the timeouts in 10.5 are proposals until then).
+8. **Destroy the drill node the same day** (zara S3). Its backups and its copy of every purged
    row go with it (whether a destroyed cluster's backups survive, and for how long: [to verify]).
 
 > After PR 14: the mechanics of pointing the stack at a restored node (new host, so new URLs in
@@ -686,9 +703,14 @@ Once on staging in M10, timed and recorded (date, commit, platform) in the M10 n
 
 A restore to time T silently undoes every change made after T. Before you discard the old node:
 
-1. **Read the old node's `owner_audit` rows after T** (per business, as the owner, the same way
-   as 10.5). They say which owner commands to repeat. They, and `tool_audit`'s rows after T, are
-   **lost** on the restored node; keep the old node until you have read them.
+1. **Read the old node's `owner_audit` rows after T** (per business, as the owner), before step 2:
+   its re-applied commands write new `owner_audit` rows on the restored node. First compare both
+   nodes (10.5, two nodes; it writes no `owner_audit` row itself, being a read): the
+   `owner_audit` difference is how many rows after T the restored node lacks. Reading the rows
+   themselves needs 10.5's manual fallback, as does the whole step if the restored node carries
+   no deployment marker yet (the command refuses it; section 17). They say which owner commands
+   to repeat. They, and `tool_audit`'s rows after T, are **lost** on the restored node; keep the
+   old node until you have read them.
 2. **Re-apply each change made after T:** every `owner paid-calls|tool-writes disable` and every
    `staff disable` (section 6). Staff sessions revoked after T **come back** on the restored node:
    `staff disable` revokes them again.
@@ -710,34 +732,98 @@ A restore to time T silently undoes every change made after T. Before you discar
    terminal, without `--dry-run`). It deletes the reappeared expired rows and blanks the
    hand-offs' text again.
 
-### 10.5 Row counts per business
+### 10.5 Row counts per business (ledger N7)
 
-No command does this yet. The plan proposes one from diego, before PR 17, with zara's
-requirements (ledger). Until it exists [proposal, not tested]:
+`python -m vectapilot_api.rowcount count` counts, per configured business, the rows of every
+business table (the canary suite's list, found in the database's catalog, so a table missing on
+one node shows as `absent`) and the hand-offs that have expired and still hold text, as the
+owner and read-only: one `REPEATABLE READ READ ONLY` transaction per business, the business set
+for that transaction only. Counts only, never a value; it writes nothing, `owner_audit` included.
 
-- **Never a psql URL with a password in it.** `psql` is not installed on shesha's machine, and
-  installing it is a global install, which needs shesha's yes first (rule 1).
-- With `psql`, connect through its own variables and let it prompt for the password (pasted from
-  the secret store):
+- **Business ids come from configuration**: the corpus manifests of a checkout of the deployed
+  SHA, as 10.4 step 5 (`--corpus-dir`, else `VECTAPILOT_CORPUS_DIR`, else the checkout's
+  `data/sample`), never from the database. With no business set, FORCE row-level security shows
+  a deployed owner zero rows, which would look like an empty database.
+  **Known gap** (zara S5): a business registered on the deployed database but missing from those
+  manifests is invisible here (a deployed owner cannot list `businesses` under FORCE RLS), and
+  its rows are neither counted nor compared.
+- **A configured business that is not registered** on a node counts zeros everywhere, so two
+  empty databases would read equal. The report names it (`<business>: not registered on the
+  <source|restored> node`); on staging and production the last line is then `UNREGISTERED`, exit
+  1 [proposal for shesha; zara S4]; locally it is a warning line only.
+- **One node** (`VECTAPILOT_MIGRATION_DATABASE_URL` alone, section 3): the counts, for the reading
+  at time T. **Two nodes** (also `VECTAPILOT_RESTORED_DATABASE_URL`, the restored or new node's
+  owner URL, built the same way): both columns and `restored - source`. Both URLs must be the
+  owner's, `ssl=verify-full`, and both databases must carry this environment's marker.
+- **The same database twice is refused** (zara B1): before connecting when the two URLs spell one
+  database (the host without case or a trailing dot, the port, the database name or, when none
+  is given, the user's); after connecting when both reach the same server and database by two
+  paths (a private VPC alias, a connection pool in front): the same `current_database()` and
+  server start time. The identity is compared, never printed. During a drill, when
+  `VECTAPILOT_MIGRATION_DATABASE_URL` is re-pointed, this is what stops a false `equal`.
+- **Expiry is counted as of the source server's `now()`** (the purge's own clock, never this
+  machine's), and the restored node as of that same instant: the header's "expired as of".
 
-  ```sh
-  export PGHOST=<host> PGPORT=<port> PGUSER=vectapilot PGDATABASE=vectapilot
-  export PGSSLMODE=verify-full PGSSLROOTCERT=<path to the provider's CA file>
-  psql
-  ```
+From section 3's terminal, in `apps/api/`:
 
-  then, per business, in one read-only transaction:
+```sh
+# One node: the reading at T. --summary writes a new file only (never overwrites one).
+mkdir -p ../../evals/reports/tmp                                   # git-ignored
+uv run python -m vectapilot_api.rowcount count --summary ../../evals/reports/tmp/rowcounts-T.txt
 
-  ```sql
-  BEGIN READ ONLY;
-  SELECT set_config('app.business_id', '<business id>', true);
-  SELECT count(*) FROM documents;   -- then chunks, handoffs, sessions, ... (the canary's table list)
-  COMMIT;
-  ```
+# Two nodes: section 3's URL is the source; the restored node's owner password pasted, never typed
+read -rs "PW?restored node's owner password (paste): "; echo
+export VECTAPILOT_RESTORED_DATABASE_URL="postgresql+asyncpg://vectapilot:${PW}@<restored host>:<port>/vectapilot?ssl=verify-full"
+unset PW
+pbcopy < /dev/null                                                 # clear the clipboard
+uv run python -m vectapilot_api.rowcount count
+unset VECTAPILOT_RESTORED_DATABASE_URL
+```
 
-- Business ids come from configuration (`data/sample/*/manifest.json`), never from the database.
-  With no business set, FORCE row-level security shows the owner zero rows, which looks like an
-  empty database.
+**Reading it.** A block per business, a row per table, `handoffs: expired, text held` last
+("expired as of" one instant, printed in the header, the same for both nodes), then any
+`not registered` lines. With two nodes a cell that differs is marked `<- differs`. The last line
+decides:
+
+| Last line | Exit | Meaning |
+|---|---|---|
+| `row counts: equal (<n> businesses, <m> tables)` | 0 | two nodes, every cell counted and equal |
+| `row counts: counted (<n> businesses, <m> tables; one node, nothing compared)` | 0 | one node, every cell counted |
+| `row counts: DIFFER (<k> cells)` | 1 | after a restore to T: rows written after T are missing (`-`); a table `absent` on one node is a schema difference: stop |
+| `row counts: INCOMPLETE (<k> cells not counted…)` | 1 | a cell shows `not counted (SQLSTATE …)` (57014: a statement timeout); never read as equal |
+| `row counts: UNREGISTERED (<k> businesses not registered on a node)` | 1 | staging or production: every cell counted (and equal), but a configured business has no registry row on a node |
+
+Refused (exit 1, `row counts refused: …`) before any connection: no `VECTAPILOT_ENVIRONMENT`, no
+owner URL, a URL of the app or purge role, the same database twice by its spelling, a URL without
+`verify-full` or a set `SSLKEYLOGFILE`, no usable corpus folder, a `--summary` file that exists.
+Refused after connecting: a database marked for another environment, or the same database
+reached twice. Exit 2: invalid arguments; it cannot run (`row counts failed on the <node> node,
+nothing changed: <error type> (SQLSTATE …)`, a timeout, or any other error by its type only; a
+failure on the restored node adds "re-run the command": the source's counts are not kept); or
+the `--summary` file could not be written (`--summary not written`; the report is printed first,
+and a file that appeared meanwhile is never overwritten). Nothing printed names a URL or a host.
+The timeouts (30 s per statement, 300 s per node) are proposals: the drill records the run time.
+
+**Manual fallback** (only to read rows the command does not show, such as 10.4 step 1's
+`owner_audit` rows after T, or if the command cannot run) [proposal, not tested]: `psql` is not
+installed on shesha's machine, and installing it is a global install, which needs shesha's yes
+first (rule 1). Never a psql URL with a password in it: connect through its own variables and let
+it prompt for the password (pasted from the secret store):
+
+```sh
+export PGHOST=<host> PGPORT=<port> PGUSER=vectapilot PGDATABASE=vectapilot
+export PGSSLMODE=verify-full PGSSLROOTCERT=<path to the provider's CA file>
+psql
+```
+
+then, per business, in one read-only transaction:
+
+```sql
+BEGIN READ ONLY;
+SELECT set_config('app.business_id', '<business id>', true);
+SELECT command, outcome, created_at FROM owner_audit WHERE created_at > '<T>' ORDER BY created_at;
+COMMIT;
+```
 
 ## 11. Creating the database (first time; ananya M1, D10 (a))
 
@@ -792,14 +878,15 @@ No major upgrade happens in M10. When one is due:
    dump's grants and policies name them.
 3. **Stream, never store**: `pg_dump -Fc` from the old cluster piped straight into `pg_restore
    --exit-on-error --single-transaction` on the new one, so no dump file is ever at rest. Run it
-   only on a machine where no agent runs, with both connections built as in 10.5 (no password in
-   a URL).
+   only on a machine where no agent runs, with both connections built as in 10.5's manual
+   fallback (no password in a URL).
 4. **Check ownership**: every table's `tableowner` in `pg_tables` is `vectapilot` [to verify that
    the restore preserves it].
 5. **Compare `pg_policies` counts** between the old and the new cluster.
 6. Provision (passwords and the marker; whether the database comment survives the dump: [to
    verify]), then `preflight --after-migrate` (section 4.2).
-7. **Compare row counts per business** between the old and the new cluster (10.5). Business ids
+7. **Compare row counts per business** between the old (source) and the new cluster (restored)
+   with 10.5's command, two nodes. Business ids
    come from configuration.
 
 ## 13. Rebuilding `tsv` (ananya M2, m1)
@@ -953,6 +1040,9 @@ If one fails, D1 returns to shesha.
 - [ ] That "users cannot access the `superuser` role" still holds (12).
 - [ ] Whether a restore copies the trusted sources (10.4), and whether the restored cluster
   brings back the roles' passwords as of the restore point (10.2).
+- [ ] Whether a point-in-time restore keeps the database's comment, the deployment marker
+  (10.3 step 4, 10.4 step 1): without it the row-count command refuses the restored node until
+  provisioning marks it.
 - [ ] Whether a destroyed cluster's backups survive, and for how long (10.3, 15).
 - [ ] Which role may end another role's connections (`pg_terminate_backend`) (9.3).
 
@@ -1005,9 +1095,12 @@ proposal for shesha.
 4. **Reindex before deploy versus HEAD pinned to the deployed commit** (section 14).
    Recommendation: `kb reindex` alone may read a newer `main` template, because it re-embeds
    stored chunks and reads no corpus file; `kb ingest` stays pinned.
-5. **A per-business row-count command** (10.5). Recommendation: diego builds a small read-only
-   owner command before PR 17's restore drill, to zara's requirements (ledger), instead of manual
-   SQL.
+5. **A per-business row-count command** (10.5). **Built 2026-12-18** (ledger N7, shesha's
+   choice to build it before PR 17): `python -m vectapilot_api.rowcount count`, to zara's
+   requirements and her review of it. Still open [proposals for shesha]: 10.3 step 4's order
+   (compare as soon as the restored node is reachable, before 10.4's re-applied commands and any
+   purge), and an `UNREGISTERED` verdict that blocks on staging and production (10.5). Not
+   planned: comparing with a recorded file (`--against`); the drill's idle source is enough.
 6. **zara's smoke recommendations** (4.3): five stay undecided; she withdrew the one about
    purging the smoke's hand-offs.
 7. **D35 (b) before the first real deploy** (section 1). Recommendation: the separate agent token
