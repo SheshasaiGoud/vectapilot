@@ -511,7 +511,8 @@ def create_app(
         app.state.db_engine = engine
         app.state.database = database
         # M10 PR 6: an explicit pool and socket backstops (Settings refuses a URL that would
-        # override them, and outside local, test and ci one that is not D15 (a')'s rediss://).
+        # override them, and outside local, test and ci one that is not D15 (a')'s rediss://;
+        # inside them one that is not redis:// to this machine or the compose stack, N14).
         app.state.redis = Redis.from_url(
             str(settings.redis_url.get_secret_value()),
             max_connections=settings.redis_max_connections,

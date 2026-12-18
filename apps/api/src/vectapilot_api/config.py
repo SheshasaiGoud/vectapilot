@@ -20,8 +20,10 @@ from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
 from vectapilot_api.transport import (
     DEFAULT_CONTEXT_ENV_VARS,
     postgres_key_log_problem,
+    postgres_root_crl_problem,
     postgres_tls_env_problem,
     postgres_tls_problem,
+    redis_local_problem,
     redis_pool_problem,
     redis_tls_env_problem,
     redis_tls_problem,
@@ -60,7 +62,8 @@ is never capped by a synthetic file's number)."""
 PLAIN_TRANSPORT_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
 """M10 PR 6 (D15 (a')): where a Postgres URL without TLS and a `redis://` URL are allowed (the
 local stack, the tests and CI, whose servers have no certificates), as long as the database is on
-this machine or the compose stack (zara's N3). An allowlist: every other environment, deployed or
+this machine or the compose stack (zara's N3), and each Redis URL is `redis://` to one of them
+(ledger N14, `transport.redis_local_problem`). An allowlist: every other environment, deployed or
 added later, needs `ssl=verify-full` on every database URL (S3, shesha 2026-12-11) and D15 (a')'s
 `rediss://` (`transport`, `db.require_tls`)."""
 UNLIMITED_ROLE_ENVIRONMENTS: Final = frozenset({"local", "test", "ci"})
@@ -1054,15 +1057,22 @@ class Settings(VectaPilotSettings):
         backstops = (self.redis_socket_timeout_seconds, self.redis_socket_connect_timeout_seconds)
         if min(backstops) < self.readiness_timeout_seconds:
             problems.append(REDIS_BACKSTOP_RULE)
-        for setting, secret in (
-            ("redis_url", self.redis_url),
-            ("cache_redis_url", self.cache_redis_url),
-        ):
-            if secret is not None and (
-                problem := redis_pool_problem(str(secret.get_secret_value()), setting)
-            ):
+        for setting, url in self._redis_urls():
+            if problem := redis_pool_problem(url, setting):
                 problems.append(problem)
         return problems
+
+    def _redis_urls(self) -> list[tuple[str, str]]:
+        """Each Redis URL that is set, with its setting's name: the limiter's, then the cache's.
+        Unwrapped for the transport rules only, never printed."""
+        return [
+            (setting, str(secret.get_secret_value()))
+            for setting, secret in (
+                ("redis_url", self.redis_url),
+                ("cache_redis_url", self.cache_redis_url),
+            )
+            if secret is not None
+        ]
 
     def _guard_problems(self) -> list[str]:
         """M7 PR 1's fail-fast rules for the guards. Every message names fields, never a value."""
@@ -1248,7 +1258,8 @@ class Settings(VectaPilotSettings):
           environment added later needs TLS too): the database URL says `ssl=verify-full` and
           nothing else (S1; S3, decided by shesha 2026-12-11: the API's own URL too, PR 14
           mounts the CA file), and the Redis URLs are `rediss://` with a password and no query
-          key but `db` (S2), so redis-py's certificate checks stay on (`transport`).
+          key but `db` (S2), so redis-py's certificate checks stay on (`transport`). Inside it
+          (ledger N14) each Redis URL is `redis://` to a host of this machine or the compose stack.
         - D7 (a), M10 PR 9, outside `BOTH_SURFACES_ENVIRONMENTS` (its own allowlist): `surface`
           names one surface (`SURFACE_REQUIRED`).
         - D19 (b), M10 PR 9 (zara's review): uvicorn's proxy trust is a decision, read from the
@@ -1305,7 +1316,9 @@ class Settings(VectaPilotSettings):
         return errors
 
     def _transport_errors(self) -> list[tuple[PydanticCustomError, str]]:
-        """D15 (a') (`transport`): nothing in `PLAIN_TRANSPORT_ENVIRONMENTS`; elsewhere the
+        """D15 (a') (`transport`): in `PLAIN_TRANSPORT_ENVIRONMENTS` only the local-host rule for
+        each Redis URL set (ledger N14, `transport.redis_local_problem`: a shell whose environment
+        is unset says `local`, and none of the rules below binds there); elsewhere the
         database URL uses TLS and each Redis URL set is D15 (a')'s, and (ledger N8's Redis part)
         the process's environment holds none of the variables redis-py's TLS context reads
         (`transport.redis_tls_env_problem`): `redis_url` is required, so every API has a Redis
@@ -1313,24 +1326,29 @@ class Settings(VectaPilotSettings):
         clients built from these URLs in `create_app` (`tests/test_environments.py` pins where
         Redis clients are built). The database's environment rules (`db.require_tls`'s, which
         the engines apply again in the lifespan) are reported here too, so a deployed API names
-        every problem at once (zara's review nit). Fixed text, never a URL or a value."""
+        every problem at once (zara's review nit), `~/.postgresql/root.crl` included (N13).
+        Fixed text, never a URL, a value or a path."""
         if self.environment in PLAIN_TRANSPORT_ENVIRONMENTS:
-            return []
+            return [
+                (PydanticCustomError("redis_local", problem), setting)
+                for setting, url in self._redis_urls()
+                if (problem := redis_local_problem(url, setting))
+            ]
         errors: list[tuple[PydanticCustomError, str]] = []
         database = str(self.database_url.get_secret_value())
         if problem := postgres_tls_problem(database):
             errors.append((PydanticCustomError("database_tls", problem), "database_url"))
         for problem in filter(
-            None, (postgres_key_log_problem(os.environ), postgres_tls_env_problem(os.environ))
+            None,
+            (
+                postgres_key_log_problem(os.environ),
+                postgres_tls_env_problem(os.environ),
+                postgres_root_crl_problem(os.environ),
+            ),
         ):
             errors.append((PydanticCustomError("database_tls_env", problem), "database_url"))
-        for setting, secret in (
-            ("redis_url", self.redis_url),
-            ("cache_redis_url", self.cache_redis_url),
-        ):
-            if secret is not None and (
-                problem := redis_tls_problem(str(secret.get_secret_value()), setting)
-            ):
+        for setting, url in self._redis_urls():
+            if problem := redis_tls_problem(url, setting):
                 errors.append((PydanticCustomError("redis_tls", problem), setting))
         if problem := redis_tls_env_problem(os.environ):
             errors.append((PydanticCustomError("redis_tls_env", problem), "environment"))
