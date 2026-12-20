@@ -46,7 +46,13 @@ from sqlalchemy import TextClause
 from uvicorn.middleware.proxy_headers import ProxyHeadersMiddleware
 
 from tests.auth.fakes import ScriptedResult
-from tests.conftest import make_settings, no_trace_writer, trusted_proxy, without_owner_url
+from tests.conftest import (
+    TEST_SETTINGS_FIELDS,
+    make_settings,
+    no_trace_writer,
+    trusted_proxy,
+    without_owner_url,
+)
 from tests.deployed import DEPLOYED
 from tests.guards.agent_helpers import LookupMatcher, RaisingMatcher
 from tests.guards.helpers import SAFETY_DIR, SAMPLE_CORPUS_DIR, SANDBOX_DIR, use_answer_key_selftest
@@ -427,6 +433,11 @@ def stack(
             widget_fields["environment"] = widget_environment
             if widget_environment not in DEPLOYED:
                 widget_seams["matcher"] = lookup
+                if redis_url is None:
+                    # M10 ledger N14: a plain environment takes only `redis://` to this machine
+                    # or the compose stack, so the deployed template's `rediss://` would stop
+                    # this app in create_app. The same unreachable port; the limiter is a seam.
+                    widget_fields["redis_url"] = TEST_SETTINGS_FIELDS["redis_url"]
         widget = main.create_app(make_settings(**widget_fields), **widget_seams)
         staff = main.create_app(
             make_settings(**(common | {"surface": staff_surface, "public_origin": staff_origin})),

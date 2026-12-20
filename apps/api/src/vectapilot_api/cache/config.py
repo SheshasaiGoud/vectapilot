@@ -65,6 +65,7 @@ from vectapilot_api.gateway.gateway import LLMGateway
 from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.guards.config import describe_validation_error
 from vectapilot_api.intents.policy import BusinessType
+from vectapilot_api.transport import redis_host
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -232,7 +233,13 @@ def _host(raw: str) -> str:
     """One spelling per host (zara, PR 7 review 1 (a)): lower case and without a trailing dot
     (`redis.` is `redis`); `loopback` for the loopback names and every loopback or unspecified
     address (`127.0.0.0/8`, `::1`, `0.0.0.0`, `::`, `::ffff:127.0.0.1`); any other address in its
-    canonical form."""
+    canonical form. The folds are meant to refuse more (two spellings of one server compare
+    equal), but only where they read a spelling as the resolver does: `inet_aton` reads
+    `0177.0.0.1` as 127.0.0.1, this Mac's `getaddrinfo` as 177.0.0.1 (zara's and diego's
+    measurement, 2026-12-18), so `redis://0177.0.0.1` folds to `loopback`, compares unequal with
+    `redis://177.0.0.1` and reaches the same server there. The startup `run_id` check
+    (`same_server`) is what catches such a pair. The local-host rule's allowlist folds none of
+    this (`transport`'s docstring, M10 ledger N14)."""
     host = raw.lower().removesuffix(".")
     if host in LOOPBACK_HOSTS:
         return LOOPBACK
@@ -246,8 +253,9 @@ def _host(raw: str) -> str:
 
 def redis_server(url: str) -> tuple[str, ...]:
     """The server a Redis URL names, read as redis-py's `parse_url` reads it: `("tcp", host,
-    port)` for `redis://` and `rediss://`, the host in one spelling (`_host`) and port 6379 by
-    default, or `("unix", path)` for `unix://`. The logical database (path or `?db=`) is left
+    port)` for `redis://` and `rediss://`, the host as `transport.redis_host` reads it (the one
+    reading the local-host rule shares, M10 ledger N14) in one spelling (`_host`) and port 6379
+    by default, or `("unix", path)` for `unix://`. The logical database (path or `?db=`) is left
     out on purpose (module docstring). `ValueError` for any other URL."""
     parts = urlsplit(url)
     scheme = parts.scheme.lower()
@@ -255,7 +263,7 @@ def redis_server(url: str) -> tuple[str, ...]:
         return ("unix", unquote(parts.path))
     if scheme not in {"redis", "rediss"}:
         raise ValueError("not a Redis URL")
-    host = _host(unquote(parts.hostname or "localhost"))
+    host = _host(redis_host(url))
     port = parts.port or DEFAULT_PORT
     return ("tcp", host, str(port))
 

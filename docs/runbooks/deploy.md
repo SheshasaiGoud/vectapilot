@@ -114,6 +114,16 @@ pattern (D11 (a)):
    through truststore (and reads `OPENSSL_CONF`'s settings); it never writes a key log.
    `PGSSLROOTCERT` is set on purpose: it is the trust anchor.
 
+   Check also that nothing sits at `~/.postgresql/root.crl` (`ls -la ~/.postgresql/` shows
+   it): with `PGSSLCRL` unset asyncpg loads that file as if `PGSSLCRL` named it, so its
+   certificates would become trusted CAs. The commands refuse it before connecting to a
+   staging or production database (ledger N13); move it out of `~/.postgresql` for the session.
+   The other way round (ledger N14): a shell that says `local`, or names no environment, accepts
+   only `redis://` to 127.0.0.1, localhost, `redis` or `redis-cache`, so it never *names* a
+   deployed host. A local forward to the deployed Valkey (`socat`, `ssh -L`, `stunnel`) bypasses
+   every check: never use one; a purge against staging runs with `VECTAPILOT_ENVIRONMENT=staging`
+   and its `rediss://` URL.
+
    **The URL shape is exact:** `postgresql+asyncpg://<role>:<password>@<host>:<port>/vectapilot?ssl=verify-full`.
    The console's own connection string (`postgresql://…?sslmode=require`) is refused: only
    `ssl=verify-full` may appear in the query (PR 6). The roles are `vectapilot` (owner),
@@ -1055,7 +1065,11 @@ If one fails, D1 returns to shesha.
 
 - [ ] That the platform sets none of `OPENSSL_CONF`, `SSL_CERT_FILE`, `SSL_CERT_DIR`,
   `SSLKEYLOGFILE` or `PGSSL*` in the apps' or the jobs' environment: a deployed API and every
-  command refuse them (ledger N8), so one set by the platform stops startup.
+  command refuse them (ledger N8), so one set by the platform stops startup. Nor may it mount
+  anything at the app user's `~/.postgresql/root.crl` (the image creates no home directory;
+  ledger N13 refuses the file the same way).
+- [ ] (PR 14) That the app spec never sets `HOME` to a writable directory in the image: asyncpg
+  reads `~/.postgresql/root.crl` on every new connection, while N13's check runs at start-up.
 
 **DigitalOcean: Managed Valkey**
 - [ ] Whether it persists data, and its eviction policy (budget and limit keys need
@@ -1127,10 +1141,11 @@ proposal for shesha.
    `OPENSSL_CONF`, and the API's Settings and `cache purge` refuse `SSLKEYLOGFILE`,
    `SSL_CERT_FILE`, `SSL_CERT_DIR` or `OPENSSL_CONF` for Redis. So, outside local, test and ci,
    for the variables named, a TLS key log can never record an owner session and no planted CA,
-   OpenSSL configuration or version setting reaches either TLS client. Still open (proposals,
-   ledger N11-N14): requiring and pinning `PGSSLROOTCERT`, the deploy smoke's HTTPS client,
-   `~/.postgresql/root.crl` on an owner's machine, and a local-host rule for Redis. Keep the
-   `unset` in section 3 either way.
+   OpenSSL configuration or version setting reaches either TLS client. Built 2026-12-18 too
+   (ledger N13, N14): `~/.postgresql/root.crl` is refused while `PGSSLCRL` is unset, and local,
+   test and ci accept only local Redis URLs. Still open (proposals, ledger N11-N12): requiring
+   and pinning `PGSSLROOTCERT`, and the deploy smoke's HTTPS client. Keep the `unset` in
+   section 3 either way.
 10. **A hold that does not travel with the image** (4.4, 8.3). Recommendation: an M11 ledger row,
     so a rollback can never close an open window by accident.
 

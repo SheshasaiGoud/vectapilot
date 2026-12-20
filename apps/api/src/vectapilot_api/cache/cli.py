@@ -6,17 +6,18 @@ and `UNLINK` in batches (`RedisResponseCache.purge`) on the cache's own Redis
 never a key (a key is a hash of customer text, zara Z10), and works whether or not the business is
 still allowed (a business switched off is purged too). P4's cadence: by hand, weekly while local.
 
-**Refused** (exit 1, before any connection): no cache URL; outside local, test and ci a cache URL
-that is not D15 (a')'s `rediss://` with a password (M10 PR 6, N5), or a process environment that
-holds `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE` or `OPENSSL_CONF`, which change redis-py's
-TLS context (M10 ledger N8, `transport.redis_tls_env_problem`); a cache URL naming the limiter's
-server
-(`VECTAPILOT_REDIS_URL`, when set: the same rule as `create_app`'s URL check); an invalid business
-id. Without `VECTAPILOT_REDIS_URL` that check cannot run: one stderr line says it was skipped
-(zara, PR 7 review 5), and the purge goes on, since it only ever removes keys in the cache's own
-grammar, which the limiter never holds. A Redis error prints its class name only, never its
-message (it names host and port). The whole purge is bounded by `PURGE_TIMEOUT_S`. Exit codes:
-0 done · 1 refused or failed · 2 invalid arguments.
+**Refused** (exit 1, before any connection): no cache URL; in local, test and ci (the default
+when `VECTAPILOT_ENVIRONMENT` is unset) a cache URL that is not `redis://` to a host of this
+machine or the compose stack (M10 ledger N14, `transport.redis_local_problem`); elsewhere a cache
+URL that is not D15 (a')'s `rediss://` with a password (M10 PR 6, N5), or a process environment
+that holds `SSL_CERT_FILE`, `SSL_CERT_DIR`, `SSLKEYLOGFILE` or `OPENSSL_CONF`, which change
+redis-py's TLS context (M10 ledger N8, `transport.redis_tls_env_problem`); a cache URL naming the
+limiter's server (`VECTAPILOT_REDIS_URL`, when set: the same rule as `create_app`'s URL check);
+an invalid business id. Without `VECTAPILOT_REDIS_URL` that check cannot run: one stderr line
+says it was skipped (zara, PR 7 review 5), and the purge goes on, since it only ever removes keys
+in the cache's own grammar, which the limiter never holds. A Redis error prints its class name
+only, never its message (it names host and port). The whole purge is bounded by
+`PURGE_TIMEOUT_S`. Exit codes: 0 done · 1 refused or failed · 2 invalid arguments.
 """
 
 import argparse
@@ -32,7 +33,11 @@ from vectapilot_api.cache.config import connect_cache, redis_server
 from vectapilot_api.cache.store import AllowSet, RedisResponseCache
 from vectapilot_api.config import PLAIN_TRANSPORT_ENVIRONMENTS, Environment, VectaPilotSettings
 from vectapilot_api.db import InvalidBusinessId, parse_business_id
-from vectapilot_api.transport import redis_tls_env_problem, redis_tls_problem
+from vectapilot_api.transport import (
+    redis_local_problem,
+    redis_tls_env_problem,
+    redis_tls_problem,
+)
 
 if TYPE_CHECKING:
     from redis.asyncio import Redis
@@ -53,7 +58,9 @@ class CacheCliSettings(VectaPilotSettings):
     environment: Environment = "local"
     """M10 PR 6 (zara's N5): outside `PLAIN_TRANSPORT_ENVIRONMENTS` the cache URL must be D15
     (a')'s transport (`transport.redis_tls_problem`), and the process's environment must not
-    change redis-py's TLS (`transport.redis_tls_env_problem`, N8), as `create_app` requires."""
+    change redis-py's TLS (`transport.redis_tls_env_problem`, N8), as `create_app` requires.
+    Inside them, this default included, it must be a local one (`transport.redis_local_problem`,
+    N14), so an unset `VECTAPILOT_ENVIRONMENT` never reaches a deployed Valkey unchecked."""
     cache_redis_url: Secret[RedisDsn] | None = None
     redis_url: Secret[RedisDsn] | None = None
     cache_namespace_version: int = Field(default=1, ge=1, le=10_000)
@@ -106,10 +113,12 @@ def main(
     if cli_settings.cache_redis_url is None:
         return refuse("set VECTAPILOT_CACHE_REDIS_URL (the cache's own Redis)")
     url = str(cli_settings.cache_redis_url.get_secret_value())
-    if cli_settings.environment not in PLAIN_TRANSPORT_ENVIRONMENTS and (
-        problem := redis_tls_problem(url, "cache_redis_url") or redis_tls_env_problem(os.environ)
-    ):
-        return refuse(problem)  # D15 (a'), N8: fixed text, never the URL or a value (N5)
+    if cli_settings.environment in PLAIN_TRANSPORT_ENVIRONMENTS:
+        problem = redis_local_problem(url, "cache_redis_url")  # N14
+    else:
+        problem = redis_tls_problem(url, "cache_redis_url") or redis_tls_env_problem(os.environ)
+    if problem is not None:
+        return refuse(problem)  # D15 (a'), N8, N14: fixed text, never the URL or a value (N5)
     if cli_settings.redis_url is None:
         print(LIMITER_CHECK_SKIPPED, file=stderr)
     elif redis_server(url) == redis_server(str(cli_settings.redis_url.get_secret_value())):

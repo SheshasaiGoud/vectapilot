@@ -446,8 +446,10 @@ Planned: `scripts/`.
   window. E3b (release blocker): the scheduled purge blanks expired hand-offs' text as
   `vectapilot_purge` (#129, migration 0018, head). 2026-12-17: PR 15 smoke (#130), PR 16 runbook
   (#131, `docs/runbooks/deploy.md`, drafted before PR 14), smoke allowlist (#132, ledger N9);
-  2026-12-18: `SSLKEYLOGFILE` refused for database TLS (#133, N8), the row-count command (N7,
-  `m10/rowcount`). Still to build: PR 14 deploy workflow (waits on D35's deny rules).
+  2026-12-18: `SSLKEYLOGFILE` refused for database TLS (#133, N8), #134 row counts (N7), #135
+  Redis TLS (N8); built on `m10/redis-local`: `~/.postgresql/root.crl` refused (N13) and only
+  local Redis hosts in local, test and ci (N14). Still to build: PR 14 deploy workflow (waits on
+  D35's deny rules).
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings
   (D35's deny rules, `main`-only GitHub Environments with reviewers, the GHCR package public,
