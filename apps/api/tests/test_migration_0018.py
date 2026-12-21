@@ -23,6 +23,12 @@ password), each test in one transaction that is rolled back:
    blanks an unexpired hand-off; without the `FOR SELECT` policy the role reads unexpired keys.
 The round trip compares the catalog before and after. The scheduled loop over both businesses,
 with the M11 hold, is in tests/canary/test_leakage.py.
+
+M10 N5: migration 0019 adds the hand-offs' network key, blanked with the text (the purges' lists
+are 0018's and the key), widens this blank policy's `USING` to rows holding text or a key and
+keeps its `WITH CHECK` (R4), and grants the role UPDATE on the key. The checks here that read the
+database at head therefore expect that, and the round trip steps down through 0019 first and back
+up through it last, as alembic would (tests/test_migration_0019.py).
 """
 
 import json
@@ -50,6 +56,7 @@ from tests.test_migrations import (
     migration_0009,
     migration_0017,
     migration_0018,
+    migration_0019,
     new_business,
     owner_rolled_back,
 )
@@ -87,14 +94,17 @@ def test_migration_0018s_lists_are_the_owners_purges_and_0009s_columns() -> None
 
     assert module.PURGE_ROLE == PURGE_ROLE == migration_0017().PURGE_ROLE
     assert module.TABLE == HANDOFFS == "handoffs"
-    assert module.BLANKED_COLUMNS == staff_purge.BLANKED_COLUMNS
+    key = migration_0019().COLUMN  # N5: the purges blank the network key with the text
+    assert (*module.BLANKED_COLUMNS, key) == staff_purge.BLANKED_COLUMNS
     assert module.TEXT_COLUMNS == staff_purge.TEXT_COLUMNS
     assert BLANK_STATEMENTS == ((HANDOFFS, staff_purge.PURGE_ROLE_HANDOFFS),)
     for column in (*module.BLANKED_COLUMNS, *module.SELECT_COLUMNS):
         assert f"\n        {column} " in created, column  # a column of 0009's `handoffs`
     assert not set(module.SELECT_COLUMNS) & set(module.BLANKED_COLUMNS)  # never reads its text
-    # The owner's purge's own text filter (`staff.purge.PURGE_HANDOFFS`), written out here.
-    assert staff_purge.PURGE_HANDOFFS.text.endswith(f" AND {module.HOLDS_TEXT}")
+    # The owner's purge's own text filter (`staff.purge.PURGE_HANDOFFS`), written out here: 0018's
+    # text, and since N5 the key (0019's `HOLDS`).
+    assert module.HOLDS_TEXT == migration_0019().HOLDS_0018
+    assert staff_purge.PURGE_HANDOFFS.text.endswith(f" AND {migration_0019().HOLDS}")
 
 
 def test_it_grants_update_on_the_blanked_columns_and_select_on_key_and_expiry_only() -> None:
@@ -259,13 +269,13 @@ async def refusal(connection: AsyncConnection, sql: str, params: Mapping[str, ob
 @integration
 @pytest.mark.anyio
 async def test_migration_0018_downgrades_and_upgrades_to_the_same_catalog() -> None:
-    module = migration_0018()
+    module, latest = migration_0018(), migration_0019()  # N5: 0019 down first, up last
     async with owner_rolled_back() as connection:
         before = await purge_catalog(connection)
-        for statement in module.DOWNGRADE:
+        for statement in (*latest.DOWNGRADE, *module.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         between = await purge_catalog(connection)
-        for statement in module.UPGRADE:
+        for statement in (*module.UPGRADE, *latest.UPGRADE):
             await connection.execute(text(statement))
         after = await purge_catalog(connection)
 

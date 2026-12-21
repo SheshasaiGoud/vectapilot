@@ -59,6 +59,7 @@ pytestmark = pytest.mark.anyio
 API: Final = Path(__file__).resolve().parents[2]
 MIGRATION_0017: Final = API / "migrations" / "versions" / "0017_purge_role.py"
 MIGRATION_0018: Final = API / "migrations" / "versions" / "0018_purge_blanks_handoff_text.py"
+MIGRATION_0019: Final = API / "migrations" / "versions" / "0019_handoff_client_group.py"
 
 
 def load(path: Path) -> ModuleType:
@@ -75,6 +76,10 @@ def migration_0017() -> ModuleType:
 
 def migration_0018() -> ModuleType:
     return load(MIGRATION_0018)
+
+
+def migration_0019() -> ModuleType:
+    return load(MIGRATION_0019)
 
 
 def role_row(**changes: Any) -> SimpleNamespace:
@@ -170,23 +175,25 @@ def test_the_blank_runs_last_and_is_counted_beside_the_deletes() -> None:
 
 
 def test_the_blank_nulls_exactly_the_owners_columns_and_migration_0018s() -> None:
-    blank = migration_0018()
+    # M10 N5: and 0019's network key, with the text (Q-N5-3 (a)).
+    blank, key = migration_0018(), migration_0019()
     sql = staff_purge.PURGE_ROLE_HANDOFFS.text
     head, where = sql.split(" WHERE ")
     owner_head, owner_where = staff_purge.PURGE_HANDOFFS.text.split(" WHERE ")
 
-    assert blank.PURGE_ROLE == PURGE_ROLE
-    assert blank.BLANKED_COLUMNS == staff_purge.BLANKED_COLUMNS
+    assert blank.PURGE_ROLE == PURGE_ROLE == key.PURGE_ROLE
+    assert (*blank.BLANKED_COLUMNS, key.COLUMN) == staff_purge.BLANKED_COLUMNS
     assert blank.TEXT_COLUMNS == staff_purge.TEXT_COLUMNS
-    assert (*staff_purge.TEXT_COLUMNS, "replied_at") == staff_purge.BLANKED_COLUMNS
+    assert (*staff_purge.TEXT_COLUMNS, "replied_at", "client_group") == staff_purge.BLANKED_COLUMNS
     # The same SET as the owner's statement, every blanked column to NULL and nothing else.
     assert head == owner_head
     assert head == "UPDATE handoffs SET " + ", ".join(  # noqa: S608
-        f"{column} = NULL" for column in blank.BLANKED_COLUMNS
+        f"{column} = NULL" for column in staff_purge.BLANKED_COLUMNS
     )
-    # The owner's WHERE without its text filter, which the role's policy carries instead.
+    # The owner's WHERE without its filter (text or key held), which the role's policy carries
+    # instead (0019's `USING`).
     assert where == "business_id = :business_id AND expires_at < now()"
-    assert owner_where == f"{where} AND {blank.HOLDS_TEXT}"
+    assert owner_where == f"{where} AND {key.HOLDS}"
 
 
 def test_the_blanks_where_reads_only_columns_migration_0018_lets_the_role_select() -> None:
@@ -197,7 +204,7 @@ def test_the_blanks_where_reads_only_columns_migration_0018_lets_the_role_select
     named = {word for word in where.replace("(", " ").split() if word.isidentifier()}
 
     assert named - {"AND", "now"} <= set(blank.SELECT_COLUMNS)
-    assert not named & set(blank.BLANKED_COLUMNS)
+    assert not named & set(staff_purge.BLANKED_COLUMNS)  # N5: the key is never read either
     assert set(blank.SELECT_COLUMNS) == {"business_id", "id", "expires_at"}
 
 

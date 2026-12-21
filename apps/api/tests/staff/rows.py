@@ -7,7 +7,10 @@ from types import SimpleNamespace
 from typing import Any, Final
 from uuid import UUID
 
+from sqlalchemy.exc import DBAPIError
+
 from tests.auth.fakes import BUSINESS, SESSION_ID, STAFF_ID
+from vectapilot_api.staff.handoffs import QUERY_CANCELED
 
 HANDOFF_ID: Final = UUID("4a4d0ff0-0000-4000-8000-000000000001")
 OTHER_HANDOFF_ID: Final = UUID("4a4d0ff0-0000-4000-8000-000000000002")
@@ -39,6 +42,19 @@ def item_row(**changes: Any) -> SimpleNamespace:
         "expires_at": CREATED + timedelta(days=30),
     }
     return SimpleNamespace(**(row | changes))
+
+
+def page_item_row(**changes: Any) -> SimpleNamespace:
+    """`item_row` as `QUEUE` selects it (ledger N5): `part` 0, with its `group_position` and
+    `group_size`, a group of one by default (`group_size` None for a resolved item)."""
+    row = item_row(**changes)
+    resolved = row.status == "resolved"
+    group: dict[str, Any] = {
+        "part": 0,
+        "group_position": 1,
+        "group_size": None if resolved else 1,
+    }
+    return SimpleNamespace(**(group | vars(row) | changes))
 
 
 def detail_row(**changes: Any) -> SimpleNamespace:
@@ -79,10 +95,16 @@ def unscreened_row(unscreened_open: int = 0) -> SimpleNamespace:
     return SimpleNamespace(unscreened_open=unscreened_open)
 
 
+def burst_row(urgent_groups: int = 0, urgent_recent: int = 0) -> SimpleNamespace:
+    """`URGENT_BURST`'s one row (`staff.handoffs`, ledger N5), read after the marks."""
+    return SimpleNamespace(urgent_groups=urgent_groups, urgent_recent=urgent_recent)
+
+
 def mark_row(**changes: Any) -> SimpleNamespace:
-    """One `AHEAD_MARKS` row (`staff.handoffs`), read after both counts: an open urgent
-    `safety` item, `count` 1."""
+    """One mark row (`staff.handoffs`: `QUEUE`'s `part` 1, after its page rows, or an
+    `ARRIVAL_MARKS` row): an open urgent `safety` item, `count` 1."""
     row: dict[str, Any] = {
+        "part": 1,
         "id": HANDOFF_ID,
         "handoff_count": 1,
         "priority": "urgent",
@@ -247,3 +269,15 @@ def current_decision_row(**changes: Any) -> SimpleNamespace:
 
 
 __all__ = ["BUSINESS", "SESSION_ID", "STAFF_ID"]
+
+
+class QueryCanceled(Exception):
+    """asyncpg's error as SQLAlchemy's adapter carries it: only its SQLSTATE is read."""
+
+    sqlstate = QUERY_CANCELED
+
+
+def cancelled_at_budget() -> DBAPIError:
+    """What SQLAlchemy raises when Postgres cancels a fair read at its `statement_timeout`
+    (57014, `staff.handoffs.QUERY_CANCELED`; N5's cost redesign)."""
+    return DBAPIError("SELECT", {}, QueryCanceled("canceling statement due to statement timeout"))

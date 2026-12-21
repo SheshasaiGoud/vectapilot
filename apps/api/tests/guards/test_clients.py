@@ -289,3 +289,91 @@ def test_neither_the_address_nor_its_hash_is_logged(
     for record in caplog.records:
         text = f"{record.getMessage()} {record.__dict__}"
         assert REAL not in text and hashed not in text
+
+
+# ── Ledger N5: the queue's network key (`ClientHasher.network_key`) ───────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("host", "network"),
+    [
+        ("203.0.113.7", "203.0.113.7"),
+        ("::ffff:203.0.113.7", "203.0.113.7"),  # IPv4-mapped: the IPv4 address
+        ("2001:db8:aaaa:1::1", "2001:db8:aaaa::/48"),  # Q-N5-1 (a): the /48, not the /64
+        ("2001:db8:aaaa:ffff:1:2:3:4", "2001:db8:aaaa::/48"),
+        ("2001:db8:aaab::1", "2001:db8:aaab::/48"),
+        # zara N8: forms that carry an IPv4 address in their low bits fold more, never less (one
+        # /48 for many clients; they only move each other later, never a flood earlier).
+        ("::ffff:0:203.0.113.7", "::/48"),  # IPv4-translated (RFC 2765): not "mapped"
+        ("::203.0.113.7", "::/48"),  # IPv4-compatible (deprecated): the same /48
+        ("64:ff9b::203.0.113.7", "64:ff9b::/48"),  # NAT64 (RFC 6052): every client of it
+        ("2001:0:4136:e378:8000:63bf:3fff:fdd2", "2001:0:4136::/48"),  # Teredo: by server
+        (None, None),
+        ("testclient", None),  # no IP client: no key (a group of one), never a shared one
+        ("", None),
+    ],
+)
+def test_a_networks_key_names_its_ipv4_address_or_ipv6_48(host: str | None, network: str) -> None:
+    assert clients.group_network(host) == network
+
+
+def test_a_network_key_is_16_hex_per_business_and_one_per_48() -> None:
+    hasher = ClientHasher(clock=lambda: 0.0, salt=lambda size: b"k" * size)
+
+    first = hasher.network_key("paws-and-co", "2001:db8:aaaa:1::1")
+    same_48 = hasher.network_key("paws-and-co", "2001:db8:aaaa:ffff::9")
+    other_48 = hasher.network_key("paws-and-co", "2001:db8:aaab::1")
+    other_business = hasher.network_key("sunrise-clinic", "2001:db8:aaaa:1::1")
+    mapped = hasher.network_key("paws-and-co", "::ffff:203.0.113.7")
+
+    assert first is not None and clients.CLIENT_GROUP_PATTERN.fullmatch(first)
+    assert first == same_48  # a flood from one /48's 65,536 /64s is one group
+    assert len({first, other_48, other_business}) == 3
+    assert mapped == hasher.network_key("paws-and-co", "203.0.113.7")
+    assert hasher.network_key("paws-and-co", "testclient") is None
+
+
+@pytest.mark.parametrize(
+    "host", ["203.0.113.7", "::ffff:203.0.113.7", "2001:db8:aaaa:1::1", "2001:db8:aaaa::"]
+)
+def test_a_network_key_is_never_the_limiters_hash_of_the_same_client(host: str) -> None:
+    # Domain-separated (`group` first): one address, its /48 and its IPv4-mapped form never give
+    # the window's hash, under the same hourly key, for any of the normalizations either uses.
+    hasher = ClientHasher(clock=lambda: 0.0, salt=lambda size: b"k" * size)
+    group = hasher.network_key("paws-and-co", host)
+    network = clients.group_network(host)
+    assert group is not None and network is not None
+
+    limiter_side = {
+        hasher.hash("paws-and-co", normalize_address(host)),
+        hasher.hash("paws-and-co", network),
+        hasher.hash("paws-and-co", host),
+        hasher.hash(clients.GROUP_DOMAIN, normalize_address(host)),  # a business named "group"
+    }
+    assert str(group) not in {str(window) for window in limiter_side}
+    assert group != hashlib.sha256(network.encode()).hexdigest()[:16]
+
+
+@pytest.mark.parametrize(
+    "host", ["203.0.113.7\npaws-and-co", "paws-and-co\n203.0.113.7", "::1\n", "\n"]
+)
+def test_no_window_address_holds_a_line_feed_so_no_business_can_forge_a_key(host: str) -> None:
+    # The one shape in which a window's message `<business> LF <address>` could equal a key's
+    # `group LF <business> LF <network>` is a business named "group" with an address holding a
+    # line feed. Neither normalization ever returns one.
+    assert "\n" not in normalize_address(host)
+    assert clients.group_network(host) is None
+
+
+def test_a_network_key_rotates_with_the_limiters_key() -> None:
+    now = [0.0]
+    salts = iter([b"a" * 32, b"b" * 32])
+    hasher = ClientHasher(rotation_s=3_600, clock=lambda: now[0], salt=lambda size: next(salts))
+
+    before = hasher.network_key("paws-and-co", "203.0.113.7")
+    window_before = hasher.hash("paws-and-co", "203.0.113.7")
+    now[0] = 3_600.0
+    after = hasher.network_key("paws-and-co", "203.0.113.7")
+
+    assert before != after  # a new group each hour: more groups, never fewer
+    assert window_before != hasher.hash("paws-and-co", "203.0.113.7")  # one key for both

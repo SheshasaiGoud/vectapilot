@@ -8,6 +8,7 @@ import asyncio
 import json
 import logging
 from collections.abc import Iterator
+from types import SimpleNamespace
 from typing import Any, Final
 from uuid import UUID
 
@@ -22,9 +23,12 @@ from tests.staff.rows import (
     CUSTOMER_SESSION_ID,
     HANDOFF_ID,
     action_row,
+    burst_row,
+    cancelled_at_budget,
     detail_row,
     item_row,
     mark_row,
+    page_item_row,
     slot_row,
     state_row,
     unscreened_row,
@@ -32,28 +36,39 @@ from tests.staff.rows import (
 )
 from tests.tools.helpers import SANDBOX_DIR
 from tests.widget.helpers import widget_settings
-from tests.widget.served import NO_STORE, SAME_ORIGIN, Served, serve
+from tests.widget.served import LOCAL_SETTINGS, NO_STORE, SAME_ORIGIN, Served, serve
 from vectapilot_api.auth.cookies import STAFF_COOKIE
 from vectapilot_api.auth.dependencies import CROSS_SITE_REFUSED, JSON_ONLY, UNAUTHORIZED
 from vectapilot_api.auth.http import UNKNOWN_KEY
 from vectapilot_api.auth.store import StaffRole, customer_ref_for
+from vectapilot_api.staff import handoffs
 from vectapilot_api.staff.actions import ACTIONS, SLOT
 from vectapilot_api.staff.handoffs import (
-    AHEAD_MARKS,
+    ARRIVAL_MARKS,
+    ARRIVAL_QUEUE,
+    BUDGET,
     CLAIM,
     DETAIL,
+    FAIR_BUDGET_SHARE,
+    GROUP_ANCHOR,
     GUARD_ERROR_NOTICE,
     HANDOFF_STATE,
     LANGUAGE_NOTICE,
     QUEUE,
     RESOLVE,
     UNSCREENED_OPEN,
+    URGENT_BURST,
     URGENT_OPEN,
     URGENT_SYSTEM_NOTICE,
     QueueCursor,
 )
 from vectapilot_api.staff.models import QueuePageResponse, ResolveRequest
-from vectapilot_api.staff.queue import INVALID_CURSOR, STORE_FAILED, get_staff_queue
+from vectapilot_api.staff.queue import (
+    FAIR_FALLBACK,
+    INVALID_CURSOR,
+    STORE_FAILED,
+    get_staff_queue,
+)
 from vectapilot_api.staff.router import ROUTE_ROLES
 
 QUEUE_PATH: Final = "/v1/staff/handoffs"
@@ -88,6 +103,8 @@ ITEM_KEYS: Final = {
     "resolved_at",
     "expires_at",
 }
+PAGE_ITEM_KEYS: Final = ITEM_KEYS | {"group_position", "group_size"}
+"""A queue page's item (ledger N5): its place in its network's group, never the key."""
 DETAIL_KEYS: Final = ITEM_KEYS | {
     "trace_id",
     "message_masked",
@@ -119,27 +136,36 @@ def served() -> Iterator[Served]:
 
 
 def statements(served: Served) -> list[str]:
-    return [statement for statement, _ in served.app.state.database.connection.executed]
+    """What the app read, without the queue's local settings (`NO_JIT`, `BUDGET`: no row; the
+    budget test below reads those)."""
+    executed = served.app.state.database.connection.executed
+    return [statement for statement, _ in executed if statement not in LOCAL_SETTINGS]
 
 
 # ── GET /v1/staff/handoffs ───────────────────────────────────────────────────────────────────
 
 
 def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
-    urgent = item_row(priority="urgent", reason="guard_error", id=UUID(int=1))
-    floor = item_row(priority="urgent", reason="safety_floor_off", id=UUID(int=2))
-    normal = item_row(id=UUID(int=3))
-    language = item_row(priority="high", reason="not_covered_language", id=UUID(int=4))
+    urgent = page_item_row(priority="urgent", reason="guard_error", id=UUID(int=1))
+    floor = page_item_row(
+        priority="urgent", reason="safety_floor_off", id=UUID(int=2), group_size=2
+    )
+    normal = page_item_row(id=UUID(int=3))
+    language = page_item_row(priority="high", reason="not_covered_language", id=UUID(int=4))
     database = served.script(
         [staff_row()],
-        [urgent, floor, normal, language],
-        [urgent_row(2)],
-        [unscreened_row(1)],
         [
+            urgent,
+            floor,
+            normal,
+            language,
             mark_row(id=UUID(int=1), reason="guard_error"),
             mark_row(id=UUID(int=2), reason="safety_floor_off"),
             mark_row(id=UUID(int=4), priority="high", reason="not_covered_language"),
         ],
+        [urgent_row(2)],
+        [unscreened_row(1)],
+        [burst_row(urgent_groups=2, urgent_recent=1)],
     )
 
     response = served.client.get(QUEUE_PATH, headers=COOKIE)
@@ -148,14 +174,28 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     assert response.headers["cache-control"] == NO_STORE
     body = response.json()
     assert (body["next_cursor"], body["urgent_open"], body["unscreened_open"]) == (None, 2, 1)
-    assert set(body) == {"items", "next_cursor", "urgent_open", "unscreened_open", "ahead_marks"}
+    assert set(body) == {
+        "items",
+        "next_cursor",
+        "urgent_open",
+        "unscreened_open",
+        "ahead_marks",
+        "urgent_groups",
+        "urgent_recent",
+        "order",
+    }
+    # N5: the burst numbers beside the counts, in the same snapshot; never a key.
+    assert (body["urgent_groups"], body["urgent_recent"]) == (2, 1)
     # M9 PR 6b: ids and numbers of the counted items, in the queue's order; never text.
     assert body["ahead_marks"] == [
         {"id": str(UUID(int=1)), "count": 1, "rank": 0},
         {"id": str(UUID(int=2)), "count": 1, "rank": 0},
         {"id": str(UUID(int=4)), "count": 1, "rank": 1},
     ]
-    assert [set(item) for item in body["items"]] == [ITEM_KEYS] * 4
+    assert [set(item) for item in body["items"]] == [PAGE_ITEM_KEYS] * 4
+    # N5: each item's place in its network's group, as the statement gave it.
+    places = [(item["group_position"], item["group_size"]) for item in body["items"]]
+    assert places == [(1, 1), (1, 2), (1, 1), (1, 1)]
     first, second, third, fourth = body["items"]
     # Unscreened at any priority (zara): a possible emergency, never plain "system".
     assert (fourth["system"], fourth["urgent_notice"]) == (True, LANGUAGE_NOTICE)
@@ -167,23 +207,145 @@ def test_the_queue_is_one_page_of_items_without_text(served: Served) -> None:
     assert (third["takes_label"], third["takes_reply"]) == (True, True)
     assert (first["takes_label"], first["takes_reply"]) == (False, False)
     assert database.opened == [BUSINESS, BUSINESS]  # the lookup, then the queue: the token's
-    # One snapshot for the page, both counts and the marks (M9 PR 6b); the lookup is not one.
+    # One snapshot for the page, both counts, the marks (M9 PR 6b) and the burst numbers (N5);
+    # the lookup is not one.
     assert database.snapshots == [False, True]
-    # One transaction: the page, both counts (shesha, 2026-11-30), then the marks (M9 PR 6b).
+    # One transaction: the page and the marks (M9 PR 6b) in one statement under the fair order's
+    # budget, then both counts (shesha, 2026-11-30) and the burst numbers (N5).
     assert statements(served)[1:] == [
         QUEUE.text,
         URGENT_OPEN.text,
         UNSCREENED_OPEN.text,
-        AHEAD_MARKS.text,
+        URGENT_BURST.text,
     ]
+    assert body["order"] == "fair"
+
+
+@pytest.mark.parametrize(("bound", "budget_ms"), [(2.0, 1000), (1.5, 750), (3.0, 1500)])
+def test_the_fair_reads_get_their_share_of_the_route_s_bound(bound: float, budget_ms: int) -> None:
+    # N5's cost redesign: the budget comes from the route's own bound (the setting), so a page
+    # served in arrival order after it still fits inside the bound; a bound other than the
+    # default proves it is read, not assumed (the mutation pass's F14).
+    with serve(widget_settings(handoff_store_timeout_seconds=bound)) as served:
+        database = served.script(
+            [staff_row()], [], [urgent_row()], [unscreened_row()], [burst_row()]
+        )
+
+        response = served.client.get(QUEUE_PATH, headers=COOKIE)
+
+    assert response.status_code == 200, response.text
+    budgets = [
+        int(params["budget_ms"])
+        for statement, params in database.connection.executed
+        if statement == BUDGET.text
+    ]
+    assert budgets == [budget_ms] == [int(bound * FAIR_BUDGET_SHARE * 1000)]  # one statement
+
+
+def test_a_page_past_the_fair_budget_is_served_in_arrival_order(served: Served) -> None:
+    # Postgres cancels the fair read at its budget (57014): the same page in arrival order, its
+    # marks too, flagged, with no group fields; the counts as always.
+    cancelled = cancelled_at_budget()
+    rows = [page_item_row(id=UUID(int=n), priority="urgent") for n in (1, 2)]
+    database = served.script(
+        [staff_row()],
+        cancelled,
+        rows,
+        [mark_row(id=UUID(int=1))],
+        [urgent_row(2)],
+        [unscreened_row()],
+        [burst_row(1, 2)],
+    )
+
+    response = served.client.get(QUEUE_PATH, headers=COOKIE)
+
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["order"] == "arrival"
+    assert [(item["group_position"], item["group_size"]) for item in body["items"]] == [
+        (None, None),
+        (None, None),
+    ]
+    assert statements(served)[1:] == [
+        QUEUE.text,
+        ARRIVAL_QUEUE.text,
+        ARRIVAL_MARKS.text,
+        URGENT_OPEN.text,
+        UNSCREENED_OPEN.text,
+        URGENT_BURST.text,
+    ]
+    assert database.connection.savepoints == ["begin", "rollback"]
+    assert (body["urgent_open"], body["urgent_groups"]) == (2, 1)
+
+
+def test_the_route_s_deadline_shortens_the_fair_read(
+    served: Served, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # zara's re-review S2: the route passes its own deadline; with 0.8 s of the 2 s bound gone
+    # (a clock 0.8 s ahead) the fair read gets the rest less the reserve, about 0.7 s, not 1 s.
+    real = handoffs.loop_time
+    monkeypatch.setattr(handoffs, "loop_time", lambda: real() + 0.8)
+    database = served.script([staff_row()], [], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    response = served.client.get(QUEUE_PATH, headers=COOKIE)
+
+    assert response.status_code == 200, response.text
+    [budget] = [
+        int(params["budget_ms"])
+        for statement, params in database.connection.executed
+        if statement == BUDGET.text
+    ]
+    assert 600 < budget <= 700
+
+
+def test_a_fallback_logs_one_event_without_a_field(
+    served: Served, caplog: pytest.LogCaptureFixture
+) -> None:
+    # zara's re-review N3: the runbook's trigger, once per request that fell back; no id, key,
+    # count or value; an arrival walk's next page (it never tried) logs nothing.
+    rows = [page_item_row(id=UUID(int=1), priority="urgent")]
+    standard = vars(logging.makeLogRecord({})).keys() | {"message", "asctime", "taskName"}
+    with caplog.at_level(logging.INFO, logger="vectapilot_api.staff"):
+        served.script(
+            [staff_row()],
+            cancelled_at_budget(),
+            rows,
+            [],
+            [urgent_row()],
+            [unscreened_row()],
+            [burst_row()],
+        )
+        first = served.client.get(QUEUE_PATH, headers=COOKIE)
+        served.script([staff_row()], rows, [], [urgent_row()], [unscreened_row()], [burst_row()])
+        cursor = f"v3.0.0.{10**15}.{UUID(int=1).hex}"
+        nxt = served.client.get(QUEUE_PATH, params={"cursor": cursor}, headers=COOKIE)
+
+    assert (first.status_code, nxt.status_code) == (200, 200), (first.text, nxt.text)
+    assert (first.json()["order"], nxt.json()["order"]) == ("arrival", "arrival")
+    [record] = [r for r in caplog.records if r.name == "vectapilot_api.staff"]
+    assert record.getMessage() == FAIR_FALLBACK == "staff_queue_fair_fallback"
+    assert record.levelno == logging.WARNING
+    assert set(vars(record)) <= standard  # no field of its own
+
+
+def test_a_fair_page_logs_nothing(served: Served, caplog: pytest.LogCaptureFixture) -> None:
+    with caplog.at_level(logging.INFO, logger="vectapilot_api.staff"):
+        served.script([staff_row()], [], [urgent_row()], [unscreened_row()], [burst_row()])
+        response = served.client.get(QUEUE_PATH, headers=COOKIE)
+
+    assert response.status_code == 200 and response.json()["order"] == "fair"
+    assert [r for r in caplog.records if r.name == "vectapilot_api.staff"] == []
 
 
 def test_a_full_page_gives_the_next_cursor_and_the_filters_reach_the_query(
     served: Served,
 ) -> None:
-    rows = [item_row(id=UUID(int=n), priority="high") for n in range(1, 4)]
-    database = served.script([staff_row()], rows, [urgent_row()], [unscreened_row()], [])
-    after = QueueCursor(1, CREATED, UUID(int=9)).encode()
+    rows = [
+        page_item_row(id=UUID(int=n), priority="high", group_position=n, group_size=3)
+        for n in range(1, 4)
+    ]
+    database = served.script([staff_row()], rows, [urgent_row()], [unscreened_row()], [burst_row()])
+    after = QueueCursor(1, 4, CREATED, UUID(int=9)).encode()
 
     response = served.client.get(
         QUEUE_PATH,
@@ -192,10 +354,16 @@ def test_a_full_page_gives_the_next_cursor_and_the_filters_reach_the_query(
     )
 
     assert response.status_code == 200, response.text
-    assert response.json()["next_cursor"] == QueueCursor(2, CREATED, UUID(int=2)).encode()
-    params = database.connection.executed[1][1]
+    # N5: the cursor carries the last row's `group_position` (2 of its network's 3).
+    assert response.json()["next_cursor"] == QueueCursor(2, 2, CREATED, UUID(int=2)).encode()
+    params = [item for item in database.connection.executed if item[0] not in LOCAL_SETTINGS][1][1]
     assert (params["statuses"], params["system"], params["limit"]) == (["claimed"], False, 3)
-    assert (params["after_rank"], params["after_id"]) == (1, UUID(int=9))
+    assert (params["after_rank"], params["after_position"], params["after_id"]) == (
+        1,
+        4,
+        UUID(int=9),
+    )
+    assert params["group_of"] is None
 
 
 @pytest.mark.parametrize(
@@ -223,15 +391,21 @@ def test_a_bad_filter_is_a_422_that_echoes_nothing_and_reads_nothing(
     assert statements(served) == [statements(served)[0]] and len(database.opened) == 1
 
 
-@pytest.mark.parametrize("rank", [1, 2, 3])
+@pytest.mark.parametrize(
+    "retired",
+    [
+        *(f"{rank}.{'9' * 17}.{HANDOFF_ID.hex}" for rank in (1, 2, 3)),
+        *(f"v2.{rank}.{'9' * 17}.{HANDOFF_ID.hex}" for rank in (0, 1, 2, 3)),
+    ],
+)
 def test_a_retired_cursor_is_the_typed_invalid_cursor_and_reads_nothing(
-    served: Served, rank: int
+    served: Served, retired: str
 ) -> None:
     # shesha, 2026-11-30: PR 3's first cursor ranked by priority alone. Continuing from one under
     # today's order would skip unscreened items nobody was shown, so it is refused with the one
-    # typed 422 (the dashboard then reloads from page 1), never read as today's rank.
+    # typed 422 (the dashboard then reloads from page 1), never read as today's rank. Ledger N5:
+    # so is `v2`, whose order had no network position (it would skip a network's first items).
     database = served.script([staff_row()])
-    retired = f"{rank}.{'9' * 17}.{HANDOFF_ID.hex}"
 
     response = served.client.get(QUEUE_PATH, params={"cursor": retired}, headers=COOKIE)
 
@@ -255,6 +429,12 @@ def test_a_retired_cursor_is_the_typed_invalid_cursor_and_reads_nothing(
         f"v2.1.1.{HANDOFF_ID.hex}.1",
         f"1.1.{HANDOFF_ID.hex}x",
         f"1.{'9' * 18}.{HANDOFF_ID.hex}",
+        # N5's v3: a position of 00, with a leading zero or of 11 digits (0 alone is an arrival
+        # page's, N5's cost redesign), and a v2 with 18 digits.
+        f"v3.1.00.1.{HANDOFF_ID.hex}",
+        f"v3.1.01.1.{HANDOFF_ID.hex}",
+        f"v3.1.{'9' * 11}.1.{HANDOFF_ID.hex}",
+        f"v2.1.{'9' * 18}.{HANDOFF_ID.hex}",
     ],
     ids=[
         "rank 4",
@@ -264,6 +444,10 @@ def test_a_retired_cursor_is_the_typed_invalid_cursor_and_reads_nothing(
         "a fifth part",
         "a retired one with a tail",
         "a retired one with 18 digits",
+        "position 00",
+        "a position with a leading zero",
+        "a position of 11 digits",
+        "a v2 one with 18 digits",
     ],
 )
 def test_a_cursor_of_no_form_this_queue_gave_is_a_closed_422(served: Served, cursor: str) -> None:
@@ -275,17 +459,25 @@ def test_a_cursor_of_no_form_this_queue_gave_is_a_closed_422(served: Served, cur
     assert len(database.opened) == 1
 
 
-@pytest.mark.parametrize("count", ["urgent_open", "unscreened_open"])
+EMPTY_PAGE: Final[dict[str, object]] = {
+    "items": [],
+    "next_cursor": None,
+    "urgent_open": 0,
+    "unscreened_open": 0,
+    "ahead_marks": [],
+    "urgent_groups": 0,
+    "urgent_recent": 0,
+    "order": "fair",
+}
+
+
+@pytest.mark.parametrize(
+    "count", ["urgent_open", "unscreened_open", "urgent_groups", "urgent_recent"]
+)
 def test_a_negative_count_is_no_queue_page(count: str) -> None:
     # Mutation probe M07: `count(*)` is never negative, so only the model (and the OpenAPI schema
     # PR 5 reads) shows the bound.
-    page: dict[str, object] = {
-        "items": [],
-        "next_cursor": None,
-        "urgent_open": 0,
-        "unscreened_open": 0,
-        "ahead_marks": [],
-    }
+    page = dict(EMPTY_PAGE)
     assert QueuePageResponse.model_validate(page).model_dump() == page
     with pytest.raises(ValidationError):
         QueuePageResponse.model_validate({**page, count: -1})
@@ -303,16 +495,109 @@ def test_a_negative_count_is_no_queue_page(count: str) -> None:
 )
 def test_marks_out_of_bounds_are_no_queue_page(marks: list[dict[str, object]]) -> None:
     # M9 PR 6b: the bounds the dashboard's parser and the fixture guard rely on.
-    page: dict[str, object] = {
-        "items": [],
-        "next_cursor": None,
-        "urgent_open": 0,
-        "unscreened_open": 0,
-        "ahead_marks": marks[:100] if len(marks) > 100 else [],
-    }
+    page = EMPTY_PAGE | {"ahead_marks": marks[:100] if len(marks) > 100 else []}
     QueuePageResponse.model_validate(page)
     with pytest.raises(ValidationError):
         QueuePageResponse.model_validate({**page, "ahead_marks": marks})
+
+
+PAGE_ITEM: Final[dict[str, object]] = {
+    "id": str(HANDOFF_ID),
+    "status": "open",
+    "priority": "urgent",
+    "reason": "safety",
+    "origin": "turn",
+    "system": False,
+    "urgent_notice": None,
+    "takes_label": True,
+    "takes_reply": False,
+    "intent": None,
+    "count": 1,
+    "channel": "web",
+    "ui_language": "en",
+    "created_at": CREATED.isoformat(),
+    "raised_at": None,
+    "pressed_at": None,
+    "claimed_by": None,
+    "claimed_at": None,
+    "resolved_at": None,
+    "expires_at": CREATED.isoformat(),
+    "group_position": 1,
+    "group_size": 1,
+}
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"group_position": 0},
+        {"group_size": 0},
+        {"client_group": "0123456789abcdef"},
+    ],
+    ids=["position 0", "size 0", "a network key"],
+)
+def test_a_page_item_has_a_place_from_1_and_never_a_key(change: dict[str, object]) -> None:
+    # N5: the model is closed: a key in an item is no queue page, whatever its value.
+    QueuePageResponse.model_validate(EMPTY_PAGE | {"items": [PAGE_ITEM]})
+    with pytest.raises(ValidationError):
+        QueuePageResponse.model_validate(EMPTY_PAGE | {"items": [PAGE_ITEM | change]})
+
+
+def test_a_group_page_reads_its_anchor_first_and_passes_it_to_the_queue(served: Served) -> None:
+    # N5 (`?group_of=<id>`): the anchor by business and id, in the same snapshot, then the page
+    # with `group_of`, the counts, the marks and the burst numbers.
+    rows = [page_item_row(id=UUID(int=n), priority="urgent", group_size=2) for n in (1, 2)]
+    database = served.script(
+        [staff_row()],
+        [SimpleNamespace(id=HANDOFF_ID)],
+        rows,
+        [urgent_row(2)],
+        [unscreened_row()],
+        [burst_row(1, 2)],
+    )
+
+    response = served.client.get(QUEUE_PATH, params={"group_of": str(HANDOFF_ID)}, headers=COOKIE)
+
+    assert response.status_code == 200, response.text
+    assert statements(served)[1:] == [
+        GROUP_ANCHOR.text,
+        QUEUE.text,
+        URGENT_OPEN.text,
+        UNSCREENED_OPEN.text,
+        URGENT_BURST.text,
+    ]
+    executed = [item for item in database.connection.executed if item[0] not in LOCAL_SETTINGS]
+    assert executed[1][1] == {"business_id": BUSINESS, "handoff_id": HANDOFF_ID}
+    assert executed[2][1]["group_of"] == HANDOFF_ID
+    assert database.snapshots == [False, True]  # the anchor inside the page's snapshot
+    assert [item["group_size"] for item in response.json()["items"]] == [2, 2]
+
+
+def test_a_group_of_no_hand_off_of_this_business_is_the_one_404_and_reads_no_page(
+    served: Served,
+) -> None:
+    # N5: unknown, another business's (the session's business is the only one read) or expired:
+    # one answer, before any page, count or mark is read.
+    served.script([staff_row()], [])
+
+    response = served.client.get(QUEUE_PATH, params={"group_of": str(HANDOFF_ID)}, headers=COOKIE)
+
+    assert response.status_code == 404
+    assert response.json() == {
+        "detail": "there is no hand-off with this id",
+        "error": "handoff_not_found",
+    }
+    assert response.headers["cache-control"] == NO_STORE
+    assert statements(served)[1:] == [GROUP_ANCHOR.text]
+
+
+def test_a_group_of_that_is_no_uuid_is_a_closed_422_that_reads_nothing(served: Served) -> None:
+    database = served.script([staff_row()])
+    response = served.client.get(QUEUE_PATH, params={"group_of": MARKER}, headers=COOKIE)
+    assert response.status_code == 422
+    assert response.json()["error"] == "invalid_request"
+    assert MARKER not in response.text
+    assert len(database.opened) == 1
 
 
 # ── GET /v1/staff/handoffs/{id} ──────────────────────────────────────────────────────────────
@@ -690,7 +975,7 @@ def test_a_reviewer_on_every_admin_route_is_a_403_role_refused(served: Served) -
 
 @pytest.mark.parametrize("role", ["reviewer", "admin"])
 def test_a_reviewer_and_an_admin_may_work_the_queue(served: Served, role: str) -> None:
-    served.script([staff_row(role=role)], [], [urgent_row()], [unscreened_row()], [])
+    served.script([staff_row(role=role)], [], [urgent_row()], [unscreened_row()], [burst_row()])
     response = served.client.get(QUEUE_PATH, headers=COOKIE)
     assert response.status_code == 200, response.text
 

@@ -8,11 +8,15 @@ parameters and business clause, over `ScriptedConnection`. Against Postgres:
 
 import itertools
 import re
+from collections.abc import Mapping, Sequence
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
+from typing import Any, Final
 from uuid import UUID
 
 import pytest
 from sqlalchemy import TextClause
+from sqlalchemy.exc import DBAPIError
 
 from tests.auth.fakes import BUSINESS, STAFF_ID, ScriptedConnection, as_connection
 from tests.auth.test_route_inventory import touches_pending_actions
@@ -20,38 +24,49 @@ from tests.staff.rows import (
     CREATED,
     HANDOFF_ID,
     OTHER_STAFF_ID,
+    burst_row,
+    cancelled_at_budget,
     detail_row,
     item_row,
     mark_row,
+    page_item_row,
     state_row,
     unscreened_row,
     urgent_row,
 )
 from vectapilot_api.agent.responses import HandoffReason
+from vectapilot_api.config import Settings
 from vectapilot_api.handoffs.store import HandoffStatus, Origin, invites_follow_up, rises
 from vectapilot_api.intents.policy import Priority
 from vectapilot_api.staff import actions as staff_actions
 from vectapilot_api.staff import handoffs
 from vectapilot_api.staff.handoffs import (
-    AHEAD_MARKS,
+    ARRIVAL_MARKS,
+    ARRIVAL_QUEUE,
+    BUDGET,
     CLAIM,
     DETAIL,
+    GROUP_ANCHOR,
     GUARD_ERROR_NOTICE,
     HANDOFF_STATE,
     LANGUAGE_NOTICE,
+    NO_JIT,
     QUEUE,
     RESOLVE,
     SYSTEM_REASONS,
     UNSCREENED_OPEN,
     UNSCREENED_REASONS,
+    URGENT_BURST,
     URGENT_OPEN,
     URGENT_SYSTEM_NOTICE,
     AheadMark,
     QueueCursor,
+    QueueOrder,
     Refusal,
     RowState,
     StaffLabel,
     claim_handoff,
+    group_page,
     handoff_detail,
     queue_page,
     queue_rank,
@@ -148,7 +163,7 @@ def test_the_queue_statement_never_lets_a_filter_hide_an_unresolved_urgent_item(
     # (`test_staff_routes.py`, every filter combination).
     sql = QUEUE.text
     assert (
-        " AND (status = ANY(CAST(:statuses AS text[]))"
+        " WHERE (status = ANY(CAST(:statuses AS text[]))"
         f" OR {handoffs.URGENT_OPEN_SQL} OR {handoffs.UNSCREENED_OPEN_SQL})"
     ) in sql
     assert (
@@ -185,19 +200,49 @@ def test_the_unscreened_count_takes_unresolved_unscreened_items_below_urgent_onl
 
 def test_the_marks_are_exactly_the_counted_rows_in_the_queues_order() -> None:
     # M9 PR 6b (Z5): the rows `URGENT_OPEN` and `UNSCREENED_OPEN` count, by the same fragments,
-    # in `QUEUE`'s order, ignoring the cursor and both filters, with their own business clause;
-    # ids and numbers only (no text column), bounded by `AHEAD_MAX`.
-    assert AHEAD_MARKS.text == (
-        "SELECT id, count AS handoff_count, priority, reason FROM handoffs"  # noqa: S608 (constants only)
-        " WHERE business_id = :business_id AND expires_at > now()"
-        f" AND ({handoffs.URGENT_OPEN_SQL} OR {handoffs.UNSCREENED_OPEN_SQL})"
+    # in the queue's order, ignoring the cursor and both filters, bounded by `AHEAD_MAX`; ids and
+    # numbers only. N5's cost redesign: read in `QUEUE` from its own grouped rows (one window for
+    # the page and the marks), so their positions are the page's.
+    assert f"({handoffs.URGENT_OPEN_SQL} OR {handoffs.UNSCREENED_OPEN_SQL})" == handoffs._MARKED
+    marked = (
+        " marked AS MATERIALIZED (SELECT business_id, id, queue_rank, group_position, created_at"  # noqa: S608
+        f" FROM grouped WHERE {handoffs._MARKED} ORDER BY {handoffs.ORDER_SQL} LIMIT :ahead),"
+    )
+    assert marked in QUEUE.text
+    for parameter in (":statuses", ":system", ":after_", ":group_of", ":limit"):
+        assert parameter not in marked
+    # A mark row reads its id, its numbers and its order's age; every other column is NULL.
+    assert {"id", "priority", "reason", "handoff_count", "created_at"} == handoffs.MARK_NAMES
+    assert (
+        " UNION ALL SELECT 1, m.queue_rank, NULL, h.id, NULL, h.priority, h.reason, NULL, NULL,"
+        " h.count AS handoff_count, NULL, NULL, h.created_at, NULL, NULL, NULL, NULL, NULL, NULL,"
+        " m.group_position, NULL FROM marked m"
+        " JOIN handoffs h ON h.business_id = m.business_id AND h.id = m.id"
+        " ORDER BY part, queue_rank, group_position, created_at, id"
+    ) in QUEUE.text
+    assert handoffs.AHEAD_MAX == handoffs.PAGE_MAX  # [proposal] one page's bound
+
+
+def test_the_arrival_statements_are_today_s_order_with_the_same_filters() -> None:
+    # N5's cost redesign: the fallback is the order before N5, read in `handoffs_queue_arrival`'s
+    # order (rank, age, id), with the same filters, group filter and marked rows; a fair cursor
+    # (position 1 or more) starts again at its rank.
+    assert ARRIVAL_QUEUE.text == (
+        f"WITH ranked AS NOT MATERIALIZED (SELECT {handoffs.ITEM_COLUMNS}, client_group,"  # noqa: S608
+        f" {handoffs.RANK_SQL} AS queue_rank FROM handoffs"
+        " WHERE business_id = :business_id AND expires_at > now())"
+        f" SELECT {handoffs.ITEM_NAMES} FROM ranked g WHERE{handoffs._FILTERS}"
+        " AND (CAST(:after_rank AS integer) IS NULL OR (queue_rank, created_at, id) >"
+        " (CAST(:after_rank AS integer), CASE WHEN CAST(:after_position AS bigint) = 0"
+        " THEN CAST(:after_created_at AS timestamptz) ELSE '-infinity' END,"
+        " CAST(:after_id AS uuid))) ORDER BY queue_rank, created_at, id LIMIT :limit"
+    )
+    assert "client_group" not in handoffs.ITEM_NAMES
+    assert ARRIVAL_MARKS.text == (
+        "SELECT id, count AS handoff_count, priority, reason FROM handoffs"  # noqa: S608
+        f" WHERE business_id = :business_id AND expires_at > now() AND {handoffs._MARKED}"
         f" ORDER BY {handoffs.RANK_SQL}, created_at, id LIMIT :limit"
     )
-    for parameter in (":statuses", ":system", ":after_"):
-        assert parameter not in AHEAD_MARKS.text
-    for column in ("message_masked", "guidance_shown", "reply", "trace_id", "session_id"):
-        assert column not in AHEAD_MARKS.text
-    assert handoffs.AHEAD_MAX == handoffs.PAGE_MAX  # [proposal] one page's bound
 
 
 @pytest.mark.parametrize(
@@ -315,22 +360,127 @@ def test_urgent_then_unscreened_then_high_then_normal(
 
 def test_the_queue_pages_in_one_ascending_total_order() -> None:
     # Mutation probe H05/H06: ORDER BY and the keyset are the same tuple, ascending, and the
-    # next page starts strictly after the cursor (`>=` would repeat the cursor's row).
-    order = f"{handoffs.RANK_SQL}, created_at, id"
-    assert QUEUE.text.endswith(f" ORDER BY {order} LIMIT :limit")
+    # next page starts strictly after the cursor (`>=` would repeat the cursor's row). N5: the
+    # tuple is the rank, `group_position`, the age and the id; the page's rows come out in it.
+    order = "queue_rank, group_position, created_at, id"
+    assert order == handoffs.ORDER_SQL
+    assert f" ORDER BY {order} LIMIT :limit)," in QUEUE.text
     assert f" OR ({order}) > (CAST(:after_rank AS integer)," in QUEUE.text
+    assert QUEUE.text.endswith(f" ORDER BY part, {order}")
+    assert f"{handoffs.RANK_SQL} AS queue_rank" in QUEUE.text  # the rank is `queue_rank`'s
 
 
 def test_the_keyset_is_exactly_the_order_tuple_after_the_cursor() -> None:
     # Mutation probe M02 (noah's pass on `m8/staff-unscreened`): anything after the tuple's first
     # element was unchecked, so `... CAST(:after_id AS uuid)) OR <unscreened>)` would bring every
     # unscreened row back on every page, and a walk would never end.
-    order = f"{handoffs.RANK_SQL}, created_at, id"
-    assert QUEUE.text.endswith(
-        " AND (CAST(:after_rank AS integer) IS NULL"
-        f" OR ({order}) > (CAST(:after_rank AS integer),"
+    order = handoffs.ORDER_SQL
+    assert (
+        f" FROM grouped g WHERE{handoffs._FILTERS} AND (CAST(:after_rank AS integer) IS NULL"
+        f" OR ({order}) > (CAST(:after_rank AS integer), CAST(:after_position AS bigint),"
         " CAST(:after_created_at AS timestamptz), CAST(:after_id AS uuid)))"
-        f" ORDER BY {order} LIMIT :limit"
+        f" ORDER BY {order} LIMIT :limit), marked AS"
+    ) in QUEUE.text
+
+
+def test_the_queue_groups_before_any_filter_and_never_selects_the_key() -> None:
+    # N5 (I1, I5): positions are computed over every unresolved row of the business (and the
+    # resolved ones the status filter asks for) before the page's filters, so a filter never
+    # changes an item's place; the key is read inside and never selected out. N5's cost
+    # redesign: narrow rows in two branches (a view without resolved items reads none), grouped
+    # once for the page, its marks and its sizes.
+    assert QUEUE.text.startswith(
+        "WITH ranked AS NOT MATERIALIZED (SELECT viewed.*,"  # noqa: S608
+        f" {handoffs.RANK_SQL} AS queue_rank FROM (SELECT business_id, id, client_group,"
+        " created_at, status, priority, reason, expires_at FROM handoffs"
+        " WHERE status <> 'resolved' UNION ALL SELECT business_id, id, client_group, created_at,"
+        " status, priority, reason, expires_at FROM handoffs WHERE status = 'resolved'"
+        " AND 'resolved' = ANY(CAST(:statuses AS text[]))) viewed"
+        " WHERE business_id = :business_id AND expires_at > now()),"
+        f" grouped AS MATERIALIZED (SELECT ranked.*, {handoffs.GROUP_POSITION_SQL}"
+        " AS group_position FROM ranked), page AS MATERIALIZED (SELECT business_id, id,"
+        " client_group, queue_rank, created_at, status, group_position FROM grouped g WHERE"
+    )
+    assert handoffs._NARROW == "business_id, id, client_group, created_at, status, priority, reason"
+    _, _, out = QUEUE.text.partition(f" sizes AS MATERIALIZED ({handoffs.GROUP_SIZE_SQL})")
+    page_part, _, mark_part = out.partition(" UNION ALL ")
+    assert page_part == (
+        f" SELECT 0 AS part, p.queue_rank, {handoffs._ITEMS}, p.group_position,"  # noqa: S608
+        " CASE WHEN p.status <> 'resolved' THEN coalesce(s.group_size, 1) END AS group_size"
+        " FROM page p JOIN handoffs h ON h.business_id = p.business_id AND h.id = p.id"
+        " LEFT JOIN sizes s ON s.client_group = p.client_group AND s.queue_rank = p.queue_rank"
+    )
+    for selected in (page_part.partition(" FROM ")[0], mark_part.partition(" FROM ")[0]):
+        assert "client_group" not in selected and "*" not in selected
+    assert ", ".join(f"h.{c}" for c in handoffs.ITEM_COLUMNS.split(", ")) == handoffs._ITEMS
+    assert f" AND {handoffs.IN_GROUP_SQL} AND (CAST(:after_rank" in QUEUE.text
+    assert QUEUE.text.count("business_id = :business_id") == 1  # `ranked`'s, once
+
+
+def test_the_group_filter_is_the_anchor_and_its_networks_unresolved_items_of_its_rank() -> None:
+    # zara S2: the anchor's (key, rank) by one uncorrelated subquery, never a correlated EXISTS
+    # under OR (a rescan of the grouped rows per row). A NULL key or no anchor gives NULL there,
+    # so only the anchor itself matches. N5's cost redesign: read from `ranked`, not materialized,
+    # so the anchor is one row read by its key.
+    assert handoffs.IN_GROUP_SQL == (
+        "(CAST(:group_of AS uuid) IS NULL OR g.id = CAST(:group_of AS uuid)"
+        " OR (g.status <> 'resolved' AND (g.client_group, g.queue_rank) ="
+        " (SELECT a.client_group, a.queue_rank FROM ranked a"
+        " WHERE a.id = CAST(:group_of AS uuid) AND a.status <> 'resolved')))"
+    )
+    assert "EXISTS" not in handoffs.IN_GROUP_SQL and "a.id = g.id" not in handoffs.IN_GROUP_SQL
+
+
+def test_the_group_sql_is_the_python_rule_written_out() -> None:
+    # N5: `group_place` is the rule; these are its SQL (evaluated against Postgres item for item
+    # in tests/canary/test_queue_grouping.py). A key-less row is a group of one; only unresolved
+    # rows are counted; the frame stops strictly before the row; a resolved row has no size; the
+    # sizes are counted for the page's own groups only.
+    assert handoffs.GROUP_POSITION_SQL == (
+        "(CASE WHEN client_group IS NULL THEN 1 ELSE 1 + count(*) FILTER"
+        " (WHERE status <> 'resolved') OVER (PARTITION BY client_group, queue_rank"
+        " ORDER BY created_at, id ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) END)"
+    )
+    assert handoffs.GROUP_SIZE_SQL == (
+        "SELECT client_group, queue_rank, count(*) AS group_size FROM grouped"
+        " WHERE status <> 'resolved' AND (client_group, queue_rank) IN (SELECT client_group,"
+        " queue_rank FROM page WHERE client_group IS NOT NULL AND status <> 'resolved')"
+        " GROUP BY client_group, queue_rank"
+    )
+
+
+def test_the_fair_read_is_one_statement_under_a_local_timeout_and_no_jit() -> None:
+    # N5's cost redesign: `SET LOCAL` by function (bind parameters), LOCAL (`true`), no table.
+    assert handoffs.NO_JIT.text == "SELECT set_config('jit', 'off', true)"
+    assert BUDGET.text == NOT_READS["BUDGET"]  # LOCAL, and the smaller of it and the one in force
+    assert handoffs.QUERY_CANCELED == "57014"
+
+
+def test_the_fair_budget_is_its_share_of_the_route_s_default_bound() -> None:
+    # The default budget (tests, scripts) is the route's: its share of the setting's default.
+    bound = Settings.model_fields["handoff_store_timeout_seconds"].default
+    assert handoffs.FAIR_BUDGET_SHARE == 0.5  # [proposal] half for the fair read
+    assert handoffs.FAIR_BUDGET_DEFAULT_SECONDS == handoffs.FAIR_BUDGET_SHARE * bound == 1.0
+
+
+def test_the_burst_numbers_count_exactly_the_urgent_counts_rows() -> None:
+    # N5 (I3): beside `urgent_open`, never instead; its own business clause; counts only.
+    # `urgent_recent` by when an item became urgent: a raise counts as new (zara S3).
+    assert URGENT_BURST.text == (
+        "SELECT count(DISTINCT client_group) + count(*) FILTER (WHERE client_group IS NULL)"  # noqa: S608
+        " AS urgent_groups, count(*) FILTER (WHERE coalesce(raised_at, created_at) > now()"
+        " - make_interval(secs => 600)) AS urgent_recent FROM handoffs"
+        " WHERE business_id = :business_id AND expires_at > now()"
+        f" AND {handoffs.URGENT_OPEN_SQL}"
+    )
+    assert handoffs.URGENT_RECENT_SECONDS == 600  # [proposal] 10 minutes
+    assert handoffs.URGENT_RECENT_LINE == 10  # [proposal] the dashboard's burst line
+
+
+def test_the_group_anchor_is_one_of_the_businesss_unexpired_hand_offs_by_id() -> None:
+    assert GROUP_ANCHOR.text == (
+        "SELECT id FROM handoffs"
+        " WHERE business_id = :business_id AND id = :handoff_id AND expires_at > now()"
     )
 
 
@@ -446,13 +596,14 @@ def test_resolve_refusal_names_the_first_rule_the_row_breaks(
 # ── The cursor ───────────────────────────────────────────────────────────────────────────────
 
 
+@pytest.mark.parametrize("position", [7, 0])  # 0: an arrival page's cursor (N5's cost redesign)
 @pytest.mark.parametrize("rank", range(handoffs.RANK_MAX + 1))
-def test_a_cursor_round_trips_to_the_microsecond(rank: int) -> None:
-    cursor = QueueCursor(rank, CREATED, HANDOFF_ID)
+def test_a_cursor_round_trips_to_the_microsecond(rank: int, position: int) -> None:
+    cursor = QueueCursor(rank, position, CREATED, HANDOFF_ID)
 
     encoded = cursor.encode()
 
-    assert encoded.startswith(f"v2.{rank}.")
+    assert encoded.startswith(f"v3.{rank}.{position}.")
     assert re.fullmatch(handoffs.CURSOR_PATTERN, encoded)
     assert re.fullmatch(handoffs.QUERY_CURSOR_PATTERN, encoded)
     assert not re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, encoded)
@@ -461,18 +612,30 @@ def test_a_cursor_round_trips_to_the_microsecond(rank: int) -> None:
 
 
 def test_the_longest_cursor_fits_the_bound() -> None:
-    longest = QueueCursor(handoffs.RANK_MAX, datetime(5138, 1, 1, tzinfo=UTC), HANDOFF_ID)
-    assert len(longest.encode()) == handoffs.CURSOR_MAX  # 17 digits of microseconds
+    longest = QueueCursor(
+        handoffs.RANK_MAX, 10**10 - 1, datetime(5138, 1, 1, tzinfo=UTC), HANDOFF_ID
+    )
+    # 10 digits of position, 17 of microseconds.
+    assert len(longest.encode()) == handoffs.CURSOR_MAX
+    assert re.fullmatch(handoffs.CURSOR_PATTERN, longest.encode())
+    assert QueueCursor.parse(longest.encode()) == longest
 
 
-@pytest.mark.parametrize("rank", [1, 2, 3])
-def test_a_retired_cursor_takes_the_route_s_form_and_is_refused(rank: int) -> None:
+@pytest.mark.parametrize(
+    "retired",
+    [
+        *(f"{rank}.1.{HANDOFF_ID.hex}" for rank in (1, 2, 3)),
+        *(f"v2.{rank}.1795520520000000.{HANDOFF_ID.hex}" for rank in (0, 1, 2, 3)),
+    ],
+)
+def test_a_retired_cursor_takes_the_route_s_form_and_is_refused(retired: str) -> None:
     # PR 3's first cursor (`<priority rank>.<micros>.<id>`) had no unscreened rank: read as
-    # today's it would skip unscreened items nobody was shown. The route still takes its form
-    # (so the answer is the typed `invalid_cursor`), and parsing refuses it.
-    retired = f"{rank}.1.{HANDOFF_ID.hex}"
+    # today's it would skip unscreened items nobody was shown. N5's `v2` had no network position:
+    # read as today's it would skip a network's first items. The route still takes both forms (so
+    # the answer is the typed `invalid_cursor`), and parsing refuses them.
     assert re.fullmatch(handoffs.QUERY_CURSOR_PATTERN, retired)
     assert re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, retired)
+    assert not re.fullmatch(handoffs.CURSOR_PATTERN, retired)
     with pytest.raises(ValueError):
         QueueCursor.parse(retired)
 
@@ -482,6 +645,8 @@ def test_a_retired_cursor_has_at_most_17_digits() -> None:
     # under `CURSOR_MAX`) to `parse`, and so the typed 422 instead of the closed one.
     assert re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, f"1.{'9' * 17}.{HANDOFF_ID.hex}")
     assert not re.search(handoffs.RETIRED_CURSOR_PATTERN, f"1.{'9' * 18}.{HANDOFF_ID.hex}")
+    assert re.fullmatch(handoffs.RETIRED_CURSOR_PATTERN, f"v2.1.{'9' * 17}.{HANDOFF_ID.hex}")
+    assert not re.search(handoffs.RETIRED_CURSOR_PATTERN, f"v2.1.{'9' * 18}.{HANDOFF_ID.hex}")
 
 
 @pytest.mark.parametrize(
@@ -492,6 +657,9 @@ def test_a_retired_cursor_has_at_most_17_digits() -> None:
         f"x.v2.1.1.{HANDOFF_ID.hex}",
         f"1.1.{HANDOFF_ID.hex}x",
         f"x1.1.{HANDOFF_ID.hex}",
+        f"v3.1.1.1.{HANDOFF_ID.hex}x",
+        f"x.v3.1.1.1.{HANDOFF_ID.hex}",
+        f"v3.1.1.1.{HANDOFF_ID.hex}.1",
     ],
 )
 def test_the_route_s_pattern_is_anchored_at_both_ends(value: str) -> None:
@@ -505,17 +673,25 @@ def test_the_route_s_pattern_is_anchored_at_both_ends(value: str) -> None:
     [
         "",
         "1.2",
-        "v2.1.2",
+        "v3.1.2",
         f"0.1.{HANDOFF_ID.hex}",
-        f"v2.4.1.{HANDOFF_ID.hex}",
-        f"v2.-1.1.{HANDOFF_ID.hex}",
-        f"v1.1.1.{HANDOFF_ID.hex}",
-        f"V2.1.1.{HANDOFF_ID.hex}",
-        f"v2.1.x.{HANDOFF_ID.hex}",
-        f"v2.\u0661.1.{HANDOFF_ID.hex}",  # an Arabic-Indic one: a digit to `isdigit`, not ASCII
-        "v2.1.1.zz",
-        f"v2.1.{'9' * 18}.{HANDOFF_ID.hex}",
-        f"v2.1.1.{HANDOFF_ID.hex}.1",
+        f"v2.1.1.{HANDOFF_ID.hex}",  # retired (N5)
+        f"v3.4.1.1.{HANDOFF_ID.hex}",
+        f"v3.-1.1.1.{HANDOFF_ID.hex}",
+        f"v1.1.1.1.{HANDOFF_ID.hex}",
+        f"V3.1.1.1.{HANDOFF_ID.hex}",
+        f"v3.1.1.x.{HANDOFF_ID.hex}",
+        f"v3.1.x.1.{HANDOFF_ID.hex}",
+        f"v3.\u0661.1.1.{HANDOFF_ID.hex}",  # an Arabic-Indic one: a digit to `isdigit`, not ASCII
+        f"v3.1.\u0661.1.{HANDOFF_ID.hex}",
+        f"v3.1.00.1.{HANDOFF_ID.hex}",  # 0 is one digit (an arrival page's)
+        f"v3.1.01.1.{HANDOFF_ID.hex}",  # as `encode` writes it: no leading zero
+        f"v3.1.-0.1.{HANDOFF_ID.hex}",
+        f"v3.1.{'9' * 11}.1.{HANDOFF_ID.hex}",
+        "v3.1.1.1.zz",
+        f"v3.1.1.{'9' * 18}.{HANDOFF_ID.hex}",
+        f"v3.1.1.1.{HANDOFF_ID.hex}.1",
+        f"v3.1.1.{HANDOFF_ID.hex}",
     ],
 )
 def test_anything_else_is_not_a_cursor(value: str) -> None:
@@ -533,11 +709,31 @@ def mine(statement: TextClause) -> None:
     assert "expires_at > now()" in statement.text
 
 
+NOT_READS: Final = {
+    "NO_JIT": "SELECT set_config('jit', 'off', true)",
+    # zara's re-review N2: never looser than the timeout in force (the catalog's one row).
+    "BUDGET": (
+        "SELECT set_config('statement_timeout', CAST(CASE WHEN CAST(setting AS bigint) = 0"
+        " THEN CAST(:budget_ms AS bigint) ELSE least(CAST(setting AS bigint),"
+        " CAST(:budget_ms AS bigint)) END AS text), true)"
+        " FROM pg_settings WHERE name = 'statement_timeout'"
+    ),
+}
+"""The statements that read no business row: the page's `SET LOCAL jit = off` and the fair
+read's `SET LOCAL statement_timeout` (one row of `pg_settings`, the catalog's view)."""
 STATEMENTS: dict[str, TextClause] = {
-    name: value for name, value in vars(handoffs).items() if isinstance(value, TextClause)
+    name: value
+    for name, value in vars(handoffs).items()
+    if isinstance(value, TextClause) and name not in NOT_READS
 }
 """Every statement `staff.handoffs` defines, found by a scan (zara's PR 6b review), so a new read
 without its business clause cannot be left out of the list below."""
+
+
+def test_the_statements_that_read_no_row_set_only_local_settings() -> None:
+    # Exempted from the scan below by name: they must stay exactly these (no table, `true`: LOCAL).
+    for name, expected in NOT_READS.items():
+        assert getattr(handoffs, name).text == expected
 
 
 def test_the_scan_finds_every_statement() -> None:
@@ -546,7 +742,10 @@ def test_the_scan_finds_every_statement() -> None:
         QUEUE,
         URGENT_OPEN,
         UNSCREENED_OPEN,
-        AHEAD_MARKS,
+        ARRIVAL_QUEUE,
+        ARRIVAL_MARKS,
+        URGENT_BURST,
+        GROUP_ANCHOR,
         DETAIL,
         HANDOFF_STATE,
         CLAIM,
@@ -561,37 +760,85 @@ def test_every_statement_names_the_business_and_the_expiry(name: str) -> None:
     mine(STATEMENTS[name])
 
 
+LOCAL_SETTINGS: Final[dict[str, list[Any]]] = {NO_JIT.text: [], BUDGET.text: []}
+"""The statements that read no row, answered by every script here without taking a step."""
+
+
+def scripted(*items: list[Any] | BaseException) -> ScriptedConnection:
+    return ScriptedConnection(list(items), fixed=LOCAL_SETTINGS)
+
+
+def budgets(executed: Sequence[tuple[str, Mapping[str, Any]]]) -> list[int]:
+    """The `statement_timeout` (ms) each `BUDGET` call set, in order."""
+    return [int(params["budget_ms"]) for text_, params in executed if text_ == BUDGET.text]
+
+
+def reads(
+    executed: Sequence[tuple[str, Mapping[str, Any]]],
+) -> list[tuple[str, Mapping[str, Any]]]:
+    """What was read: every statement but the local settings."""
+    return [(text_, params) for text_, params in executed if text_ not in LOCAL_SETTINGS]
+
+
+def cancelled() -> DBAPIError:
+    """What SQLAlchemy raises when Postgres cancels a statement at its `statement_timeout`."""
+    return cancelled_at_budget()
+
+
+class OtherError(Exception):
+    sqlstate = "42501"
+
+
 async def test_the_queue_asks_for_one_row_more_and_returns_the_next_cursor() -> None:
-    rows = [item_row(id=UUID(int=n), priority="urgent") for n in range(1, 4)]
+    rows = [
+        page_item_row(id=UUID(int=n), priority="urgent", group_position=n, group_size=3)
+        for n in range(1, 4)
+    ]
     marks = [mark_row(id=UUID(int=1)), mark_row(id=UUID(int=9), handoff_count=2)]
-    connection = ScriptedConnection([rows, [urgent_row(3)], [unscreened_row(4)], marks])
+    connection = scripted([*rows, *marks], [urgent_row(3)], [unscreened_row(4)], [burst_row(1, 3)])
 
     page = await queue_page(as_connection(connection), BUSINESS, limit=2)
 
-    [(statement, params), counted, unscreened, marked] = connection.executed
-    assert counted == (URGENT_OPEN.text, {"business_id": BUSINESS})  # after the page
+    [(statement, params), counted, unscreened, burst] = reads(connection.executed)
+    assert counted == (URGENT_OPEN.text, {"business_id": BUSINESS})  # same snapshot, after
     assert unscreened == (UNSCREENED_OPEN.text, {"business_id": BUSINESS})  # its own clause
-    assert marked == (AHEAD_MARKS.text, {"business_id": BUSINESS, "limit": handoffs.AHEAD_MAX})
+    assert burst == (URGENT_BURST.text, {"business_id": BUSINESS})  # N5: beside them, last
+    # N5's cost redesign: JIT off for the transaction, then one fair read (the page and its
+    # marks) under the whole budget, in one savepoint rolled back after it.
+    assert [text_ for text_, _ in connection.executed[:3]] == [
+        NO_JIT.text,
+        BUDGET.text,
+        QUEUE.text,
+    ]
+    assert connection.savepoints == ["begin", "rollback"]
+    assert budgets(connection.executed) == [1000]  # FAIR_BUDGET_DEFAULT_SECONDS
+    assert page.order is QueueOrder.FAIR
     assert (page.urgent_open, page.unscreened_open) == (3, 4)
+    assert (page.urgent_groups, page.urgent_recent) == (1, 3)
     assert page.ahead == (AheadMark(UUID(int=1), 1, 0), AheadMark(UUID(int=9), 2, 0))
     assert statement == QUEUE.text
     assert params == {
         "business_id": BUSINESS,
         "statuses": ["open", "claimed"],  # the working queue by default [proposal]
         "system": None,
+        "group_of": None,
         "after_rank": None,
+        "after_position": None,
         "after_created_at": None,
         "after_id": None,
         "limit": 3,
+        "ahead": handoffs.AHEAD_MAX,
     }
-    assert [row.id for row in page.rows] == [UUID(int=1), UUID(int=2)]
-    assert page.next_cursor == QueueCursor(0, CREATED, UUID(int=2))  # urgent: rank 0
+    assert [row.item.id for row in page.rows] == [UUID(int=1), UUID(int=2)]
+    assert [(row.position, row.group_size) for row in page.rows] == [(1, 3), (2, 3)]
+    # urgent: rank 0; the last row's place in its network's group (N5).
+    assert page.next_cursor == QueueCursor(0, 2, CREATED, UUID(int=2))
 
 
 async def test_the_last_page_has_no_cursor_and_filters_pass_through() -> None:
-    after = QueueCursor(3, CREATED, HANDOFF_ID)
-    connection = ScriptedConnection(
-        [[item_row(priority="high")], [urgent_row()], [unscreened_row()], []]
+    after = QueueCursor(3, 5, CREATED, HANDOFF_ID)
+    connection = scripted(
+        [page_item_row(priority="high")], [urgent_row()], [unscreened_row()], [burst_row()]
     )
 
     page = await queue_page(
@@ -603,14 +850,244 @@ async def test_the_last_page_has_no_cursor_and_filters_pass_through() -> None:
         limit=5,
     )
 
-    params = connection.executed[0][1]
+    params = reads(connection.executed)[0][1]
     assert (params["statuses"], params["system"]) == (["resolved"], True)
-    assert (params["after_rank"], params["after_created_at"], params["after_id"]) == (
-        3,
-        CREATED,
-        HANDOFF_ID,
+    assert (
+        params["after_rank"],
+        params["after_position"],
+        params["after_created_at"],
+        params["after_id"],
+    ) == (3, 5, CREATED, HANDOFF_ID)
+    assert page.next_cursor is None and page.rows[0].item.rank == 2
+    assert page.ahead == ()
+
+
+@pytest.mark.parametrize(
+    "parts",
+    [[0, 1, 0], [2], [1, 0]],
+    ids=["a page row after a mark", "an unknown part", "a mark before the page"],
+)
+def test_a_fair_read_s_rows_are_its_page_then_its_marks(parts: list[int]) -> None:
+    # A changed statement, never a page: `part` 0 rows, then `part` 1 rows, nothing else.
+    assert handoffs.fair_parts([SimpleNamespace(part=0), SimpleNamespace(part=1)]) == (
+        [SimpleNamespace(part=0)],
+        [SimpleNamespace(part=1)],
     )
-    assert page.next_cursor is None and page.rows[0].rank == 2
+    with pytest.raises(ValueError):
+        handoffs.fair_parts([SimpleNamespace(part=part) for part in parts])
+
+
+async def test_a_fair_read_past_its_budget_serves_the_page_in_arrival_order() -> None:
+    # N5's cost redesign: Postgres cancels the fair read at its `statement_timeout` (57014); the
+    # savepoint is rolled back (the transaction and its snapshot go on) and the page and its marks
+    # are read in arrival order, flagged, without positions; the counts are read as always.
+    rows = [page_item_row(id=UUID(int=n), priority="urgent") for n in range(1, 4)]
+    marks = [mark_row(id=UUID(int=1))]
+    connection = scripted(
+        cancelled(), rows, marks, [urgent_row(3)], [unscreened_row()], [burst_row(1, 3)]
+    )
+
+    page = await queue_page(as_connection(connection), BUSINESS, limit=2)
+
+    assert [text_ for text_, _ in reads(connection.executed)] == [
+        QUEUE.text,
+        ARRIVAL_QUEUE.text,
+        ARRIVAL_MARKS.text,
+        URGENT_OPEN.text,
+        UNSCREENED_OPEN.text,
+        URGENT_BURST.text,
+    ]
+    assert connection.savepoints == ["begin", "rollback"]
+    assert page.order is QueueOrder.ARRIVAL
+    assert [(row.item.id, row.position, row.group_size) for row in page.rows] == [
+        (UUID(int=1), None, None),
+        (UUID(int=2), None, None),
+    ]
+    assert page.next_cursor == QueueCursor(0, 0, CREATED, UUID(int=2))  # position 0: arrival
+    assert page.ahead == (AheadMark(UUID(int=1), 1, 0),)
+    assert (page.urgent_open, page.urgent_groups) == (3, 1)
+    read = reads(connection.executed)
+    # The arrival page reads the fair read's parameters but the marks' bound; its marks, theirs.
+    assert read[1][1] == {key: value for key, value in read[0][1].items() if key != "ahead"}
+    assert read[2][1] == {"business_id": BUSINESS, "limit": handoffs.AHEAD_MAX}
+
+
+@pytest.mark.parametrize("budget", [0.0, 0.0009, -1.0])
+async def test_a_budget_under_one_millisecond_reads_nothing_fair(budget: float) -> None:
+    connection = scripted([], [], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    page = await queue_page(as_connection(connection), BUSINESS, budget=budget)
+
+    assert page.order is QueueOrder.ARRIVAL
+    assert [text_ for text_, _ in connection.executed][:3] == [
+        NO_JIT.text,
+        ARRIVAL_QUEUE.text,
+        ARRIVAL_MARKS.text,
+    ]
+    assert connection.savepoints == []  # no savepoint, no timeout
+
+
+@pytest.mark.parametrize(("budget", "milliseconds"), [(1.0, 1000), (0.4567, 456), (0.001, 1)])
+async def test_the_budget_is_the_fair_read_s_timeout_in_whole_milliseconds(
+    budget: float, milliseconds: int
+) -> None:
+    # Rounded down: the fair read never gets more than its share of the route's bound.
+    connection = scripted([], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    await queue_page(as_connection(connection), BUSINESS, budget=budget)
+
+    assert budgets(connection.executed) == [milliseconds]
+
+
+@pytest.mark.parametrize(
+    ("budget", "deadline", "expected"),
+    [
+        (1.0, None, 1.0),  # no deadline (scripts, tests): the budget as given
+        (0.2, None, 0.2),
+        (1.0, 102.0, 1.0),  # the share is the smaller
+        (1.0, 101.25, 0.75),  # the deadline less the reserve is the smaller
+        (1.0, 101.0, 0.5),  # exactly the reserve: still read
+        (1.0, 100.9, 0.0),  # under the reserve: no fair read
+        (0.4, 105.0, 0.0),  # a share under the reserve: no fair read
+        (1.0, 99.0, 0.0),  # past the deadline
+    ],
+)
+def test_the_fair_budget_leaves_the_reserve_before_the_deadline(
+    budget: float, deadline: float | None, expected: float
+) -> None:
+    # zara's re-review S2 (shesha 2026-12-20): deadline-aware, never a back-off.
+    assert handoffs.FAIR_RESERVE_SECONDS == 0.5  # [proposal] from the measured fallback reads
+    assert handoffs.fair_budget(budget, deadline, 100.0) == expected
+
+
+async def test_a_deadline_that_leaves_less_than_the_reserve_reads_no_fair_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # A fake clock: 0.9 s left, under the reserve plus anything: arrival, no savepoint.
+    monkeypatch.setattr(handoffs, "loop_time", lambda: 100.0)
+    connection = scripted([], [], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    page = await queue_page(as_connection(connection), BUSINESS, deadline=100.9)
+
+    assert page.order is QueueOrder.ARRIVAL
+    assert budgets(connection.executed) == [] and connection.savepoints == []
+    assert QUEUE.text not in [text_ for text_, _ in connection.executed]
+    assert [text_ for text_, _ in reads(connection.executed)][:2] == [
+        ARRIVAL_QUEUE.text,
+        ARRIVAL_MARKS.text,
+    ]
+
+
+async def test_a_deadline_with_time_left_shortens_the_fair_read(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(handoffs, "loop_time", lambda: 100.0)
+    connection = scripted([], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    page = await queue_page(as_connection(connection), BUSINESS, deadline=101.25)
+
+    assert page.order is QueueOrder.FAIR
+    assert budgets(connection.executed) == [750]
+
+
+async def test_a_group_page_takes_the_deadline_too(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(handoffs, "loop_time", lambda: 100.0)
+    anchor = UUID(int=7)
+    connection = scripted(
+        [SimpleNamespace(id=anchor)], [], [], [urgent_row()], [unscreened_row()], [burst_row()]
+    )
+
+    page = await group_page(as_connection(connection), BUSINESS, anchor, deadline=100.9)
+
+    assert isinstance(page, handoffs.QueuePage) and page.order is QueueOrder.ARRIVAL
+    assert budgets(connection.executed) == []
+
+
+@pytest.mark.parametrize("budget", [1.0, 0.0])
+async def test_an_arrival_cursor_continues_in_arrival_order_without_a_fair_read(
+    budget: float,
+) -> None:
+    # zara's re-review S1: an arrival walk stays arrival, so a walk changes order at most once.
+    after = QueueCursor(handoffs.URGENT_RANK, 0, datetime(2026, 12, 20, tzinfo=UTC), UUID(int=3))
+    connection = scripted([], [], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    page = await queue_page(as_connection(connection), BUSINESS, after=after, budget=budget)
+
+    assert page.order is QueueOrder.ARRIVAL
+    assert budgets(connection.executed) == [] and connection.savepoints == []
+    arrival = [
+        params for text_, params in reads(connection.executed) if text_ == ARRIVAL_QUEUE.text
+    ]
+    assert [(p["after_rank"], p["after_position"]) for p in arrival] == [(handoffs.URGENT_RANK, 0)]
+
+
+async def test_a_fair_cursor_still_tries_the_fair_read() -> None:
+    after = QueueCursor(handoffs.URGENT_RANK, 1, datetime(2026, 12, 20, tzinfo=UTC), UUID(int=3))
+    connection = scripted([], [urgent_row()], [unscreened_row()], [burst_row()])
+
+    page = await queue_page(as_connection(connection), BUSINESS, after=after)
+
+    assert page.order is QueueOrder.FAIR and budgets(connection.executed) == [1000]
+
+
+async def test_another_database_error_in_a_fair_read_is_the_caller_s() -> None:
+    # Only a cancel at the budget falls back: any other error keeps today's typed 503.
+    other = DBAPIError("SELECT", {}, OtherError("permission denied"))
+    connection = scripted(other)
+
+    with pytest.raises(DBAPIError):
+        await queue_page(as_connection(connection), BUSINESS)
+    assert [text_ for text_, _ in connection.executed] == [NO_JIT.text, BUDGET.text, QUEUE.text]
+
+
+async def test_a_group_page_reads_its_anchor_first_and_refuses_an_unknown_one() -> None:
+    # N5 (`?group_of=<id>`): the anchor by business and id, then the page with `group_of`; no
+    # anchor is `Refusal.NOT_FOUND` before any page, count or mark is read.
+    found = scripted(
+        [SimpleNamespace(id=HANDOFF_ID)], [], [urgent_row()], [unscreened_row()], [burst_row()]
+    )
+    missing = ScriptedConnection([[]])
+
+    page = await group_page(as_connection(found), BUSINESS, HANDOFF_ID)
+    refused = await group_page(as_connection(missing), BUSINESS, HANDOFF_ID)
+
+    assert isinstance(page, handoffs.QueuePage) and page.rows == ()
+    assert found.executed[0] == (
+        GROUP_ANCHOR.text,
+        {"business_id": BUSINESS, "handoff_id": HANDOFF_ID},
+    )
+    read = reads(found.executed)
+    assert read[1][0] == QUEUE.text and read[1][1]["group_of"] == HANDOFF_ID
+    assert refused is Refusal.NOT_FOUND
+    assert missing.executed == [
+        (GROUP_ANCHOR.text, {"business_id": BUSINESS, "handoff_id": HANDOFF_ID})
+    ]
+
+
+@pytest.mark.parametrize("limit", [0, handoffs.PAGE_MAX + 1])
+async def test_a_group_page_size_out_of_bounds_is_a_bug_before_any_read(limit: int) -> None:
+    connection = ScriptedConnection()
+    with pytest.raises(ValueError):
+        await group_page(as_connection(connection), BUSINESS, HANDOFF_ID, limit=limit)
+    assert connection.executed == []
+
+
+@pytest.mark.parametrize(
+    ("status", "position", "size"),
+    [
+        ("open", 0, 1),  # a position starts at 1
+        ("open", 3, 2),  # within its group
+        ("open", 1, None),  # an unresolved item has a size
+        ("resolved", 1, 1),  # a resolved item has none
+        ("open", None, 1),  # an arrival row has no group at all
+        ("resolved", None, 1),
+    ],
+)
+def test_a_page_row_whose_group_does_not_fit_is_a_bug(
+    status: str, position: int | None, size: int | None
+) -> None:
+    with pytest.raises(ValueError):
+        handoffs.page_row(page_item_row(status=status, group_position=position, group_size=size))
 
 
 @pytest.mark.parametrize("limit", [0, handoffs.PAGE_MAX + 1])
@@ -736,7 +1213,8 @@ def test_no_staff_statement_writes_to_pending_actions() -> None:
 def test_a_cursor_is_exact_at_any_microsecond() -> None:
     for micros in (0, 1, 999_999):
         moment = datetime(2026, 1, 1, tzinfo=UTC) + timedelta(microseconds=micros)
-        assert QueueCursor.parse(QueueCursor(1, moment, HANDOFF_ID).encode()).created_at == moment
+        cursor = QueueCursor(1, 1, moment, HANDOFF_ID)
+        assert QueueCursor.parse(cursor.encode()).created_at == moment
 
 
 @pytest.mark.parametrize(
@@ -753,9 +1231,9 @@ def test_a_cursor_is_exact_at_any_microsecond() -> None:
 async def test_a_page_s_cursor_carries_its_last_row_s_rank(
     priority: str, reason: str, rank: int
 ) -> None:
-    rows = [item_row(id=UUID(int=n), priority=priority, reason=reason) for n in (1, 2)]
-    connection = ScriptedConnection([rows, [urgent_row()], [unscreened_row()], []])
+    rows = [page_item_row(id=UUID(int=n), priority=priority, reason=reason) for n in (1, 2)]
+    connection = scripted(rows, [urgent_row()], [unscreened_row()], [burst_row()])
 
     page = await queue_page(as_connection(connection), BUSINESS, limit=1)
 
-    assert page.next_cursor == QueueCursor(rank, CREATED, UUID(int=1))
+    assert page.next_cursor == QueueCursor(rank, 1, CREATED, UUID(int=1))

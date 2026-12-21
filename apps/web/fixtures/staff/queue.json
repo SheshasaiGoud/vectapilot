@@ -2,7 +2,7 @@
   "synthetic": true,
   "note": "Fixture data for the staff dashboard's unit and browser tests (M8 PR 5). Every name, text, number and id is fictional. Each case's `model` names the API class its body validates against (`TypedError`: exactly {detail, error}; `ClosedValidation`: auth/http.py's 422; `none`: no body, or deliberately not a valid body). The staff fixture guard (apps/web/scripts/test_staff_fixtures.py) validates every case against the API's own models.",
   "route": "GET /v1/staff/handoffs",
-  "api": "PR 3 (m8/staff-api) with its follow-up m8/staff-unscreened: vectapilot_api.staff.models.QueuePageResponse ({items, next_cursor, urgent_open, unscreened_open, ahead_marks}; next_cursor v2.<rank 0-3>.<microseconds>.<id hex>, in queue_rank order: urgent, unscreened below urgent, high, normal, then created_at, then id); each QueueItem's system, urgent_notice, takes_label and takes_reply as staff.handoffs computes them; ahead_marks (M9 PR 6b): the {id, count, rank} of every item the two counts count, in queue_rank order, up to 100, whatever the cursor and filters",
+  "api": "PR 3 (m8/staff-api) with its follow-up m8/staff-unscreened: vectapilot_api.staff.models.QueuePageResponse ({items, next_cursor, urgent_open, unscreened_open, ahead_marks, urgent_groups, urgent_recent}; next_cursor v3.<rank 0-3>.<group_position>.<microseconds>.<id hex>, in queue_rank order: urgent, unscreened below urgent, high, normal, then group_position (ledger N5: each network's first item of a rank before any network's second), then created_at, then id); each QueueItem's system, urgent_notice, takes_label and takes_reply as staff.handoffs computes them; ahead_marks (M9 PR 6b): the {id, count, rank} of every item the two counts count, in queue_rank order, up to 100, whatever the cursor and filters; ledger N5 (m10/queue-grouping): each page item's group_position and group_size (null on a resolved item), never the network key; urgent_groups and urgent_recent (became urgent in the last 10 minutes) beside urgent_open, in the same snapshot; order: fair, or arrival when the fair-order reads ran past their budget (then no group_position or group_size, and the marks in arrival order; an arrival cursor carries position 0)",
   "cases": {
     "first-page": {
       "status": 200,
@@ -30,7 +30,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -52,7 +54,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000003",
@@ -74,7 +78,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:40:00Z"
+            "expires_at": "2026-12-24T11:40:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000004",
@@ -96,7 +102,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:41:00Z"
+            "expires_at": "2026-12-24T11:41:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000005",
@@ -118,10 +126,12 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:42:00Z"
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
-        "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
+        "next_cursor": "v3.3.1.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 1,
         "unscreened_open": 1,
         "ahead_marks": [
@@ -135,7 +145,157 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "fair"
+      }
+    },
+    "arrival-page": {
+      "status": 200,
+      "model": "QueuePageResponse",
+      "note": "N5 cost redesign: the same rows as first-page, served in arrival order because the fair-order reads ran past their budget (order: arrival): oldest first within each rank, no group_position or group_size, the marks in the same order",
+      "body": {
+        "items": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "status": "open",
+            "priority": "urgent",
+            "reason": "guard_error",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "Safety check could not run: treat as a possible emergency",
+            "takes_label": false,
+            "takes_reply": false,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:50:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": null,
+            "group_size": null
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "status": "claimed",
+            "priority": "high",
+            "reason": "not_covered_language",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": "The safety check could not read this language: treat as a possible emergency",
+            "takes_label": false,
+            "takes_reply": true,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "te",
+            "created_at": "2026-11-24T11:45:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
+            "claimed_at": "2026-11-24T11:46:00Z",
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": null,
+            "group_size": null
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000003",
+            "status": "open",
+            "priority": "normal",
+            "reason": "routed",
+            "origin": "turn",
+            "system": false,
+            "urgent_notice": null,
+            "takes_label": true,
+            "takes_reply": true,
+            "intent": "complaint",
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:40:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:40:00Z",
+            "group_position": null,
+            "group_size": null
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000004",
+            "status": "open",
+            "priority": "normal",
+            "reason": "customer_asked",
+            "origin": "button",
+            "system": false,
+            "urgent_notice": null,
+            "takes_label": false,
+            "takes_reply": true,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:41:00Z",
+            "raised_at": null,
+            "pressed_at": "2026-11-24T11:41:00Z",
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:41:00Z",
+            "group_position": null,
+            "group_size": null
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000005",
+            "status": "open",
+            "priority": "normal",
+            "reason": "tool_failure",
+            "origin": "turn",
+            "system": true,
+            "urgent_notice": null,
+            "takes_label": false,
+            "takes_reply": true,
+            "intent": null,
+            "count": 1,
+            "channel": "web",
+            "ui_language": "en",
+            "created_at": "2026-11-24T11:42:00Z",
+            "raised_at": null,
+            "pressed_at": null,
+            "claimed_by": null,
+            "claimed_at": null,
+            "resolved_at": null,
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": null,
+            "group_size": null
+          }
+        ],
+        "next_cursor": "v3.3.0.1795520520000000.a1000000000040008000000000000005",
+        "urgent_open": 1,
+        "unscreened_open": 1,
+        "ahead_marks": [
+          {
+            "id": "a1000000-0000-4000-8000-000000000001",
+            "count": 1,
+            "rank": 0
+          },
+          {
+            "id": "a1000000-0000-4000-8000-000000000002",
+            "count": 1,
+            "rank": 1
+          }
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "arrival"
       }
     },
     "second-page": {
@@ -163,7 +323,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:43:00Z"
+            "expires_at": "2026-12-24T11:43:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
         "next_cursor": null,
@@ -180,7 +342,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "urgent-raised": {
@@ -209,7 +374,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:30:00Z"
+            "expires_at": "2026-12-24T11:30:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000001",
@@ -231,7 +398,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -253,7 +422,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000003",
@@ -275,7 +446,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:40:00Z"
+            "expires_at": "2026-12-24T11:40:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000004",
@@ -297,7 +470,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:41:00Z"
+            "expires_at": "2026-12-24T11:41:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000005",
@@ -319,10 +494,12 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:42:00Z"
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
-        "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
+        "next_cursor": "v3.3.1.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 2,
         "unscreened_open": 1,
         "ahead_marks": [
@@ -341,7 +518,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 2,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "unscreened-raised": {
@@ -370,7 +550,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -392,7 +574,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000009",
@@ -414,7 +598,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:58:00Z"
+            "expires_at": "2026-12-24T11:58:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000003",
@@ -436,7 +622,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:40:00Z"
+            "expires_at": "2026-12-24T11:40:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000004",
@@ -458,7 +646,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:41:00Z"
+            "expires_at": "2026-12-24T11:41:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000005",
@@ -480,10 +670,12 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:42:00Z"
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
-        "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
+        "next_cursor": "v3.3.1.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 1,
         "unscreened_open": 2,
         "ahead_marks": [
@@ -502,7 +694,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "both-raised": {
@@ -531,7 +726,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:30:00Z"
+            "expires_at": "2026-12-24T11:30:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000001",
@@ -553,7 +750,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -575,7 +774,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000009",
@@ -597,7 +798,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:58:00Z"
+            "expires_at": "2026-12-24T11:58:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000003",
@@ -619,7 +822,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:40:00Z"
+            "expires_at": "2026-12-24T11:40:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000004",
@@ -641,7 +846,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:41:00Z"
+            "expires_at": "2026-12-24T11:41:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000005",
@@ -663,10 +870,12 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:42:00Z"
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
-        "next_cursor": "v2.3.1795520520000000.a1000000000040008000000000000005",
+        "next_cursor": "v3.3.1.1795520520000000.a1000000000040008000000000000005",
         "urgent_open": 2,
         "unscreened_open": 2,
         "ahead_marks": [
@@ -690,7 +899,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 2,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "urgent-only": {
@@ -719,7 +931,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:35:00Z"
+            "expires_at": "2026-12-24T11:35:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000001",
@@ -741,7 +955,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -763,7 +979,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
         "next_cursor": null,
@@ -785,7 +1003,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 2,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "resolved": {
@@ -814,7 +1035,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -836,7 +1059,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000007",
@@ -858,7 +1083,9 @@
             "claimed_by": "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f",
             "claimed_at": "2026-11-24T11:44:00Z",
             "resolved_at": "2026-11-24T11:48:00Z",
-            "expires_at": "2026-12-24T11:43:00Z"
+            "expires_at": "2026-12-24T11:43:00Z",
+            "group_position": 1,
+            "group_size": null
           }
         ],
         "next_cursor": null,
@@ -875,7 +1102,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "system-only": {
@@ -904,7 +1134,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -926,7 +1158,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000005",
@@ -948,7 +1182,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:42:00Z"
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
         "next_cursor": null,
@@ -965,7 +1201,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "empty": {
@@ -976,7 +1215,10 @@
         "next_cursor": null,
         "urgent_open": 0,
         "unscreened_open": 0,
-        "ahead_marks": []
+        "ahead_marks": [],
+        "urgent_groups": 0,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "decision-resolved": {
@@ -1005,7 +1247,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000002",
@@ -1027,7 +1271,9 @@
             "claimed_by": "8c2d4e6f-1a3b-4c5d-8e7f-9a0b1c2d3e4f",
             "claimed_at": "2026-11-24T11:46:00Z",
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:45:00Z"
+            "expires_at": "2026-12-24T11:45:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000004",
@@ -1049,7 +1295,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:41:00Z"
+            "expires_at": "2026-12-24T11:41:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000005",
@@ -1071,7 +1319,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:42:00Z"
+            "expires_at": "2026-12-24T11:42:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
         "next_cursor": null,
@@ -1088,7 +1338,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 1,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "invalid-cursor": {
@@ -1211,7 +1464,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:35:00Z"
+            "expires_at": "2026-12-24T11:35:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000001",
@@ -1233,10 +1488,12 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
-        "next_cursor": "v2.0.1795521000000000.a1000000000040008000000000000001",
+        "next_cursor": "v3.0.1.1795521000000000.a1000000000040008000000000000001",
         "urgent_open": 2,
         "unscreened_open": 1,
         "ahead_marks": [
@@ -1255,7 +1512,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 2,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "z5-after": {
@@ -1284,7 +1544,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:35:00Z"
+            "expires_at": "2026-12-24T11:35:00Z",
+            "group_position": 1,
+            "group_size": 1
           },
           {
             "id": "a1000000-0000-4000-8000-000000000001",
@@ -1306,10 +1568,12 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:50:00Z"
+            "expires_at": "2026-12-24T11:50:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
-        "next_cursor": "v2.0.1795521000000000.a1000000000040008000000000000001",
+        "next_cursor": "v3.0.1.1795521000000000.a1000000000040008000000000000001",
         "urgent_open": 2,
         "unscreened_open": 1,
         "ahead_marks": [
@@ -1328,7 +1592,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 2,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     },
     "z5-second-page": {
@@ -1357,7 +1624,9 @@
             "claimed_by": null,
             "claimed_at": null,
             "resolved_at": null,
-            "expires_at": "2026-12-24T11:58:00Z"
+            "expires_at": "2026-12-24T11:58:00Z",
+            "group_position": 1,
+            "group_size": 1
           }
         ],
         "next_cursor": null,
@@ -1379,7 +1648,10 @@
             "count": 1,
             "rank": 1
           }
-        ]
+        ],
+        "urgent_groups": 2,
+        "urgent_recent": 0,
+        "order": "fair"
       }
     }
   }

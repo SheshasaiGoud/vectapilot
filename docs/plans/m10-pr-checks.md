@@ -570,7 +570,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N2 | Exact search's revisit trigger on the target hardware (ADR 0008; ananya m5) | M11 | staging never reads the knowledge base; "not measured in M10" |
 | N3 | Reindex and a model check on deployed stacks (ananya M4) | PR 8, PR 7 | `kb reindex` (human-only) and a per-business count of chunks whose model differs |
 | N4 | A fit-free regression split for intents (kenji B1 (c)) | D23, intents v0.2 | none until v0.2 is planned (decided 2026-12-09); dev is the router's fitting set |
-| N5 | Urgent-queue flood **grouping** for staff attention (D19 (b); zara's PR 9 review) | before M11 (a gap, owned by diego and sofia) | PR 9 built the input side only: per-client windows on session creation and the per-session and per-business message windows, with the red-flag screen before every limit, so the API never drops or delays an urgent hand-off. Nothing groups a burst in the queue: one /48 holds 65,536 /64 client windows, so a burst of planted urgent items can still bury a real one in staff attention (each stays listed, counted and announced). Grouping needs a queue field or column and its UI; due before M11's real traffic |
+| N5 | Urgent-queue flood **grouping** for staff attention (D19 (b); zara's PR 9 review) | **decided 2026-12-18** (shesha, Q-N5-1–6 as recommended; section "N5 — m10/queue-grouping"): built before PR 14, diego the API, then sofia the UI; **the API built 2026-12-18** (diego, `m10/queue-grouping`, migration 0019); zara's review applied 2026-12-18 (S1 and privacy accepted, R4 kept with N15); the cost redesign built 2026-12-20 (diego: the fair read bounded, an arrival-order fallback, never the reason for a 503 within the reserve) and accepted by shesha the same day with zara's re-review applied (an arrival walk stays arrival, a deadline-aware budget with a 0.5 s reserve [proposal], `staff_queue_fair_fallback`); the stored round is N16; the UI next | PR 9 built the input side only: per-client windows on session creation and the per-session and per-business message windows, with the red-flag screen before every limit, so the API never drops or delays an urgent hand-off. Nothing groups a burst in the queue: one /48 holds 65,536 /64 client windows, so a burst of planted urgent items can still bury a real one in staff attention (each stays listed, counted and announced). Grouping needs a queue field or column and its UI; due before M11's real traffic |
 | N6 | `kb reindex` against PR 8's follow-up N2 (HEAD pinned to the deployed commit) (sofia's draft, zara's runbook review, 2026-12-17) | PR 14 [proposal for shesha] | a model change is reindex first, then deploy, so the reindex must read the new model from a template the deployed commit does not hold yet. `kb reindex` alone may read a newer `main` template, because it re-embeds stored chunks and reads no corpus file; `kb ingest` stays pinned to the deployed commit |
 | N7 | A per-business row-count command (sofia's draft; zara's runbook review, 2026-12-17) | **built 2026-12-18** (diego, `m10/rowcount`; shesha chose to build it now) | PR 17's restore drill, D20 and a dump and restore compare row counts per business, and no command did it (the preflight counts only chunks). A small read-only owner command, business ids from configuration, counts only, to zara's requirements from that review: read-only, as the owner; business ids from the corpus manifests; one `READ ONLY` transaction per business; the canary's table list imported, never copied; counts only, plus "expired hand-offs still holding text" (so a restore's re-blank can be checked); run on both nodes and print the difference; no psql install. Built: `python -m vectapilot_api.rowcount count [--corpus-dir DIR] [--summary FILE]` (runbook §10.5): one node (`VECTAPILOT_MIGRATION_DATABASE_URL`) prints the counts; two (also `VECTAPILOT_RESTORED_DATABASE_URL`, both the owner's, both `db.require_tls` and both this environment's marker) print `restored - source` per cell; every environment (`OWNER_COMMAND_ENVIRONMENTS`). The tables are the shared catalog query the canary and the preflight run (`deploy.catalog`: imported, and compared with the canary's `all_business_tables` on a real database); one `REPEATABLE READ READ ONLY` snapshot per business (`db.business_transaction(..., snapshot=True)`), checked from inside before any count, on an engine with the preflight's session read-only and statement timeout; each count also carries its own `business_id` clause (the local owner skips RLS); expiry as of the source server's `now()` for both nodes. zara's review of it (2026-12-18) applied: the same database twice is refused by its spelling (host case, a trailing dot, a missing database name) and, once connected, by identity (`current_database()` and the postmaster's start time; never `system_identifier`, which a point-in-time restore keeps), never printed (B1); a business not registered on a node is named, and on a deployed environment the verdict is `UNREGISTERED`, exit 1 (S4) [proposal for shesha]; `VECTAPILOT_RESTORED_DATABASE_URL` refused in a deployed API's and the purge job's environment (S2); runbook §10.3 and §10.4 compare before the re-applied commands and any purge (S1, S3) and §10.5 states the manifests' known gap (S5). Verdict `row counts: equal|counted|DIFFER|INCOMPLETE|UNREGISTERED`, exit 0 · 1 · 2. 38 mutants killed by the unit tests (scope, read-only, set_config, the difference logic, the spellings and the identity, registration, the instant, the summary, the refusals) |
 | N8 | `SSLKEYLOGFILE` refused outside the plain environments (zara S6 on the runbook draft, 2026-12-17) | **database part built 2026-12-17** (diego, `m10/sslkeylog`); **Redis part, the remaining Postgres variables and `OPENSSL_CONF` built 2026-12-18** (diego, `m10/redis-tls`; shesha chose to build them now, following #133's two recommendations; zara's review applied); what stays open is in N11-N12 [proposals for shesha] (N13 and N14 built 2026-12-18) | a TLS key log would let a capture of an owner session be decrypted (asyncpg 0.32.0 copies the variable into its TLS context's `keylog_filename`, `connect_utils.py:795-799`, measured in `tests/test_key_log.py`). Built 2026-12-17: `db.require_tls` refuses a set `SSLKEYLOGFILE` (exact name, an empty value included; fixed text, never the value) outside `PLAIN_TRANSPORT_ENVIRONMENTS`, after the URL rule, so the API, every owner command, `kb`, the purge job, `deploy preflight`, `vectapilot-db-provision`, `alembic` and evalrun's entry check inherit it before any engine exists. `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused for the database: asyncpg loads only `PGSSLROOTCERT` (or `~/.postgresql/root.crt`), never the default verify paths. Built 2026-12-18, **Redis**: redis-py 8.1.0 builds its TLS context with `ssl.create_default_context()` (`redis/asyncio/connection.py:1661`), which reads `SSLKEYLOGFILE` and, through `load_default_certs`, OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR` (a CA planted in either is trusted; measured with an in-memory handshake, pinned in `tests/test_tls_env.py`). Outside the plain environments `Settings._transport_errors` (the API's `create_app`, before any client: the limiter, the session idle window, `/readyz` and the cache store all use clients built there from `redis_url` and `cache_redis_url`) and `cache purge` refuse them and `OPENSSL_CONF` (`transport.redis_tls_env_problem`; `transport.DEFAULT_CONTEXT_ENV_VARS` is the one tuple `config.TLS_ENV_VARS` now is, and `transport.variables_set` the one helper for every such rule). `tests/test_environments.py` pins where Redis clients are built (`main.py`, `cache/config.py`, and the red-team limiter's two, whose URL comes from an app `create_app` built): a new call site fails it (zara's S3). The smoke opens no Redis. **Postgres**: `require_tls` also refuses `PGSSLCRL` (asyncpg loads its file with `load_verify_locations`, so its certificates become trusted CAs: a file holding another CA and a CRL that CA signed made verify-full accept that CA's certificate, measured), `PGSSLMINPROTOCOLVERSION` (replaces asyncpg's TLS 1.2 floor; OpenSSL 3.5.9's security level 2 still refuses TLS 1.0 and 1.1, measured and pinned), `PGSSLMAXPROTOCOLVERSION` (`TLSv1.2` switches TLS 1.3 off) and `OPENSSL_CONF`, after the key log, with fixed text naming the variables. **Both** (zara's S1, measured by her and again here): OpenSSL reads `OPENSSL_CONF` once, at process start, and its `system_default` section reaches every context: `MaxProtocol = TLSv1.2` gave both clients `maximum_version` 771 instead of -1 (pinned in a `python -I` subprocess); her `VerifyCAFile` attempt planted no CA, so today it is a version and cipher change. A deployed API's Settings also report the database's environment rules, so `create_app` names every problem at once; `require_tls` stays the one path for the commands. Not refused, checked: `PGSSLMODE` (asyncpg reads it only without an `ssl` argument, and our URL always passes `ssl=verify-full`), `PGSSLNEGOTIATION` (`direct` keeps verify-full), `PGSERVICE`/`PGSERVICEFILE` (read only with a `dsn`, which SQLAlchemy never passes and the query allowlist refuses), `PGSSLCERT`/`PGSSLKEY` (a client certificate, no change to server verification). Not measured [proposal]: `OPENSSL_MODULES` and `OPENSSL_ENGINES` (where OpenSSL loads providers and engines from) may deserve the same refusal; nothing here shows what they change. The runbook's §3 `unset` names all seven variables and stays as defence in depth |
@@ -580,6 +580,8 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N12 | The deploy smoke's TLS environment (zara's review of N8's follow-up, 2026-12-18) | PR 14 [proposal for shesha] | the smoke's client passes `trust_env=False` and never writes a key log, but on Linux (PR 14's runner) truststore loads OpenSSL's default CA paths (`truststore/_openssl.py:36-38`), which honour `SSL_CERT_FILE` and `SSL_CERT_DIR`, and OpenSSL applies `OPENSSL_CONF`. On non-local targets refuse those three: the risk is a faked green smoke |
 | N13 | `~/.postgresql/root.crl` (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-18** (diego, `m10/redis-local`; shesha asked to build it next): `db.require_tls` refuses the path's existence (never its contents; asyncpg's `Path.home()`) last, after the URL and the variables, and a deployed API's Settings report it (`transport.postgres_root_crl_problem`, `tests/test_root_crl.py`; with `HOME` unset both read the password database's home, zara's S1); zara's review applied; mutation: 18 of 18 killed (diego's 17, zara's Z1); PR 14 must never set `HOME` to a writable directory (runbook §17) | with `PGSSLCRL` unset asyncpg loads this file like `PGSSLCRL`, so its certificates become trusted CAs. Inert in the image (`useradd --no-create-home`, `Dockerfile:26`); on an owner's machine, outside local, test and ci, refuse when `PGSSLCRL` is unset and the file exists (cheap) |
 | N14 | L1: a local-host rule for Redis, like Postgres's N3 (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-18** (diego, `m10/redis-local`; shesha asked to build it next): `transport.redis_local_problem` in `Settings._transport_errors` and `cache purge`; the host read as redis-py reads it (`redis_host`, shared with `redis_server`) and compared exactly, no `inet_aton` spelling, trailing dot, whitespace or other loopback address, and no `host` in the query (`tests/test_redis_local.py`, also through Settings as pydantic writes the URL); `::1` dropped on zara's review (no repo URL uses it; the allowlist must equal the hosts the repo's own URLs use, scanned by glob); accepted risk: outside compose `redis` and `redis-cache` resolve through DNS (zara's N7); zara's review applied; mutation: 28 of 28 killed (diego's 24, zara's Z2-Z5) | in local, test and ci any Redis host is accepted, and `CacheCliSettings.environment` defaults to `"local"`, so `unset VECTAPILOT_ENVIRONMENT` with a real Valkey URL and `SSLKEYLOGFILE` skips both rules. Fix: `redis_local_problem` (`redis://` to 127.0.0.1, ::1, localhost, redis or redis-cache only) in Settings and `cache purge`. Not built in `m10/redis-tls`: the repo's own local URLs (compose, CI, Makefile, `.env.example`, the MCP tests) fit the allowlist, but the API's tests use about twenty other hosts (`redis://h`, `cache.example`, `valkey`, `10.0.0.5`, and `redis_server`'s normalisation cases such as `2130706433` and `%52EDIS`), so it needs its own reviewed change |
+| N15 | The purge role's blank-only rule back for the network key: `client_group IS NULL` in `purge_blanks_expired_text`'s WITH CHECK (R4's contract step; zara's N5 review, decided by shesha 2026-12-18) | after PR 17's rollback drill, once no rollback can reach a release older than 0019 (diego) | 0019 left the key free in the WITH CHECK so the previous release's purge keeps running during a rollback (R4: under the stricter check every expired row holding a key would refuse 0018's statement, rolling back the whole business's purge, deletes included). Once no rollback can reach a release older than 0019, a new migration adds `client_group IS NULL` to the WITH CHECK, restoring 0018's rule that the purge role can only blank, at no cost: this release's purge NULLs the key, and so will every later one. `tests/test_migration_0019.py`'s `test_r4s_stated_cost_the_role_may_write_a_key_beside_a_full_blank_and_nothing_else` turns red then and is replaced by the new migration's test. |
+| N16 | N5's stored round per row with promoted heads (§2 (b) of "N5 — m10/queue-grouping"; ledgered by shesha 2026-12-20 on zara's re-review) | after PR 17's staging re-measure, if the crossover with the 2 s bound comes too early (diego) [proposal for shesha] | the built fair read grows with a business's open rows (laptop numbers: the 2 s bound is reached between 172,800 and 259,200 open urgent rows, two to three days of an unworked flood at the session cap; past the reserve, around a million rows by zara's arithmetic, not measured, even the arrival fallback reaches it). A stored round read from an index measured 72 ms (one key) and 3 ms (a key per row) for page, marks and sizes at 259,200 rows, as a rolled-back prototype. Its five open questions, shesha's before it is built: (1) concurrent first items of one network tie at round 1 (an attacker's burst at a new key's first second counts several times in I2) unless the read demotes a non-head by an `EXISTS` head check or the insert serializes per key; (2) a raise keeps its round from another rank, and concurrency can invert two later items, so I5 holds only up to such swaps; (3) `group_position` becomes the round, not "k of n"; (4) S17's insert computes the round (an index on the key, a per-key max), 2 to 3 more indexes, and the purge NULLs the round with the key; (5) the resolved view's order. It also worsens S1: a later item keeps the round it arrived with |
 
 **Contradictions the sweep found, and how this plan resolves them (decided 2026-12-09 with the D-numbers named):**
 1. A paid gate or judge "in CI" vs ADR 0007 → R1 and D21: the CI gate is $0; paid runs stay
@@ -1944,11 +1946,384 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   per-business row counts on the restored node.
 - Two green full runs of the new CI layout, then any required-check change (none under D24 (a);
   shesha's settings).
+- N5's long-flood horizon re-measured on staging's managed Postgres (shesha 2026-12-20, zara's
+  re-review): the 2–3 days to the crossover are laptop numbers (PostgreSQL 18.6 in Docker on an
+  arm64 Mac). [proposal] here rather than M11, because staging is up for the drills anyway and
+  the number must be known before M11's first real traffic: a synthetic business planted at
+  86,400, 172,800 and 259,200 open urgent rows (one key and a key per row), page 1, Show all and
+  `status=resolved` read as served, median and max of 5, then uprooted before the purge. Owner
+  writes on staging, so shesha runs it (diego writes the script); if the crossover with the 2 s
+  bound comes before 172,800 rows, ledger N16 (the stored round) is the fix to decide.
 - Optional: the real-device VoiceOver pass on staging (ledger G4).
 - Staging paused or destroyed after the drills, its hand-offs and extractions purged first
   (R11).
 - The note (skeleton `docs/notes/m10-what-i-measured.md`, created by this PR), explain-backs,
   study PDF, quiz.
+
+## N5 — m10/queue-grouping (diego the API, sofia the UI; zara reviews)
+Drafted by maya, 2026-12-18, from the queue, the store, the limiter and 0009, 0017, 0018 at 62c2305.
+**Decided by shesha, 2026-12-18, each as recommended:** Q-N5-1 (a) the IPv4 address or IPv6 /48
+under the limiter's hourly key; Q-N5-2 (a) fair order, every row kept; Q-N5-3 (a) NULLed with the
+text at expiry by both purges; Q-N5-4 (a) no group action; Q-N5-5 (a) the burst line, 10 minutes
+and 10 items [proposal, unmeasured], and a flood procedure in the runbook; Q-N5-6 (b) built now,
+before PR 14, so 0019 is PR 17's expand-only rollback-drill migration. The R4 hazard (§2) was
+zara's to settle in review (below). Every number in §1–§4 is arithmetic over defaults, none
+measured (rule 3); the measured ones are in "Built". **Size:** M (API), then S–M (UI).
+**zara's review of the API (2026-12-18, no blockers) and shesha's decisions the same day, each as
+recommended:** S1 the fair-order trade-off accepted and stated (§3 I2; §4's Show all is a hard
+requirement); privacy (zara N10) accepted and stated in ADR 0019's amendment; R4 kept, the key
+free in the purge's `WITH CHECK`, its contract step ledgered as N15; S4 the session-cap lever
+kept in runbook §7.5 with its cost, shesha's call during an incident (E5 the separate global-stop
+proposal). S2, S3, S5, S6 and N1–N9 applied ("Built", follow-up).
+**zara's re-review of the cost redesign (2026-12-20, no blockers) and shesha's decisions the same
+day:** the bounded fair read with its arrival fallback **accepted** (§2 (a)); S1 an arrival walk
+stays arrival (a walk changes order at most once); S2 a deadline-aware budget only, no back-off,
+with a reserve for the arrival page and the counts, the claim restated as "never the reason for
+a 503 within the reserve"; the 2–3-day horizon of long floods accepted (laptop numbers; a
+re-measure on staging's managed Postgres in PR 17); the stored round (§2 (b)) ledgered as N16,
+the later fix if staging's crossover comes too early; N1–N6 applied ("Built", re-review).
+
+**1. The threat.**
+- **Who:** anyone who opens a business's widget, no account. A red-flag term is public and the
+  screen runs before every limit (G1): each planted message is an urgent `safety` hand-off, never
+  refused or slowed. Real traffic floods too: while H1 is a stub every health message is an urgent
+  `guard_error` (other businesses': rank 1), as are health `paid_calls_off`, `budget` (router on).
+- **How fast:** S17 keeps one unresolved hand-off per session, so rows ≤ sessions.
+  `session_limit_business_per_minute` (60) caps a business: 60 a minute, up to 120 across one
+  boundary of its fixed 60 s window, 3,600 an hour, 86,400 a day. `session_limit_client_per_minute`
+  (10) caps one client key (an IPv4 address or IPv6 /64) at 10 a minute per process
+  (`db_api_instances`, 1), up to twice that at the hourly key rotation. Six keys fill a business;
+  one /48 holds 65,536. Both defaults are [proposal, unmeasured], explicit when deployed (D18).
+- **The cost:** rows stay until resolved or expired (`handoff_retention_days`, 1–90); rank 0 is
+  oldest first and a page holds 50 (`PAGE_DEFAULT`), so a real urgent item behind 50 planted ones
+  is off page 1 within a minute at the cap (five minutes from one key). It stays counted and
+  announced, and is marked only among the 100 oldest (`AHEAD_MAX`).
+- **Not the cost:** the customer's safety path: an urgent or `safety` hand-off shows the guidance
+  and never invites waiting for a reply (D11); the harm is a real item found late. A full session
+  window also refuses real new sessions (429, S16's cached guidance): PR 9's side, not N5.
+
+**2. Options.** A key is written once, at insert, on the hand-off row (0009's FORCE RLS and
+`business_isolation` unchanged), with `business_id` inside its HMAC and in every statement.
+- **(A) A burst line from counts only:** no key, migration or purge change; each page also carries
+  `urgent_recent` (unresolved urgent items of the last 10 minutes [proposal]) in the same snapshot.
+  No privacy cost. Tells staff a flood is on; moves no item.
+- **(B) Per session:** exists (S17's `count`). Defends nothing: each planted item is a new session.
+- **(C) A keyed hash of the limiter's client** (IPv4 address, IPv6 /64). Defends one network; a
+  /48 is 65,536 keys, so it misses the ledger's own case.
+- **(D) As (C), IPv6 cut to /48** [recommended]. Defends a flood from one IPv4 address, /64 or /48
+  (a free tunnel-broker /48 included [to verify]); not one from about 50 or more addresses or /48s
+  (a botnet, rented proxies), where only (A) and the cap help. Folds real customers who share an
+  attacker's carrier-NAT IPv4 address or carrier /48 [to verify] into its group.
+- **(E) Time bursts by reason:** refused, it folds the real item in by definition. **(F) A message
+  fingerprint:** one rewording evades it, a real "chest pain" joins the planted group: no.
+- **The key, (C) or (D)** [proposal]: 16 hex of `ClientHasher`'s HMAC under the limiter's process
+  key (memory only, replaced hourly), domain-separated (`group` first), from `request.client` on
+  the widget routes after the guarded response; NULL for an unknown client or any failure. Never
+  sent, logged, traced, exported or in a metric. Once its key is gone (≤ 1 h, every restart) it
+  cannot be reversed or linked to new traffic, but it links one network's rows of that hour (open
+  question 4). A network gets a new group each hour and process: more groups, never fewer.
+- **Mechanism: fair order, every row kept** [recommended], not one collapsed row per group. Within
+  each rank (one rule for all [proposal]) order by `group_position` (the item's place among its
+  group's unresolved items by `created_at`, `id`; a NULL key is a group of one), then `created_at`,
+  `id`: every group's oldest item before any group's second. One key for all (an untrusted proxy,
+  PR 9's known limit) or none gives today's order; a collapsed row would then hide everything.
+- **The cost redesign (shesha 2026-12-19, after S6's stop rule; built by diego 2026-12-20).** A
+  position counts older rows, so the fair read grows with the business's unresolved rows; the
+  previous order reads a page by index. Three candidates were measured (numbers in "Built"):
+  - **(a) Exact positions, bounded, with a fallback [built].** One statement groups the rows once
+    for the page, its marks and its groups' sizes (narrow rows; item columns read by id for the
+    page's and the marks' rows only; the sizes materialized once), with JIT off for the page's
+    transaction (compiling the statement took 0.8 to 1.9 s at 259,200 rows). It runs in a
+    savepoint under `SET LOCAL statement_timeout` of half the route's bound (1 s of 2 s), never
+    past the route's deadline less a reserve (`FAIR_RESERVE_SECONDS`, 0.5 s [proposal]) for the
+    arrival page and the counts, never looser than the timeout already in force, and not at all
+    when that leaves less than the reserve (zara's re-review S2, N2); if Postgres cancels it, the
+    savepoint is rolled back and the same page and marks are read in arrival order (the order
+    before N5, from `handoffs_queue_arrival`, an index scan of the page's rows) in the same
+    transaction and snapshot, and the page says `order: "arrival"` (its items carry no position
+    or size). **An arrival walk stays arrival** (zara's re-review S1, shesha 2026-12-20): its
+    cursor (position 0) is read in arrival order without trying the fair read, so a walk changes
+    order at most once, from fair to arrival (pages alternating would restart the rank on every
+    page: zara's simulation saw 50 of 120 items, then nothing new). The counts follow either, as
+    before. Any other error is still the typed 503. Semantics unchanged; cost still grows with the
+    rows. **Accepted by shesha 2026-12-20** with zara's re-review.
+  - **(b) A stored round per row with promoted heads [measured prototype, proposed, not built:
+    decisions for shesha].** Each row stores, at insert, its round within its network; the page
+    is read in (rank, round, age) order from an index, and each network's current head (its
+    oldest unresolved item of the rank) is promoted to round 1 by a loose index scan over the
+    networks with a deeper item. Measured page, marks and sizes in one statement at 259,200
+    rows: 72 ms under one key (the one group's size count dominates) and 3 ms with a key per row.
+    **It worsens S1:** a later item keeps the round it arrived with, so after older group-mates
+    are resolved it still sorts behind other networks' items of lower rounds (exact: behind
+    their first items only); the head check keeps every network's head at round 1, so I2 holds
+    for heads. Open for shesha: (1) concurrent first items of one network tie at round 1 (an
+    attacker's burst at a new key's first second would count several times in I2) unless the
+    read demotes a non-head by an `EXISTS` head check or the insert serializes per key; (2) a
+    raise keeps its round from another rank, and concurrency can invert two later items, so I5
+    holds only up to such swaps; (3) `group_position` would become the round, not "k of n";
+    (4) S17's insert computes the round (an index on the key, a per-key max), 2 to 3 more
+    indexes, and the purge NULLs the round with the key; (5) the resolved view's order.
+    Ledgered as N16 (shesha 2026-12-20): the later fix if staging's crossover comes too early.
+  - **(c) The window fed in index order [measured, not taken].** On committed, vacuumed rows a
+    partial index on (business, key, rank, age) can feed the window without a sort, but the
+    planner picks it only with `enable_sort` off (453 against 662 ms median at 259,200 rows
+    under one key, the window's input unresolved rows only); still linear, no help for views
+    with resolved items, so the index was dropped from 0019.
+- **Migration 0019** ((C), (D)): nullable `handoffs.client_group` with a 16-hex CHECK; INSERT for
+  the app role, never UPDATE (S17's raise keeps the first key); no index on the key (the draft's
+  partial index served one count by 0.6 ms: zara N2, measured; the cost redesign's served no
+  plan, measured) and, since the cost redesign, one index for the arrival order's fallback
+  (`handoffs_queue_arrival`, below). **Purge** (Q-N5-3 (a)): `staff
+  purge-handoffs` and the scheduled purge NULL it with the text at expiry, so 0019 grants
+  `vectapilot_purge` UPDATE on it and alters 0018's blank policy: USING expired and holding text
+  or a key; WITH CHECK kept as 0018's (the four columns NULL, the key free); `rowcount` counts it
+  as text. **R4, decided by shesha 2026-12-18 on zara's review:** the key stays free in the WITH
+  CHECK, so the previous release's purge still runs after a rollback (it blanks the text and
+  leaves the key, which this release's purge NULLs; no app path reads an expired row). The cost,
+  pinned by a test: the purge role may write a 16-hex key into an expired row it blanks. The
+  contract step (`client_group IS NULL` in the WITH CHECK, by a new migration once no rollback
+  can reach a release older than 0019) is ledger N15.
+
+**3. Invariants** (each pinned in §6).
+- **I1 Never hides, drops or delays.** Screen, limits, guidance, widget response and `queued`
+  unchanged; the key comes after the guarded response and a failure stores NULL, never refusing
+  the store. No filter hides a member; every member is its own row on some page.
+- **I2 A real item from another key stays on page 1.** On a page served in the fair order
+  (`order: "fair"`), for an unresolved urgent item r whose key no older unresolved urgent item
+  shares, r's place in rank 0 is 1 + the number of distinct keys among older unresolved urgent
+  items (a NULL key counted per item). So r is on page 1 while fewer
+  than 50 keys are ahead, however many items each holds (**a network counts once per hour in
+  which it created rows that are still open**: S17's raise keeps a row's `created_at`, so rows
+  prepared over many hours and raised together count once per hour each, zara S3). With 50 or
+  more it is not, and only (A), the counts and the cap help: stated, not hidden. An r that shares
+  an attacker's key is placed as the attacker's items are. **On a page served in arrival order**
+  (`order: "arrival"`, the fair read past its budget: cost redesign) r's place is 1 + the number
+  of older unresolved urgent items, as before N5, and the page says so. **The trade-off, accepted by shesha
+  2026-12-18 (zara S1):** a network's second item sorts behind every newer network's first. Two
+  items from one clinic Wi-Fi at 09:00 and 09:05, then 60 other networks one item each from 09:10:
+  the 09:05 item is 62nd (page 2; today 2nd). The 09:00 item stays on page 1 with `group_size` 2,
+  so §4's "n − 1 more" and Show all are what reach the second one (pinned on both sides).
+- **I3 Counts exact:** `URGENT_OPEN`, `UNSCREENED_OPEN` unchanged, same snapshot; new numbers
+  (`urgent_groups`, `urgent_recent`) sit beside them, never instead.
+- **I4 Marks follow the order,** still exactly the rows counted (up to `AHEAD_MAX`): a new group's
+  first item is marked while fewer than 100 groups are ahead (today: items); on an arrival page
+  the marks are in arrival order, as before N5. **I5** A
+  degenerate key (one for all, or none) gives today's order.
+- **I6 One business:** the new statements join the canary's `OWNER_CONNECTION_PATHS`; `group_of`
+  with another business's or an expired id is the one 404.
+- **I7 Nothing in M3's window, no package:** no `models.toml`, `PROMPT_VERSION`, gateway or
+  `/v1/answer` change; `hmac`, a SQL window function, the dashboard's own code; 0019 expand-only.
+
+**4. The UI (sofia) [proposal].** Items gain `group_position` and `group_size` (never the key), the
+queue a filter `?group_of=<id>` (that item's group; same cursor rules, counts and marks); the
+cursor becomes `v3.<rank>.<position>.<micros>.<id>` and v2 joins the retired forms (the 422).
+- A group's first item: today's row plus "n − 1 more from the same network" and **Show all n**
+  (the members, in place); a later member: "Same network as an earlier hand-off (k of n)". Fixed
+  words and numbers only, inside S18's alphabet. **"n − 1 more" and Show all on a group's first
+  item are a HARD requirement of sofia's UI PR** (S1, decided 2026-12-18): during a flood they are
+  what reaches a network's later items, which sort behind every newer network's first.
+- **Paging after a resolve** (zara N1): a resolve of an older group-mate moves the later ones one
+  place earlier, so a walk can skip one; a fresh walk from page 1 shows it. "Load more" restarts
+  from page 1 after a resolve or a count drop, and appending dedupes by id (`controller.ts`
+  appends without deduping today).
+- The counts line adds "from Z networks" when Z < Y; while `urgent_recent` ≥ 10 [proposal], a
+  fixed line: "Many urgent hand-offs in the last 10 minutes. Each is still listed and counted."
+- **An order change** (zara's re-review N6): when a page's `order` differs from the previous
+  page's or poll's (`fair` to `arrival` or back), the UI shows a fixed banner saying the queue
+  is in arrival order (or fair again) and **re-baselines the marks**: the items it now marks are
+  the baseline, never announced as new, since only the order changed, not the items.
+- **Claim and resolve stay per item** (own `seen_count` and label): safe. No group action: a bulk
+  resolve closes items nobody read, a folded real one included; a bulk claim parks it.
+
+**5. Decisions for shesha** (recommendation first).
+- **Q-N5-1 Key.** (a) (D): IPv4 or IPv6 /48 under the limiter's hourly key; (b) (C): the
+  limiter's /64; (c) none, (A) only. (a) catches a one-/48 flood but folds carrier-NAT
+  neighbours; (b) folds fewer, misses /48; (c) stores and reorders nothing.
+- **Q-N5-2 Mechanism.** (a) fair order, every row kept; (b) one collapsed row per group. (a) is
+  never worse than today when the key degenerates; (b) is shorter but hides a folded real item.
+- **Q-N5-3 The key's life.** (a) NULLed with the text at expiry by both purges; (b) also at
+  resolve; (c) never. (a) matches E3b but needs 0019's policy and its R4 note; (b) is shortest
+  but gives the app role an UPDATE; (c) is the smallest migration, unlinkable only by key loss.
+- **Q-N5-4 Group actions.** (a) none; (b) bulk claim; (c) bulk resolve as `not_needed`. (a) costs
+  two clicks per planted item; (b) and (c) can park or close an emergency nobody read.
+- **Q-N5-5 The burst line (A) as well.** (a) yes, 10 minutes and 10 items [proposal] and a flood
+  procedure in the runbook; (b) no. (a) is the only signal against a distributed flood.
+- **Q-N5-6 When.** (a) after PR 14, before M11's first real traffic; (b) before PR 14, so 0019 is
+  PR 17's expand-only rollback-drill migration. (a) keeps PR 14 first; (b) drills a real change.
+
+**6. How we will know it worked** (measured numbers in the PR with commit and seed only).
+- **Order:** `group_position` in Python equals the SQL (as `queue_rank` and `RANK_SQL`); one key
+  for all, and none, give today's order item for item on the same seed (I5).
+- **I2, both sides:** 1,000 urgent items under one key, then r under another: r is 2nd; 49 keys
+  ahead: 50th, page 1; 50 keys: 51st, page 2. r under the flood's key: its place among them.
+- **I1, I3, I4:** a red-flag message over every window still hands off urgent with guidance and a
+  key; a hasher that raises stores NULL, `queued` true; every filter lists every unresolved urgent
+  and unscreened member; counts and marks equal today's on the seed; a v2 cursor is the 422.
+- **Key and 0019:** the key in no response model, log line, span, export row or metric (a sweep),
+  unequal to the limiter's for one address, /48 and IPv4-mapped cases; the CHECK; the app role's
+  UPDATE refused (42501); NULLed at expiry, never before; R4 per Q-N5-3; downgrade rolled back.
+- **Cost:** one page read, local stack, 20,000 unresolved urgent rows under one key and 5,000
+  under 5,000 keys, timed in the PR; over 2 s (`handoff_store_timeout_seconds`), redesign first.
+  **Since the cost redesign (shesha 2026-12-19):** at 86,400, 172,800 and 259,200 open urgent
+  rows, one key and a key per row, base and branch, median and max of 5: page 1, its marks,
+  `?group_of=` and `status=resolved` stay well under the 2 s bound, target a max of 1 s; the
+  grouping is never the reason for a 503 **within the reserve** (the fair read's budget, its
+  reserve for the arrival page and the counts, and the arrival fallback, each pinned by tests, a
+  real cancel on Postgres included; zara's re-review S2); where the target is not met, the
+  highest volume where it holds is stated with its numbers.
+- **UI:** `test_web_fixtures.py` checks the order and fields; vitest for the rows, Show all, the
+  burst line and their alphabet; `marks.test.ts`: a new group's first item during a 1,000-item
+  burst is announced and on page 1; `web e2e` with axe on an open group. Then zara's review
+  (I1–I6, the key, 0019's policy) and an ADR 0019 amendment once decided (rule 6).
+
+**Built (the API, diego, 2026-12-18, `m10/queue-grouping`; rebased on `main` at 34cbfcd with
+zara's review applied the same day).**
+- **Key:** `ClientHasher.network_key` (`guards/clients.py`; a name nothing else uses, so the
+  sweep catches every call form, zara S5): HMAC-SHA256 under the limiter's hourly key of
+  `group\n<business>\n<network>`, 16 hex characters, the network an IPv4 address (IPv4-mapped
+  folded) or an IPv6 /48 (IPv4-translated, IPv4-compatible, NAT64 and Teredo forms fold more,
+  pinned: zara N8). `widget/messages.py` stores it on a turn's or a press's hand-off only; any
+  failure (a raise, a wrong value, no IP peer) stores NULL and logs the class name only (I1).
+  The upsert of a press never names the column, so a row keeps its first key.
+- **Migration 0019** (expand-only, head): `handoffs.client_group` (text, CHECK 16 lowercase
+  hex), INSERT to `vectapilot_app` (no UPDATE: 42501), UPDATE to `vectapilot_purge`, 0018's purge
+  policy's USING widened (R4 below); no index on the key (zara N2: the draft's partial index
+  served only `URGENT_BURST` under one key, 8.4 against 9.0 ms, and page 1 not at all, 93 against
+  94 ms, at 20,000 rows); since the cost redesign, one index for the arrival order (below). The downgrade restores 0018's policy text exactly. `deploy/schema.py` knows 0019.
+- **R4 (kept by shesha 2026-12-18):** 0019 keeps 0018's `WITH CHECK` (text blank, the key free).
+  The previous release's purge still runs against 0019 (it blanks the text and leaves the key;
+  the next new purge NULLs it); the cost, pinned in `tests/test_migration_0019.py`: the purge
+  role can write a 16-hex key into an expired row it blanks (never text: 42501; never a non-key:
+  23514; never a live row; never read the key). The contract step is ledger N15.
+- **Order:** `QUEUE` groups every unresolved row (and the resolved ones the filter asks for) by
+  (key, rank) before any filter; `ORDER BY queue_rank, group_position, created_at, id` with the
+  keyset on the same tuple; `queue_order` in Python is the same rule (the SQL equals it on seeds
+  0–5 under every filter; one key for all, and none, give the previous order; I2's 2nd, 50th on
+  page 1 and 51st on page 2; S1's trade-off, the clinic's 09:05 item 62nd, on both sides).
+  Cursor v3 (`v3.<rank>.<position>.<micros>.<id>`); v1 and v2 are the existing 422.
+- **Response:** items carry `group_position` and `group_size` (NULL when resolved), never the
+  key; `urgent_groups` and `urgent_recent` (items that became urgent, `coalesce(raised_at,
+  created_at)`, in the last 10 minutes [proposal]: zara S3, a row created 2 h ago and raised now
+  counts) beside `urgent_open`; `?group_of=<id>` lists that hand-off's group by one uncorrelated
+  scalar subquery for the anchor's (key, rank) (zara S2: the first commit's correlated `EXISTS`
+  took 2,765 ms at 5,000 rows under one key and 31,778 ms at 20,000 for the one statement; the
+  subquery 18 and 56 ms; the whole group page 124 ms median, 299 ms max, at 20,000 rows under one
+  key and 33 ms at 5,000 under 5,000 keys). Another business's, an expired or an unknown id is
+  the one 404 (`handoff_not_found`). No group actions (Q-N5-4 (a)).
+- **Purges:** both blank the key with the text at expiry (`staff/purge.py`; the owner's
+  `purge-handoffs` and the scheduled one); `rowcount` counts a key as held text.
+- **Never the key, by name and by value:** `tests/staff/test_group_sweep.py` (the key's names in
+  five modules only; not in the OpenAPI document, records, export statements or a scripted
+  response); the successful red-flag request from a real IP peer logs and traces neither the key
+  nor the peer's address (`tests/widget/test_group_key.py`, every record and the trace sink), and
+  the log canary runs every widget route once from an IP peer with a hasher that keeps its keys
+  (zara S5).
+- **Canary** (zara N7): both businesses' bait hand-offs share one key and each has one more
+  member under it; without the queue's business clause the group's anchor lookup raises (more
+  than one row), and a per-business key keeps `urgent_groups`' red proof (own 2, leaked 3).
+- **Cost** (zara S6; local stack, PostgreSQL 18.6 in Docker on an arm64 Mac, this tree on
+  `main` 34cbfcd; medians of 5 runs in ms, a tenth of the rows resolved; the base is 62c2305's
+  statements on the same rows, so the difference is N5's):
+
+  | Urgent rows | Keys | Page 1 (base) | Marks (base) | Show all | `status=resolved` (base) |
+  |---|---|---|---|---|---|
+  | 86,400 | one | 394 (77) | 93 (22) | 493 | 413 (90) |
+  | 86,400 | one per row | 601 (101) | 143 (23) | 494 | 582 (114) |
+  | 172,800 | one | 766 (106) | 189 (31) | 799 | 1,032 (187) |
+  | 172,800 | one per row | 1,198 (119) | 258 (40) | 906 | 1,058 (142) |
+  | 259,200 | one | 1,406 (240) | 355 (67) | 1,491 | 1,570 (242) |
+  | 259,200 | one per row | 2,135 (684) | 832 (126) | 3,719 | 1,970 (219) |
+
+  Maxes over the 2 s bound, all at 259,200 rows: Show all 2,430 (one key); page 1 3,192, Show
+  all 4,456 and `status=resolved` 3,009 (one per row). **The crossover with the 2 s bound
+  (`handoff_store_timeout_seconds`, a 503 past it) lies between 172,800 and 259,200 open rows**,
+  two to three days of an unworked flood at the session cap (runbook §7.5, Known limits). Under
+  that bound up to 172,800 rows, at about 5 to 10 times the previous order's cost. **This
+  triggered S6's stop rule: reported to shesha before any design change; none made.**
+- **The cost redesign (shesha 2026-12-19; diego 2026-12-20; §2's (a) built, (b) proposed, (c)
+  not taken).** `QUEUE` is one statement (the rows grouped once for the page, its marks and its
+  sizes; `AHEAD_MARKS` folded in), JIT off for the page's transaction (`NO_JIT`), run under a
+  savepoint's `statement_timeout` of `FAIR_BUDGET_SHARE` (0.5) of the route's bound; on 57014 the
+  savepoint is rolled back and `ARRIVAL_QUEUE` and `ARRIVAL_MARKS` read the same page and marks
+  in the order before N5, in the same transaction and snapshot; `order` (`fair` or `arrival`) on
+  every page; an arrival page's items carry no position or size and its cursor position 0 (an
+  arrival cursor stays arrival since zara's re-review S1; a fair cursor read in arrival order
+  restarts its rank: repeats, never a skip). Migration 0019 gains
+  `handoffs_queue_arrival` (the fallback's index scan, `EXPLAIN (ANALYZE, BUFFERS)`: 0.1 to 0.3
+  ms for the page at 259,200 rows) and `COLLATE "C"` on the key; the draft's partial index on the
+  key was read by no plan and is not created. Measured on the same machine (PostgreSQL 18.6 in
+  Docker, arm64 Mac, macOS 15.6, this tree on `main` 34cbfcd), rows planted uncommitted as S6's,
+  a tenth resolved, median / max of 5 in ms for the whole route's reads, as served (1 s budget):
+
+  | Open urgent rows | Keys | Page 1 (base) | Show all | `status=resolved` (base) | Arrival page 1 |
+  |---|---|---|---|---|---|
+  | 86,400 | one | 268 / 298 (93 / 96) | 271 / 280 | 366 / 463 (91 / 119) | 83 / 89 |
+  | 86,400 | one per row | 230 / 271 (81 / 81) | 227 / 228 | 241 / 248 (85 / 89) | 72 / 73 |
+  | 172,800 | one | 551 / 605 (106 / 107) | 555 / 564 | 520 / 535 (110 / 115) | 128 / 130 |
+  | 172,800 | one per row | 444 / 474 (109 / 117) | 431 / 457 | 480 / 507 (113 / 121) | 135 / 138 |
+  | 259,200 | one | 779 / 912 (149 / 153) | 871 / 1,020 | 800 / 859 (219 / 233) | 194 / 216 |
+  | 259,200 | one per row | 654 / 666 (214 / 216) | 667 / 673 | 697 / 775 (190 / 320) | 192 / 196 |
+
+  The marks are inside page 1's read (the base's page 1 includes its own marks statement). Every
+  read above was served fair. Without a budget (the fair statement alone, unbounded) the maxes
+  were 987 (page 1), 1,096 (Show all) and 843 ms at 259,200 under one key. Committed and
+  vacuumed rows at 259,200, as served: one key 965 / 1,156, 808 / 971, 771 / 793; a key per row
+  732 / 786, 633 / 648, 690 / 788 (base page 1 147 / 169 and 214 / 277). **Target (max ≤ 1 s)
+  met up to 172,800 open rows in both layouts (largest max 749 ms); not at 259,200 under one key
+  (Show all 1,020 and committed page 1 1,156 ms); every read well under the 2 s bound, and none
+  a 503 from the grouping.** What it took: JIT (0.8 to 1.9 s of compiling per fair statement at
+  259,200 rows), the marks and the sizes in the page's one pass, and the sizes materialized
+  (inlined, Postgres re-ran their aggregate once per page row: `?group_of=` 3,960 against 527 ms
+  for the statement at 172,800 rows under one key). Measured and not taken: `work_mem` 64 MB (no
+  change), two statements instead of one (slower), the window fed in index order with
+  `enable_sort` off (§2's (c)). §2's (b), a stored round per row with promoted heads, measured as
+  a rolled-back prototype at 259,200 rows: page, marks and sizes in 72 ms under one key and 3 ms
+  with a key per row; its open decisions are §2's (b) (1)–(5).
+- **Mutation pass:** 37 mutants, each one exact replacement, all killed: the ordering SQL and
+  rule 16, `group_of` 3 more (S2: a resolved anchor, the anchor itself, NULL keys), the burst
+  window 1 (S3: by creation only), the key derivation and I1 8, the key logged or the peer logged
+  on success and a new module calling the hasher 3 (S5), the purge policy and grants 6.
+  **Since the cost redesign: 60 mutants, all killed** (each one exact replacement; 37 run
+  against Postgres, 29 without, 6 both). Its new ones cover the budget (none, in seconds,
+  rounded up, a 0 ms budget that would mean no timeout, the savepoint released instead of rolled
+  back, the whole bound), JIT left on, a cancel taken as the 503 and another error taken as a
+  cancel, the fallback flagged fair, the arrival page without its filters, the cursors across
+  orders, the folded marks (over every row, in arrival order, capped at the page size) and the
+  sizes (resolved rows, ranks, a key-less item), and the arrival index's rank expression. Two
+  survived at first and each now has a test: the fair marks chosen in arrival order (the I2
+  test now checks that the real item is marked behind 147 to 1,000 older ones) and the route's
+  budget hard-coded (the route test now runs three bounds).
+- **zara's re-review applied (2026-12-20, no blockers; shesha's decisions the same day).**
+  S1: an arrival cursor (position 0) is read in arrival order without the fair read
+  (`_page`), so a walk changes order at most once; a walk whose budget alternates 1 s, 0, 1 s,
+  … ends and lists every unresolved row within ⌈n / limit⌉ + 1 pages (Postgres). S2:
+  `fair_budget` = min(the share, the route's deadline less `FAIR_RESERVE_SECONDS`), 0 (no fair
+  statement, no savepoint) when that is under the reserve; the route passes its
+  `asyncio.timeout` scope's `when()`; the reserve is 0.5 s [proposal]: the arrival page, its
+  marks and the three counts took at most 329 ms together at 259,200 open rows (the cost
+  redesign's runs), so it leaves about half again, and with the default 2 s bound the fair read
+  keeps its 1 s; a bound of 1 s or less never reads fair. Pinned with a fake clock (unit) and
+  through the route. N1: `QueuePage.order` has no default. N2: `BUDGET` sets the smaller of the
+  budget and the `statement_timeout` in force (0 is none), read from `pg_settings` in the same
+  statement; a transaction's 300 ms beats a 5 s budget on Postgres. N3: one warning,
+  `staff_queue_fair_fallback`, no field, once per request that fell back and never for an
+  arrival walk's next pages; the log canary runs it with the canary in the request and finds
+  none; runbook §7.5's trigger. N4: the real-cancel test runs in
+  `business_transaction(snapshot=True)` as the app role; an urgent hand-off committed by a
+  second connection while the stand-in fair read sleeps is in none of the arrival page, its
+  marks and the three counts. N5: 0019 sets `lock_timeout` to 2 s [proposal] for its own steps
+  and back to the default after (all migrations run in one transaction), and its notes and
+  runbook §4.5 say ACCESS EXCLUSIVE is held through the index build and "never migrate while the
+  scheduled purge runs". N6: §4's order-change note for sofia. **Mutation pass: 71 mutants, all
+  killed** (39 against Postgres, 39 without, 7 both); the 11 new ones: an arrival cursor trying
+  the fair read (S1), no reserve, a budget under the reserve still read, the deadline ignored at
+  each of its three steps and by the route (S2), `greatest` for `least` (N2), the warning
+  missing or logged on an arrival walk's next page (N3), the migration's lock wait unbounded
+  (N5).
+- **Dashboard:** only the `v3` cursor pattern, `QUEUE_CURSOR_MAX = 66` and the fixtures'
+  fields. sofia's UI PR builds the rows, Show all (a hard requirement), the counts and burst
+  lines, the restart of "Load more" after a resolve or a count drop with appends deduped by id
+  (zara N1), and their tests.
 
 ## Human-only (shesha), never an agent
 - Creating cloud accounts, teams, projects, billing, budgets and alerts; buying a domain; DNS;

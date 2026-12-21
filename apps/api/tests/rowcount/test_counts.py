@@ -256,12 +256,14 @@ async def test_without_a_handoffs_table_the_expired_row_is_not_counted() -> None
 
 
 def test_the_expired_text_filter_is_the_owners_purges_own() -> None:
-    # "Still holding text" means what the hand-off purge blanks (staff.purge, migration 0018).
+    # "Still holding text" means what the hand-off purge blanks (staff.purge, migrations 0018 and
+    # 0019): since ledger N5 the network key counts as text (a restore's re-blank NULLs it too).
     assert staff_purge.PURGE_HANDOFFS.text.endswith(f" AND {HOLDS_TEXT}")
     assert counts.EXPIRED_TEXT_COUNT.text == (
         "SELECT count(*) FROM handoffs WHERE business_id = :business_id"
         " AND expires_at < CAST(:as_of AS timestamptz)"
-        " AND (message_masked IS NOT NULL OR guidance_shown IS NOT NULL OR reply IS NOT NULL)"
+        " AND (message_masked IS NOT NULL OR guidance_shown IS NOT NULL OR reply IS NOT NULL"
+        " OR client_group IS NOT NULL)"
     )
     assert EXPIRED_TEXT not in counts.PLAIN_NAME.pattern  # never a table name
     assert counts.PLAIN_NAME.fullmatch(EXPIRED_TEXT) is None

@@ -30,9 +30,10 @@ column grants under RLS (`insert_session`, `revoke_session`).
 **Migration 0009's bait (M8 PR 2)**, shared the same way: both businesses hold the same widget
 session id (`BAIT_WIDGET_SESSION_ID`, each under its own real token, `Purpose.WIDGET`), the same
 hand-off id on it (`BAIT_HANDOFF_ID`, its masked message, guidance line and reply the business's
-canary), and the same turn trace id (`BAIT_TRACE_ID`) with a rating. A hand-off read that lost its
-business clause reads both businesses' rows on the owner's connection (and raises), and a route
-that read across would show the other canary.
+canary, and since M10 N5 the same network key, `BAIT_NETWORK_KEY`), and the same turn trace id
+(`BAIT_TRACE_ID`) with a rating. A hand-off read that lost its business clause reads both
+businesses' rows on the owner's connection (and raises), and a route that read across would show
+the other canary.
 
 **M8 PR 3a** reads the widget bait session's actions through its S4 `customer_ref`
 (`owner_session_params`' `widget_customer_ref`, the same in both businesses): the leakage suite
@@ -74,6 +75,10 @@ BAIT_WIDGET_SESSION_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-widget-s
 BAIT_HANDOFF_ID: Final = uuid5(NAMESPACE_URL, "vectapilot-canary-handoff")
 BAIT_TRACE_ID: Final = "ca7a0000ca7a0000ca7a0000ca7a0000"
 """Migration 0009's shared bait (module docstring): a W3C trace id's form (32 lowercase hex)."""
+BAIT_NETWORK_KEY: Final = "ca7a0000ca7a0000"
+"""M10 N5 (zara N7): the bait hand-off's network key (migration 0019's form, 16 lowercase hex),
+the same in both businesses, so a group read that lost its business clause joins on the key and
+not only on the shared id."""
 LIVE_HOURS: Final = 2
 """The app-planted sessions' lifetime: far beyond any test, inside the 24-hour CHECK."""
 
@@ -152,9 +157,9 @@ OWNER_SESSION_PLANT: Final = (
     text(
         "INSERT INTO handoffs (business_id, id, session_id, trace_id, origin, reason, priority,"
         " channel, ui_language, guidance_shown, message_masked, reply, replied_at,"
-        " retention_days) VALUES (:b, :handoff_id, :widget_session_id, :trace_id, 'turn',"
-        " 'safety', 'urgent', 'web', 'en', ARRAY[CAST(:canary AS text)], :canary, :canary, now(),"
-        " 30)"
+        " retention_days, client_group) VALUES (:b, :handoff_id, :widget_session_id, :trace_id,"
+        " 'turn', 'safety', 'urgent', 'web', 'en', ARRAY[CAST(:canary AS text)], :canary, :canary,"
+        " now(), 30, :network_key)"
     ),
     text(
         "INSERT INTO widget_turns (business_id, session_id, trace_id, kind, reason, priority,"
@@ -201,6 +206,7 @@ def owner_session_params(business_id: str) -> dict[str, Any]:
         "widget_sha256": bait_sha256(business_id, Purpose.WIDGET),
         "handoff_id": BAIT_HANDOFF_ID,
         "trace_id": BAIT_TRACE_ID,
+        "network_key": BAIT_NETWORK_KEY,
         "widget_customer_ref": customer_ref_for(BAIT_WIDGET_SESSION_ID),
     }
 

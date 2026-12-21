@@ -33,6 +33,26 @@ any other IPv6 address as its /64 network (one subscriber usually holds a whole 
 windows would be free to evade [proposal]); anything else (no client, a unix socket, the test
 client's `testclient`) as `UNKNOWN_CLIENT`, one shared window per business.
 
+**The queue's network key** (ledger N5, Q-N5-1 (a), decided by shesha 2026-12-18): a hand-off
+row's `client_group` (migration 0019), which `staff.handoffs` groups the urgent queue by so a
+flood from one network cannot bury another network's item. `ClientHasher.network_key(business_id,
+host)`: the first 16 hex characters of HMAC-SHA256 under **the same hourly key**, over
+`GROUP_DOMAIN` LF `business_id` LF the network (`group_network`): an IPv4 address as written, an
+IPv4-mapped IPv6 address as its IPv4 address, any other IPv6 address as its **/48**
+(`IPV6_GROUP_PREFIX`: one site's allocation, so a flood from one /48's 65,536 /64s is one group),
+and **no key at all** (None, stored as NULL, a group of one) for anything else, never a shared
+"unknown" group. Some IPv6 forms carry an IPv4 address in their low bits and so fold more than
+one client into one /48 (zara N8): IPv4-translated `::ffff:0:a.b.c.d` and IPv4-compatible
+`::a.b.c.d` (both `::/48`), NAT64's `64:ff9b::/96` (`64:ff9b::/48`: every IPv4 client of the
+gateway) and Teredo `2001:0::/32` (by the server address's high 16 bits). More grouping, never
+less: such clients only move each other later in the queue, never a flood earlier. The domain
+comes first, so a key never equals the limiter's hash of the same address (an address never
+holds LF, so no business id can make the two messages equal). It
+inherits the window hash's properties: never an address, unlinkable once the key is replaced
+(at most an hour, and every restart: a network gets a new group each hour and process, so more
+groups, never fewer), and the business inside. Never sent, logged, traced, exported or counted
+in a metric (`tests/staff/test_group_sweep.py`).
+
 Standard library only: `hmac`, `hashlib`, `secrets`, `ipaddress`.
 """
 
@@ -59,6 +79,30 @@ UNKNOWN_CLIENT: Final = "unknown"
 ClientHash = NewType("ClientHash", str)
 """`ClientHasher.hash`'s output: 16 lowercase hex characters."""
 CLIENT_HASH_PATTERN: Final = re.compile(rf"[0-9a-f]{{{CLIENT_HASH_HEX}}}")
+
+GROUP_DOMAIN: Final = "group"
+"""The first line of a network key's HMAC message (module docstring): never the limiter's."""
+IPV6_GROUP_PREFIX: Final = 48
+"""An IPv6 network key's prefix (Q-N5-1 (a)): one /48, not the limiter's /64."""
+ClientGroup = NewType("ClientGroup", str)
+"""`ClientHasher.network_key`'s output: 16 lowercase hex characters (migration 0019's CHECK)."""
+CLIENT_GROUP_PATTERN: Final = re.compile(rf"[0-9a-f]{{{CLIENT_HASH_HEX}}}")
+
+
+def group_network(host: str | None) -> str | None:
+    """The network a queue key names (module docstring): an IPv4 address, an IPv4-mapped IPv6
+    address as its IPv4 address, any other IPv6 address as its /48; None for anything else."""
+    if host is None:
+        return None
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        return None
+    if isinstance(address, ipaddress.IPv6Address):
+        if address.ipv4_mapped is not None:
+            return str(address.ipv4_mapped)
+        return str(ipaddress.IPv6Network((address, IPV6_GROUP_PREFIX), strict=False))
+    return str(address)
 
 
 def normalize_address(host: str | None) -> str:
@@ -121,6 +165,17 @@ class ClientHasher:
     def of(self, request: Request, business_id: str) -> ClientHash:
         """The hash of `request`'s client in `business_id` (`client_address`)."""
         return self.hash(business_id, client_address(request))
+
+    def network_key(self, business_id: str, host: str | None) -> ClientGroup | None:
+        """The queue's network key of `host` in `business_id` (module docstring): 16 hex
+        characters of HMAC-SHA256(key, `GROUP_DOMAIN` LF `business_id` LF network) under the
+        current hourly key, or None when `host` is no IP address."""
+        network = group_network(host)
+        if network is None:
+            return None
+        message = f"{GROUP_DOMAIN}\n{business_id}\n{network}".encode()
+        digest = hmac.new(self._current_key(), message, hashlib.sha256).hexdigest()
+        return ClientGroup(digest[:CLIENT_HASH_HEX])
 
 
 def get_client_hasher(request: Request) -> ClientHasher:

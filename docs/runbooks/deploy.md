@@ -71,7 +71,7 @@ quote, and is labelled as one.
 | **staging / production** | the two deployed environments (`DEPLOYED_ENVIRONMENTS`). Only staging is created in M10 |
 | **owner URL** | `VECTAPILOT_MIGRATION_DATABASE_URL`, the `vectapilot` owner role. It lives only in the release task and in shesha's terminal, never in the API (R5) |
 | **app URL** | `VECTAPILOT_DATABASE_URL`, the `vectapilot_app` role the API uses, always under row-level security |
-| **purge URL** | `VECTAPILOT_PURGE_DATABASE_URL`, the narrow `vectapilot_purge` role of the scheduled purge (migrations 0017, 0018) |
+| **purge URL** | `VECTAPILOT_PURGE_DATABASE_URL`, the narrow `vectapilot_purge` role of the scheduled purge (migrations 0017, 0018, 0019) |
 | **marker** | the database comment `vectapilot.deployment=<environment>`, written by provisioning. Every CLI, the API and `alembic` refuse a database marked for another environment (PR 5) |
 | **release task** | the job that runs before traffic moves: preflight, migrations, provisioning (PR 14) |
 | **preflight** | `python -m vectapilot_api.deploy preflight`, the owner's read-only check of a target database (PR 7) |
@@ -322,10 +322,25 @@ measurement on one platform, and is labelled so.
   NOBYPASSRLS owner sees no rows without a business set, so a plain `UPDATE` changes nothing and
   says nothing (migration 0005's notes; `tests/test_migrations.py`).
 - **Locks (ledger A13).** 0004 builds a unique index and 0005 rewrites `chunks` under an
-  exclusive lock. Both notes say "fine at pilot size; revisit for a live deployment". A fresh
-  staging database has no rows to lock, so M10 changes nothing. Before M11's real data: review
-  each new migration for a table rewrite or an index build, and decide then how long a write
-  block is acceptable [proposal: an M11 decision].
+  exclusive lock. Both notes say "fine at pilot size; revisit for a live deployment". 0019 (ledger
+  N5) adds a nullable column (no rewrite) whose CHECK Postgres verifies over every existing row
+  (a scan) under `handoffs`' ACCESS EXCLUSIVE lock, then builds one index for the queue's
+  arrival-order fallback (`handoffs_queue_arrival`, N5's cost redesign; not `CONCURRENTLY`).
+  **That lock is held until the migration commits, through the index build, so reads block too**
+  (zara's re-review N5): the staff queue, the widget's polls and every hand-off store wait for
+  the whole migration, and a hand-off stored past `handoff_store_timeout_seconds` (2 s) is
+  `queued: false` with no row (the customer still sees the guidance; zara N4). 0019 waits at
+  most 2 s for that lock (`SET LOCAL lock_timeout`, [proposal]) and fails instead, rolling the
+  whole run back (all steps are one transaction): run it again when the table is quiet, rather
+  than queue every reader behind a long one. A fresh staging database has no rows to lock, so
+  M10 changes nothing. Before M11's real data: review each new migration for a table rewrite or
+  an index build, and decide then how long a write block is acceptable [proposal: an M11
+  decision].
+- **Never migrate while the scheduled purge runs** (8.2; zara's re-review N5). The purge writes
+  `handoffs` in one transaction per business, holding its table lock until that commits; a
+  migration's ACCESS EXCLUSIVE lock waits behind it (0019 fails after 2 s), and while it waits
+  every later reader and writer of the table waits behind the migration. Check that no purge run is in progress
+  (the schedule, and its last log line) before the release task migrates.
 
 ## 5. Deploys and in-flight work
 
@@ -343,6 +358,10 @@ and W9):
   "safe with the previous release" covers the arguments' shape.
 - **The UI ships with the API** (ADR 0019). A widget page loaded before the deploy talks to the
   new API afterwards.
+- **Reload open dashboard tabs after a deploy or a rollback that changes the queue's cursor**
+  (zara N5 on ledger N5; 0019 moved it from `v2` to `v3`). A tab from the other version cannot
+  read any page with a `next_cursor` (more than 50 items: exactly during a flood) until it is
+  reloaded: its cursor is the typed 422, and the reload starts again from page 1.
 - **Sessions survive** (they are rows in Postgres), and so do staff idle windows (Redis).
 - **The limiter's client windows reset**: their key is random per process, so new processes start
   fresh windows.
@@ -448,8 +467,9 @@ uv run python -m vectapilot_api.owner paid-calls enable --business <id>
 - A red flag with paid calls off is still an urgent `safety` hand-off with the guidance.
 - For a health business while the router is on, a `paid_calls_off` or `budget` hand-off is
   **urgent** (shesha, 2026-12-16). So while a health business's paid calls are off, every message
-  lands in the urgent queue, and a real emergency can be buried in staff attention. Grouping that
-  flood is ledger N5, due before M11.
+  lands in the urgent queue, and a real emergency can be buried in staff attention. Since ledger
+  N5 (migration 0019) the queue lists each network's first urgent item before any network's
+  second, and the page carries burst numbers: section 7.5.
 - No row means `enabled`. A failed read fails closed (a `guard_error` hand-off).
 
 ### 7.2 Per business: `tool_writes`
@@ -491,6 +511,115 @@ uv run python -m vectapilot_api.owner tool-writes disable --business <id>
 - What a customer sees right after a key is deactivated has not been drilled [to verify in M11].
 - Deactivating a key is shesha's alone, in the provider's console, never through an agent.
 
+### 7.5 An urgent-queue flood (ledger N5)
+
+Not a switch: what staff and shesha do when the urgent queue fills faster than it is worked (a
+planted red-flag flood, or every health message while H1 is a stub or paid calls are off).
+
+**What the queue already does** (migration 0019, Q-N5-1 to Q-N5-6):
+- Within each rank, each network's oldest unresolved item comes before any network's second
+  (`group_position`). A network is one IPv4 address or IPv6 /48, as a keyed hash under the
+  limiter's hourly in-memory key. So a real urgent item from another network is on page 1 while
+  fewer than 50 networks are ahead of it, however many items each holds. A network counts once
+  per hour in which it created rows that are still open (a raise keeps a row's creation time).
+- **The cost, accepted by shesha 2026-12-18 (zara S1):** a network's second item sorts behind
+  every newer network's first. Two patients on one clinic Wi-Fi hand off at 09:00 and 09:05, then
+  60 other networks one item each: the 09:05 item is 62nd, on page 2 (before N5 it was 2nd). Its
+  network's first item stays on page 1 with "1 more from the same network": step 1 opens it.
+- Every row is kept, counted (`urgent_open`) and marked. Nothing is merged, hidden or dropped.
+- Each page also carries `urgent_groups` (how many networks the open urgent items come from) and
+  `urgent_recent` (open urgent items that became urgent, created so or raised, in the last 10
+  minutes [proposal]). The dashboard shows a
+  burst line while `urgent_recent` is 10 or more [proposal; sofia's UI PR].
+- Claim and resolve stay per item (Q-N5-4 (a)): there is no bulk action.
+
+**What to do:**
+1. **Work page 1 from the top.** Each network's first item is there. On every item that says
+   "n − 1 more from the same network", open "Show all" before moving on: that network's later
+   items sort behind every newer network's first (the cost above), so a second real customer on
+   one Wi-Fi is found there, not further down the page. After resolving, start again from page 1
+   ("Load more" can skip an item a resolve moved earlier).
+2. **One network's items:** "Show all" (`GET /v1/staff/handoffs?group_of=<id>`) lists that item's
+   network's unresolved items of its rank. Read each one before resolving it. Resolve as
+   `not_needed` only after reading: a real customer behind the same carrier address or /48 is in
+   the same group.
+3. **Many networks** (`urgent_groups` 50 or more, on its own: one network flooding unworked for
+   50 hours makes 50 groups too, one per hour): grouping no longer keeps a new network's item on
+   page 1. **Lowering the business's `session_limit_business_per_minute` (a redeploy) is
+   shesha's call during an incident** [proposal], and it has a cost (zara S4):
+   - real customers' new sessions are refused too: a 429 with S16's cached guidance and the
+     contact fallback, so their messages never reach the queue ("found late" becomes "never in
+     the queue");
+   - that cached guidance exists only for health businesses;
+   - it does nothing against sessions opened before the change (a red flag skips the limiter,
+     and S17's raise needs no new session: zara S3).
+   A global stop is a separate proposal (ledger E5, a drilled global stop), not this lever.
+4. **A flood of `paid_calls_off` or `budget` hand-offs** (a health business with the router on):
+   see 7.1. Turning paid calls back on is shesha's decision.
+5. **Record** the time and the three numbers (`urgent_open`, `urgent_groups`, `urgent_recent`)
+   in the incident note. Never an address, a key or a message.
+
+**Known limits:**
+- Behind an untrusted proxy every request has **one client per proxy address** (PR 9's
+  `FORWARDED_ALLOW_IPS`; a platform has several), so items fold into a few keys and the order is
+  close to the previous one (rank, then age). How to tell (zara N3): under normal traffic
+  `urgent_groups` stays at 1 to a few whatever `urgent_open` is. Check the setting first.
+- A network gets a new key each hour and on every restart: more groups, never fewer.
+- The key is never shown, logged, traced, exported or counted in a metric. Both purges blank it
+  with the text at expiry (8.2). The group fields still tell staff that two open hand-offs came
+  from one network within one hour (accepted by shesha 2026-12-18; ADR 0019's amendment).
+- **The cost, measured (N5's cost redesign, 2026-12-20; local stack, PostgreSQL 18.6 in Docker
+  on an arm64 Mac with macOS 15.6, this tree on `main` 34cbfcd; open urgent rows planted
+  uncommitted as zara S6's were, a tenth resolved; median and max of 5 runs, in ms, each read the
+  whole route's statements: page, marks and the three counts).** Every fair read sorts all of a
+  business's open hand-offs, so its cost grows with them; the previous order (the base, 62c2305's
+  statements on the same rows) reads a page by index. As served (the fair read's budget is 1 s
+  of the 2 s bound):
+
+  | Open urgent rows | Keys | Page 1 | Show all (`group_of`) | `status=resolved` | Base page 1 |
+  |---|---|---|---|---|---|
+  | 86,400 | one | 268 / 298 | 271 / 280 | 366 / 463 | 93 / 96 |
+  | 86,400 | one per row | 230 / 271 | 227 / 228 | 241 / 248 | 81 / 81 |
+  | 172,800 | one | 551 / 605 | 555 / 564 | 520 / 535 | 106 / 107 |
+  | 172,800 | one per row | 444 / 474 | 431 / 457 | 480 / 507 | 109 / 117 |
+  | 259,200 | one | 779 / 912 | 871 / 1,020 | 800 / 859 | 149 / 153 |
+  | 259,200 | one per row | 654 / 666 | 667 / 673 | 697 / 775 | 214 / 216 |
+
+  Every read was served in the fair order. **Under 1 s up to 172,800 open rows (two days of an
+  unworked flood at the session cap) in both layouts; at 259,200 under one key, Show all's max
+  was 1,020 ms.** Past the fair read's budget the page and its marks are served in arrival
+  order (the order before N5: 194 / 216 ms at 259,200 under one key) and say `order: "arrival"`,
+  so **the grouping is never the reason for a 503 within the reserve** (zara's re-review S2,
+  shesha 2026-12-20). The fair read's budget is 1 s of the 2 s bound, but never past the
+  route's deadline less a reserve of 0.5 s [proposal] for the arrival page and the counts (they
+  took at most 329 ms together at 259,200 open rows), and never looser than the role's own
+  `statement_timeout`; with less than the reserve left nothing fair is read. Once a page falls
+  back, the next pages of that walk stay in arrival order (an arrival walk stays arrival).
+- **The horizon, accepted by shesha 2026-12-20:** the fair order stays within the bound for two
+  to three days of an unworked flood at the session cap (the crossover with the 2 s bound lay
+  between 172,800 and 259,200 open urgent rows before the redesign). These are **laptop
+  numbers**; PR 17 re-measures them on staging's managed Postgres before M11, and if the
+  crossover comes too early the stored round (ledger N16) is the fix to decide.
+- **Past the reserve (zara's scenario B; her arithmetic, not measured):** the arrival page and
+  the counts also grow linearly with the open rows, so at around a million open urgent rows even
+  the fallback reaches the 2 s bound and the queue is a 503. Resolve, or lower the cap (step 3),
+  well before then.
+- **The trigger:** each page request that falls back logs one warning, `staff_queue_fair_fallback`
+  (no id, key, count or value; the next pages of an arrival walk log nothing). Its first
+  appearance for a business means the flood has reached the fair read's budget: open the queue,
+  record the three numbers (step 5), and decide on step 3. Several a minute means staff are
+  working the queue in arrival order. On an arrival page the fair order's guarantee (a real item from
+  another network on page 1 while fewer than 50 networks are ahead) does not hold: items are
+  oldest first within each rank, as before N5, and the dashboard says so [sofia's UI PR].
+  Resolve, or lower the cap (step 3), well before such volumes. A cheaper stored position is
+  ledgered, not decided (ledger N16; the plan's N5 section, the cost redesign's (b)).
+- Committed, vacuumed rows at 259,200 (the same day, as served): one key, page 1 965 / 1,156,
+  Show all 808 / 971, `status=resolved` 771 / 793; a key per row 732 / 786, 633 / 648 and
+  690 / 788; base page 1 147 / 169 and 214 / 277. All fair. The same read varies from run to run
+  on this machine (page 1 under one key, same rows and run: 779 ms median without a budget, 965
+  ms at it), so at 259,200 open rows a max can pass 1 s; the budget is what keeps a slow read
+  from becoming a 503.
+
 ## 8. Retention, purges and the scheduled purge
 
 ### 8.1 What is kept, and for how long
@@ -522,7 +651,13 @@ uv run python -m vectapilot_api.retention purge [--dry-run]
   cascade).
 - **It blanks, never deletes, expired hand-offs' text** (E3b, migration 0018): `message_masked`,
   `guidance_shown`, `reply` and `replied_at` become NULL; status, label, priority and resolver
-  stay. It reaches only expired hand-offs that still hold text, so a second run changes nothing.
+  stay. Since ledger N5 (migration 0019) it also NULLs the network key (`client_group`). It
+  reaches only expired hand-offs that still hold text or a key, so a second run changes nothing.
+  The previous release's purge (before 0019) still runs on a database at 0019: it blanks the text
+  and leaves the key, which this release's purge NULLs after the roll-forward (R4, kept by shesha
+  2026-12-18 on zara's review; the contract step is ledger N15). **During such a rollback the old
+  purge reports the same key-only rows again on every run** (it reaches them and changes nothing
+  it knows of; zara N4): expected, not a fault, until the roll-forward.
 - **It never touches** `tool_audit`, `owner_audit`, `business_switches`, any unexpired row, or any
   table off its closed list.
 - Exit 0 every business purged, held or dry-run · 1 refused, or a business failed · 2 invalid

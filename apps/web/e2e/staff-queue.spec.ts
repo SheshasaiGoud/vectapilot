@@ -13,8 +13,8 @@ import { CLAIM, DETAIL, EXTRACTIONS, H, ME_ROUTE, QUEUE, RESOLVE, Staff, expectS
 
 const GUARD_ERROR_NOTICE = "Safety check could not run: treat as a possible emergency";
 const LANGUAGE_NOTICE = "The safety check could not read this language: treat as a possible emergency";
-const CURSOR = "v2.3.1795520520000000.a1000000000040008000000000000005";
-const Z5_CURSOR = "v2.0.1795521000000000.a1000000000040008000000000000001";
+const CURSOR = "v3.3.1.1795520520000000.a1000000000040008000000000000005";
+const Z5_CURSOR = "v3.0.1.1795521000000000.a1000000000040008000000000000001";
 const Z5_NEW = "a1000000-0000-4000-8000-00000000000a";
 const Z5_ALERT =
   "Urgent alert 1: new or updated unscreened hand-off: its safety check could not run. 2 urgent not resolved, 1 unscreened not resolved. " +

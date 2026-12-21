@@ -25,8 +25,11 @@ from vectapilot_api.staff.handoffs import (
     REPLY_MAX,
     UNSCREENED_RANK,
     URGENT_RANK,
+    URGENT_RECENT_SECONDS,
     AheadMark,
     DetailRow,
+    PageRow,
+    QueueOrder,
     QueueRow,
     StaffLabel,
     is_system,
@@ -105,6 +108,38 @@ class QueueItem(_Closed):
         )
 
 
+class QueuePageItem(QueueItem):
+    """One hand-off on a queue page: the item, and its place in its network's group (ledger N5,
+    `staff.handoffs`). Never the network key, the address or anything derived from either but
+    these two numbers."""
+
+    group_position: int | None = Field(
+        ge=1,
+        description=(
+            "the item's place in the queue's order within its rank: 1 + the unresolved items of"
+            " its rank from the same network that are older than it (1: its network's first, or"
+            " an item without a network key); on a resolved item it orders only; null on a page"
+            " in arrival order"
+        ),
+    )
+    group_size: int | None = Field(
+        ge=1,
+        description=(
+            "the unresolved items of its rank from the same network, itself included (1 without"
+            " a network key); null on a resolved item and on a page in arrival order."
+            " ?group_of=<id> lists them"
+        ),
+    )
+
+    @classmethod
+    def placed(cls, row: PageRow) -> "QueuePageItem":
+        return cls(
+            **QueueItem.of(row.item).model_dump(),
+            group_position=row.position,
+            group_size=row.group_size,
+        )
+
+
 class AheadMarkItem(_Closed):
     """One unresolved urgent or unscreened hand-off as the dashboard keys it (M9 PR 6b): ids and
     numbers only, never text."""
@@ -128,7 +163,7 @@ class QueuePageResponse(_Closed):
     raised or created meanwhile), and the marks of those items (M9 PR 6b: a resolve and an
     arrival leave both counts equal)."""
 
-    items: list[QueueItem]
+    items: list[QueuePageItem]
     next_cursor: str | None
     urgent_open: int = Field(
         ge=0,
@@ -153,6 +188,28 @@ class QueuePageResponse(_Closed):
             f" queue's order, up to {AHEAD_MAX}, whatever the cursor and filters, read in the same"
             " snapshot: a mark whose (id, count) was not seen is a new or updated urgent or"
             " unscreened hand-off, wherever it is in the queue"
+        ),
+    )
+    urgent_groups: int = Field(
+        ge=0,
+        description=(
+            "how many networks urgent_open's hand-offs come from (an item without a network key"
+            " counted on its own), whatever the cursor and filters, read in the same snapshot"
+        ),
+    )
+    urgent_recent: int = Field(
+        ge=0,
+        description=(
+            f"how many of urgent_open's hand-offs became urgent (created so, or raised) in the last"
+            f" {URGENT_RECENT_SECONDS // 60} minutes, whatever the cursor and filters, read in the"
+            " same snapshot: a burst is on while it is high"
+        ),
+    )
+    order: QueueOrder = Field(
+        description=(
+            "fair: within each rank, each network's oldest item before any network's second;"
+            " arrival: oldest first within each rank (the fair order could not be read in time),"
+            " without group_position and group_size, and the ahead_marks in the same order"
         ),
     )
 

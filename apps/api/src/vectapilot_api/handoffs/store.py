@@ -23,6 +23,12 @@ lower class never lowers the row. The status and the staff columns are never tou
 claimed row stays claimed and shows the raise. `INSERT ... ON CONFLICT ... DO UPDATE` is atomic
 under concurrency: two hand-offs of one session in parallel give one row with `count` 2, never two
 rows and never an error.
+**The network key** (ledger N5, migration 0019): a new row stores the hand-off's `client_group`
+(`guards.clients.ClientHasher.network_key`, or NULL), and neither S17's raise nor a press names
+it, so a row keeps the key of the hand-off that made it (the app role has no UPDATE on it). It is
+written, never read here: no statement returns it, and the staff queue reads it only inside its
+own SQL.
+
 **"Talk to a person"** (`PRESS_BUTTON`) is the same insert with an update that only records the
 first press (`pressed_at = coalesce(h.pressed_at, now())`, noah's PR 2 review): it returns the
 open row's id whatever made it and changes nothing else on it, so pressing twice, or in parallel,
@@ -58,7 +64,7 @@ included: it is customer text, masked or not).
 """
 
 from contextlib import AbstractAsyncContextManager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime
 from enum import IntEnum, StrEnum
 from typing import Any, Final, Protocol
@@ -70,6 +76,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from vectapilot_api.agent.responses import HandoffReason
 from vectapilot_api.answer.types import AnswerOutcome
 from vectapilot_api.auth.store import Channel
+from vectapilot_api.guards.clients import ClientGroup
 from vectapilot_api.intents.policy import Priority
 from vectapilot_api.intents.taxonomy import Intent
 
@@ -145,6 +152,9 @@ class NewHandoff:
     message_masked: str | None
     retention_days: int
     channel: Channel = Channel.WEB
+    client_group: ClientGroup | None = field(default=None, repr=False)
+    """The queue's network key (module docstring), or None; never in a repr (a log line or a
+    traceback that prints the hand-off), and stored only by a new row."""
 
     def __post_init__(self) -> None:
         if self.origin is Origin.BUTTON and self.reason is not HandoffReason.CUSTOMER_ASKED:
@@ -336,14 +346,15 @@ RAISED_COLUMNS: Final = (
 
 _INSERT: Final = (
     "INSERT INTO handoffs AS h (business_id, session_id, trace_id, origin, reason, priority,"
-    " intent, channel, ui_language, guidance_shown, message_masked, retention_days, pressed_at)"
+    " intent, channel, ui_language, guidance_shown, message_masked, retention_days, pressed_at,"
+    " client_group)"
     " VALUES (:business_id, :session_id, :trace_id, :origin, :reason, :priority, :intent,"
     " :channel, :ui_language, CAST(:guidance_shown AS text[]), :message_masked, :retention_days,"
-    " CASE WHEN :origin = 'button' THEN now() END)"
+    " CASE WHEN :origin = 'button' THEN now() END, :client_group)"
     " ON CONFLICT (business_id, session_id) WHERE status <> 'resolved' DO UPDATE SET "
 )
 """A new row records its own press: `pressed_at` is the database's `now()` for a button row and
-NULL for a turn's (module docstring)."""
+NULL for a turn's (module docstring); and its network key, which no `DO UPDATE` below names."""
 _RETURNING: Final = " RETURNING id, count AS handoff_count, priority, reason"
 _RAISE: Final = ", ".join(
     f"{column} = CASE WHEN {RISES} THEN EXCLUDED.{column} ELSE h.{column} END"
@@ -400,6 +411,7 @@ def handoff_params(handoff: NewHandoff) -> dict[str, object]:
         "guidance_shown": list(handoff.guidance_shown),
         "message_masked": handoff.message_masked,
         "retention_days": handoff.retention_days,
+        "client_group": handoff.client_group,
     }
 
 

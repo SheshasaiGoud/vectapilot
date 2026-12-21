@@ -20,6 +20,7 @@ from tests.widget.helpers import ORIGIN, widget_settings
 from vectapilot_api.config import Settings
 from vectapilot_api.guards.fake_limiter import FakeLimiter
 from vectapilot_api.main import create_app
+from vectapilot_api.staff.handoffs import BUDGET, NO_JIT
 
 SAME_ORIGIN: Final = {"origin": ORIGIN}
 """What the widget page and the dashboard, served by the API (D2 (a)), send on a POST."""
@@ -44,8 +45,13 @@ class Served:
         return database
 
     def script(self, *items: list[Any] | BaseException) -> ScriptedDatabase:
-        """A database whose statements answer `items`, one each, in order."""
-        return self.use(ScriptedDatabase(ScriptedConnection(list(items))))
+        """A database whose statements answer `items`, one each, in order; the staff queue's
+        local settings (`staff.handoffs.NO_JIT`, `BUDGET`) are answered without taking one."""
+        return self.use(ScriptedDatabase(ScriptedConnection(list(items), fixed=LOCAL_SETTINGS)))
+
+
+LOCAL_SETTINGS: Final[dict[str, list[Any]]] = {NO_JIT.text: [], BUDGET.text: []}
+"""The staff queue's statements that read no row, answered by every scripted database."""
 
 
 @contextmanager

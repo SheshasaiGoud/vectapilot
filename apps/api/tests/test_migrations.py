@@ -54,6 +54,12 @@ MIGRATION_0018 = VERSIONS / "0018_purge_blanks_handoff_text.py"
 """M10 E3b: 0018's privileges and policies on `handoffs` name the purge role, so 0017's downgrade
 (which drops the role) needs 0018's first: every round trip through 0017 steps through 0018 too
 (`purge_role_steps`), and 0008's and 0009's (whose downgrades drop `handoffs`) as well."""
+MIGRATION_0019 = VERSIONS / "0019_handoff_client_group.py"
+"""M10 N5: 0019's column, grants and altered policy on `handoffs` name 0018's policy and 0017's
+role, so every round trip through 0017 or 0018 steps through 0019 first and last too
+(`purge_role_steps`), and with them 0008's and 0009's."""
+COLUMNS_ADDED_0019: Final = {"handoffs": {"client_group"}}
+"""M10 N5: the hand-off's network key (tests/test_migration_0019.py)."""
 
 
 def load_migration(path: Path) -> ModuleType:
@@ -80,10 +86,14 @@ def migration_0018() -> ModuleType:
     return load_migration(MIGRATION_0018)
 
 
+def migration_0019() -> ModuleType:
+    return load_migration(MIGRATION_0019)
+
+
 def purge_role_steps() -> SimpleNamespace:
-    """0017 and 0018 as one step, as alembic would step through both: down 0018 then 0017, up 0017
-    then 0018 (`MIGRATION_0018`)."""
-    steps = (migration_0017(), migration_0018())
+    """0017, 0018 and 0019 as one step, as alembic would step through them: down 0019, 0018 then
+    0017, up 0017, 0018 then 0019 (`MIGRATION_0018`, `MIGRATION_0019`)."""
+    steps = (migration_0017(), migration_0018(), migration_0019())
     return SimpleNamespace(
         DOWNGRADE=tuple(statement for step in reversed(steps) for statement in step.DOWNGRADE),
         UPGRADE=tuple(statement for step in steps for statement in step.UPGRADE),
@@ -1875,9 +1885,11 @@ def test_migration_0009s_checks_mirror_the_code() -> None:
     assert re.fullmatch(module.TRACE_ID, "0123456789abcdef" * 2)
     # The store inserts exactly the columns the app role may insert, in the grant's order, and
     # raises exactly the columns it may update (S17).
+    # M10 N5: and the network key 0019 grants INSERT on, last.
+    inserted = (*module.HANDOFF_INSERT_COLUMNS, migration_0019().COLUMN)
     for statement, columns in (
-        (handoff_store.STORE_HANDOFF, module.HANDOFF_INSERT_COLUMNS),
-        (handoff_store.PRESS_BUTTON, module.HANDOFF_INSERT_COLUMNS),
+        (handoff_store.STORE_HANDOFF, inserted),
+        (handoff_store.PRESS_BUTTON, inserted),
         (handoff_store.INSERT_TURN, module.TURN_INSERT_COLUMNS),
     ):
         named = statement.text.split("(", 1)[1].split(")", 1)[0]
@@ -1892,7 +1904,8 @@ async def test_migration_0009_downgrades_and_upgrades_to_the_same_schema() -> No
     # M8 PR 3: 0010 adds a CHECK to `handoffs`, so it goes first and comes back last, as alembic
     # would step down and up through both. M9 PR 2: so does 0012 (an expiry on the turns and the
     # ratings). M10 PR 11: so does 0017 (a policy and grants on the turns and the ratings). M10
-    # E3b: and 0018 (two policies and column grants on `handoffs`).
+    # E3b: and 0018 (two policies and column grants on `handoffs`). M10 N5: and 0019 (a column,
+    # its index and grants, and 0018's policy altered).
     module, later, latest = migration_0009(), migration_0010(), migration_0012()
     purge = purge_role_steps()
     async with owner_rolled_back() as connection:
@@ -1922,8 +1935,13 @@ async def test_migration_0009_stores_only_the_decided_columns() -> None:
 
     types = {(row[0], row[1]): row[2] for row in schema["columns"]}
     at_head = {table: {c for t, c in types if t == table} for table in TABLES_0009}
-    # M9 PR 2: 0012 gives the turns and the ratings a retention and an expiry, no text.
-    assert at_head == {t: COLUMNS_0009[t] | COLUMNS_ADDED_0012.get(t, set()) for t in TABLES_0009}
+    # M9 PR 2: 0012 gives the turns and the ratings a retention and an expiry, no text. M10 N5:
+    # 0019 gives the hand-offs their network key.
+    assert at_head == {
+        t: COLUMNS_0009[t] | COLUMNS_ADDED_0012.get(t, set()) | COLUMNS_ADDED_0019.get(t, set())
+        for t in TABLES_0009
+    }
+    assert types[("handoffs", "client_group")] == "text"
     assert types[("handoffs", "guidance_shown")] == "text[]"
 
 
@@ -1937,7 +1955,8 @@ async def test_migration_0009s_app_grants_and_policies_are_the_decided_ones() ->
 
     assert set(schema["table_grants"]) == {(table, "SELECT") for table in TABLES_0009}
     expected = {
-        ("handoffs", "INSERT", module.HANDOFF_INSERT_COLUMNS),
+        # M10 N5: 0019 adds INSERT on the network key, and no UPDATE (S17 keeps the first key).
+        ("handoffs", "INSERT", (*module.HANDOFF_INSERT_COLUMNS, migration_0019().COLUMN)),
         (
             "handoffs",
             "UPDATE",
@@ -2522,7 +2541,7 @@ async def test_the_staff_statements_claim_once_and_check_the_label_rule_in_the_r
         HandoffReason.SAFETY,
     )
     assert twice is staff.Refusal.NOT_CLAIMED  # `resolved_is_final`: no second resolve
-    assert [item.id for item in page.rows] == [row.id]
+    assert [placed.item.id for placed in page.rows] == [row.id]
     assert page.urgent_open == 0  # high, then resolved: nothing urgent is open
 
 

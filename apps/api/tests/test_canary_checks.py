@@ -76,6 +76,7 @@ from tests.canary.read_paths import (
     search_through_the_guarded_api,
     search_through_the_guarded_api_hybrid,
     staff_extraction_through_the_route,
+    staff_group_through_the_route,
     staff_handoff_through_the_route,
     staff_metrics_through_the_route,
     staff_queue_through_the_route,
@@ -108,10 +109,13 @@ from vectapilot_api.retrieval.types import SearchHit, TextQuery, VectorQuery
 from vectapilot_api.staff.actions import ACTIONS
 from vectapilot_api.staff.extractions import EXTRACTION, FIELDS, REVIEW_LIST
 from vectapilot_api.staff.handoffs import (
-    AHEAD_MARKS,
+    BUDGET,
     DETAIL,
+    GROUP_ANCHOR,
+    NO_JIT,
     QUEUE,
     UNSCREENED_OPEN,
+    URGENT_BURST,
     URGENT_OPEN,
 )
 
@@ -455,6 +459,9 @@ def test_every_search_leg_also_runs_on_the_owners_connection() -> None:
     assert set(HANDOFF_PATHS) == {"handoff status"}
     assert set(STAFF_PATHS) == {
         "staff queue",
+        "staff group",  # M10 N5: `?group_of=`'s anchor and page
+        "staff queue arrival",  # N5's cost redesign: the fair reads' fallback
+        "staff group arrival",
         "staff handoff detail",
         "staff actions",
         "staff claim",
@@ -1075,11 +1082,17 @@ async def test_red_proof_the_widget_route_shows_a_leaking_read(
 
 STAFF_API_READ_PATHS: Final[list[ApiReadPath]] = [
     staff_queue_through_the_route,
+    staff_group_through_the_route,
     staff_handoff_through_the_route,
 ]
 """M8 PR 3a: `GET /v1/staff/handoffs` (with each listed item's detail) and `GET
-/v1/staff/handoffs/{id}` through the real app with the business's own staff session. They run no
-search, so their red proof is a leaking queue read, not a leaking leg."""
+/v1/staff/handoffs/{id}` through the real app with the business's own staff session; M10 N5: `GET
+/v1/staff/handoffs?group_of=` too. They run no search, so their red proof is a leaking queue
+read, not a leaking leg."""
+
+
+LOCAL: Final = {BUDGET.text, NO_JIT.text}
+"""The staff queue's statements that read no row (`SET LOCAL` by function)."""
 
 
 class StaffReads:
@@ -1099,17 +1112,32 @@ class StaffReads:
     ) -> AsyncIterator[AsyncConnection]:
         reads = self
 
+        class Savepoint:
+            async def rollback(self) -> None:  # the fair reads' budget (N5's cost redesign)
+                return None
+
         class Connection:
-            async def execute(self, statement: Any, params: Mapping[str, Any]) -> ScriptedResult:
-                reads.read.append((statement.text, dict(params)))
+            async def begin_nested(self) -> Savepoint:
+                return Savepoint()
+
+            async def execute(
+                self, statement: Any, params: Mapping[str, Any] | None = None
+            ) -> ScriptedResult:
+                reads.read.append((statement.text, dict(params or {})))
                 planted = reads.shown[business_id]
+                params = params or {}
+                if statement.text in LOCAL:  # a local statement_timeout or jit, no row
+                    return ScriptedResult([])
                 if statement.text == STAFF_SESSION.text:
                     session = staff_row(
                         business_id=business_id, token_sha256=params["token_sha256"]
                     )
                     return ScriptedResult([session])
+                if statement.text == GROUP_ANCHOR.text:  # an id only (N5's `group_of`)
+                    return ScriptedResult([SimpleNamespace(id=BAIT_HANDOFF_ID)])
                 if statement.text in (QUEUE.text, DETAIL.text):
                     row = detail_row(
+                        part=0,  # N5's cost redesign: a page row, before its marks
                         business_id=planted.business_id,
                         id=BAIT_HANDOFF_ID,
                         session_id=BAIT_WIDGET_SESSION_ID,
@@ -1117,14 +1145,19 @@ class StaffReads:
                         reason="safety",
                         message_masked=planted.canary,
                         guidance_shown=[planted.canary],
+                        group_position=1,  # N5: a page row's place in its network's group
+                        group_size=1,
                     )
-                    return ScriptedResult([row])
+                    if statement.text == DETAIL.text:
+                        return ScriptedResult([row])
+                    # The page and its marks (`part` 1): ids and numbers (M9 PR 6b).
+                    return ScriptedResult([row, mark_row(id=BAIT_HANDOFF_ID)])
                 if statement.text == URGENT_OPEN.text:  # a count, never text (zara's PR 3)
                     return ScriptedResult([SimpleNamespace(urgent_open=1)])
                 if statement.text == UNSCREENED_OPEN.text:  # a count too (shesha, 2026-11-30)
                     return ScriptedResult([SimpleNamespace(unscreened_open=0)])
-                if statement.text == AHEAD_MARKS.text:  # ids and numbers (M9 PR 6b)
-                    return ScriptedResult([mark_row(id=BAIT_HANDOFF_ID)])
+                if statement.text == URGENT_BURST.text:  # counts only (M10 N5)
+                    return ScriptedResult([SimpleNamespace(urgent_groups=1, urgent_recent=1)])
                 assert statement.text == ACTIONS.text, statement.text
                 return ScriptedResult([action_row(business_id=planted.business_id)])
 
@@ -1145,8 +1178,11 @@ async def test_the_staff_routes_over_a_correct_read_pass_the_leak_check(
     assert canary_leaks(outputs, A, B) == []
     [shown] = outputs.values()
     assert shown.startswith("200 ") and A.canary in shown  # the positive control
-    # Every statement under the cookie's business, and the actions by the session's S4 ref.
-    assert {params.get("business_id") for _, params in reads.read} == {A.business_id}
+    # Every statement under the cookie's business, and the actions by the session's S4 ref (the
+    # queue's local settings name no business: they read no row).
+    assert {
+        params.get("business_id") for statement, params in reads.read if statement not in LOCAL
+    } == {A.business_id}
     [actions] = [params for statement, params in reads.read if statement == ACTIONS.text]
     assert actions["customer_ref"] == customer_ref_for(BAIT_WIDGET_SESSION_ID)
     assert "confirm_token" not in shown and "arguments" not in shown

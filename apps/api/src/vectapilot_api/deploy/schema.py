@@ -55,6 +55,7 @@ SCHEMA_HISTORY: Final = (
     "0016",
     "0017",
     "0018",
+    "0019",
 )
 """Every migration of this image, oldest first (a test compares it with Alembic's chain)."""
 SCHEMA_HEAD: Final = SCHEMA_HISTORY[-1]
