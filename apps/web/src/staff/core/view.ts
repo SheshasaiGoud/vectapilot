@@ -10,13 +10,34 @@
  * - **Every item the server sent is shown, in its order** (the view never filters or sorts).
  * - **Counts, never rates** (S19), and "not resolved", never "open" (`urgent_open` and
  *   `unscreened_open` count claimed items too; "open" is the status filter's unclaimed).
+ * - **Network groups** (ledger N5): a network's first item with others behind it reads "n - 1
+ *   more from the same network" and offers "Show all n"; a later one reads "Same network as an
+ *   earlier hand-off (k of n)". Fixed words and the two numbers only (S18's alphabet): the
+ *   network key never reaches the dashboard. Nothing is grouped on a page in arrival order.
  */
 
 import type { ReviewFilter, StatusFilter, SystemFilter } from "../api/routes.ts";
-import type { CurrentDecision, FieldStatus, Level, Priority, QueueItem, StaffMe } from "../api/types.ts";
-import { beyondText, countsLine, countsText, queueProblem, startProblem } from "./announce.ts";
-import { POLL_INTERVAL_MS } from "./controller.ts";
-import type { DashboardState, ExtractionState, FieldDraft } from "./state.ts";
+import { URGENT_RECENT_LINE } from "../api/types.ts";
+import type { CurrentDecision, FieldStatus, Level, Priority, QueueItem, QueuePageItem, StaffMe } from "../api/types.ts";
+import {
+  ARRIVAL_BANNER,
+  FAIR_AGAIN_NOTE,
+  GROUP_ARRIVAL_NOTE,
+  GROUP_MORE,
+  PAGING_SKIPPED,
+  beyondText,
+  burstLine,
+  countsLine,
+  countsText,
+  groupLaterText,
+  groupMemberText,
+  groupMoreText,
+  queueProblem,
+  showAllText,
+  startProblem,
+} from "./announce.ts";
+import { POLL_INTERVAL_MS, isGroupFirst } from "./controller.ts";
+import type { DashboardState, ExtractionState, FieldDraft, GroupState } from "./state.ts";
 import { emptyDraft } from "./state.ts";
 import { REPLY_MAX, codePoints, hiddenCharacters, showHidden } from "./validate.ts";
 import type { HiddenRule } from "./validate.ts";
@@ -58,6 +79,36 @@ export interface ItemView {
   claim: string | null;
   meta: string;
   selected: boolean;
+  /** Ledger N5: the item's place in its network's group, in fixed words (null: none to say). */
+  group: GroupLineView | null;
+  /** The network's hand-offs listed in place, once "Show all n" was pressed on this item. */
+  members: MembersView | null;
+}
+
+/** What a queue item says about its network's group (ledger N5). */
+export interface GroupLineView {
+  /** "2 more from the same network", "Same network as an earlier hand-off (2 of 3)", or, in a
+   * listed group, "First from the same network (1 of 3)". */
+  text: string;
+  /** "Show all 3" on a network's first item with others behind it (null elsewhere). */
+  showAll: string | null;
+  /** The listed group is open (the button's `aria-expanded`). */
+  expanded: boolean;
+}
+
+/** A network's hand-offs listed under the item "Show all n" was pressed on. */
+export interface MembersView {
+  items: ItemView[];
+  loading: boolean;
+  loadingMore: boolean;
+  canLoadMore: boolean;
+  showLoadMore: boolean;
+  /** `GROUP_MORE`'s words. */
+  moreText: string;
+  error: string | null;
+  empty: boolean;
+  /** `GROUP_ARRIVAL_NOTE` when the group was read in arrival order (no places: N6). */
+  orderNote: string | null;
 }
 
 export function itemView(item: QueueItem, me: StaffMe | null, selectedId: string | null): ItemView {
@@ -80,6 +131,39 @@ export function itemView(item: QueueItem, me: StaffMe | null, selectedId: string
     // (noah's PR 5 review): the session's next hand-off after a resolve opens a new item at 1.
     meta: `Created ${formatTime(item.createdAt)} · ${plural(item.count, "hand-off", "hand-offs")} in this item`,
     selected: item.id === selectedId,
+    group: null,
+    members: null,
+  };
+}
+
+/** A queue item's group line (ledger N5): none on a page in arrival order, on a resolved item or
+ * on a network's only item. `expanded`: its group is listed. */
+export function groupLine(item: QueuePageItem, expanded: boolean): GroupLineView | null {
+  const { groupPosition: position, groupSize: size } = item;
+  if (position === null || size === null || size < 2 || item.status === "resolved") return null;
+  if (isGroupFirst(item)) return { text: groupMoreText(size), showAll: showAllText(size), expanded };
+  return { text: groupLaterText(position, size), showAll: null, expanded: false };
+}
+
+/** A listed member's line: its place among its network's hand-offs, never a button (no list
+ * inside a list). */
+function memberLine(item: QueuePageItem): GroupLineView | null {
+  const { groupPosition: position, groupSize: size } = item;
+  if (position === null || size === null || item.status === "resolved") return null;
+  return { text: groupMemberText(position, size), showAll: null, expanded: false };
+}
+
+function membersView(group: GroupState, me: StaffMe | null, selectedId: string | null): MembersView {
+  return {
+    items: group.items.map((member) => ({ ...itemView(member, me, selectedId), group: memberLine(member) })),
+    loading: group.loading === "first",
+    loadingMore: group.loading === "more",
+    canLoadMore: group.nextCursor !== null && group.loading === null,
+    showLoadMore: group.nextCursor !== null || group.loading === "more",
+    moreText: GROUP_MORE,
+    error: group.error,
+    empty: group.loaded && group.error === null && group.items.length === 0,
+    orderNote: group.order === "arrival" && group.items.length > 0 ? GROUP_ARRIVAL_NOTE : null,
   };
 }
 
@@ -125,8 +209,18 @@ export interface QueueView {
   /** A row may open its hand-off: not while a claim or resolve is in flight (its outcome is shown
    * where it was made: the pre-ship review). */
   openEnabled: boolean;
+  /** A real problem loading a further page: an alert. */
   error: string | null;
+  /** A note after a Load more that read the first page instead (S3): seen, not an alert. */
+  note: string | null;
+  /** The queue changed while more than one page is shown: offer a reload (P7). Not while
+   * `skipped` says more, with the same button. */
   stale: boolean;
+  /** `PAGING_SKIPPED` beside "Reload from the first page" (S2); null otherwise. */
+  skipped: string | null;
+  /** Ledger N5's cost redesign: the banner during an arrival episode, or the note after one
+   * ended (shesha 2026-12-21, S1); null otherwise. */
+  orderNote: { kind: "arrival" | "fair"; text: string } | null;
   /** News announced as past the first page and not shown yet (M9 PR 6b, sofia's review): a
    * visible note beside "Load more hand-offs", not a live region (the alert said it), in the
    * alert's fixed words and counts. null when there is none. */
@@ -262,6 +356,9 @@ export interface QueueStatusView {
    * `problemSeq` changes. */
   problem: string | null;
   problemSeq: number;
+  /** Ledger N5's burst line while `urgent_recent` reaches `URGENT_RECENT_LINE` [proposal]: seen,
+   * not live (each new urgent hand-off is still announced on its own). */
+  burst: string | null;
 }
 
 export interface DashboardView {
@@ -492,7 +589,14 @@ export function deriveView(state: DashboardState): DashboardView {
     queue: {
       status: queue.status,
       system: queue.system,
-      items: queue.items.map((item) => itemView(item, state.me, selected)),
+      items: queue.items.map((item) => {
+        const group = queue.groups[item.id];
+        return {
+          ...itemView(item, state.me, selected),
+          group: groupLine(item, group !== undefined),
+          members: group === undefined ? null : membersView(group, state.me, selected),
+        };
+      }),
       summary: summaryParts.length > 0 ? summaryParts.join(" · ") : null,
       urgentOpen: queue.urgentOpen,
       unscreenedOpen: queue.unscreenedOpen,
@@ -502,7 +606,9 @@ export function deriveView(state: DashboardState): DashboardView {
       showLoadMore: queue.nextCursor !== null || queue.loading === "more",
       openEnabled: state.detail?.busy == null,
       error: queue.error,
-      stale: queue.stale,
+      note: queue.note,
+      stale: queue.stale && !queue.skipped,
+      skipped: queue.skipped ? PAGING_SKIPPED : null,
       pastFirstPage: beyondText(
         {
           urgent: queue.pastFirstPage.filter((mark) => mark.rank === 0).length,
@@ -511,11 +617,17 @@ export function deriveView(state: DashboardState): DashboardView {
         "note",
       ),
       empty: queue.loaded && queue.items.length === 0,
+      orderNote: queue.arrivalEpisode
+        ? { kind: "arrival", text: ARRIVAL_BANNER }
+        : queue.fairAgain
+          ? { kind: "fair", text: FAIR_AGAIN_NOTE }
+          : null,
     },
     queueStatus: {
-      counts: countsLine(counts, unrefreshed !== null),
+      counts: countsLine(counts, unrefreshed !== null, queue.urgentGroups),
       problem: unrefreshed === null ? null : queueProblem(counts !== null, unrefreshed.reason),
       problemSeq: unrefreshed?.seq ?? 0,
+      burst: burstLine(queue.urgentRecent, URGENT_RECENT_LINE, unrefreshed !== null),
     },
     detail: deriveDetail(state),
     review: {

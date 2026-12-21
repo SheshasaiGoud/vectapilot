@@ -15,6 +15,11 @@
  * (zara's PR 5 review, Z1 and Z3); targets at least 44 px high (2.5.8); no dragging (2.5.7); normal
  * document flow that reflows at 320 px and 200 % zoom; nothing animates. `overflow-wrap: anywhere`
  * on the root, so a long unbroken untrusted string never makes the page scroll sideways (1.4.10).
+ *
+ * Ledger N5: a network's first item with others behind it has a "Show all n" disclosure button
+ * beside its row (`aria-expanded`, `aria-controls` while open), which lists that network's
+ * hand-offs in place, each its own row; the group line is text inside the row, so a screen
+ * reader hears it with the item. The arrival-order banner and the burst line are seen, not live.
  */
 
 import type { KeyboardEvent, ReactNode } from "react";
@@ -33,6 +38,8 @@ import type {
   ReviewView,
 } from "../core/view.ts";
 import { FILTER_NOTE, LABEL_DEFINITION, LABEL_WORDS, REVIEW_FILTERS, STATUS_FILTERS, SYSTEM_FILTERS } from "../core/view.ts";
+import type { MembersView } from "../core/view.ts";
+import { GROUP_LIST_LABEL, GROUP_SHOW_ALL_SUFFIX } from "../core/announce.ts";
 import { LABELS } from "../api/types.ts";
 import { METRICS_PATH } from "../core/metrics-view.ts";
 import { METRICS_WORDS } from "../core/words.ts";
@@ -46,6 +53,9 @@ export interface StaffActions {
   reloadQueue(): void;
   loadMore(): void;
   openHandoff(id: string): void;
+  /** Ledger N5: "Show all n" on a network's first item (pressed again, closes the list). */
+  toggleGroup(anchor: string): void;
+  groupMore(anchor: string): void;
   closeHandoff(): void;
   reloadHandoff(): void;
   claim(): void;
@@ -185,35 +195,109 @@ function Radios<T extends string>({
 
 // ── The queue ───────────────────────────────────────────────────────────────────────────────
 
-function QueueRow({ item, actions, enabled }: { item: ItemView; actions: StaffActions; enabled: boolean }) {
+/** One hand-off's row: a button that opens it. `domId` differs for a row listed inside a group
+ * (the same hand-off may also be on the page itself: ids stay unique). */
+function RowButton({ item, domId, actions, enabled }: { item: ItemView; domId: string; actions: StaffActions; enabled: boolean }) {
   // `aria-disabled` while a claim or resolve is in flight: its outcome is shown where it was made.
   return (
-    <li>
-      <button
-        type="button"
-        id={`vp-item-${item.id}`}
-        aria-current={item.selected ? "true" : undefined}
-        aria-disabled={enabled ? undefined : true}
-        onClick={enabled ? () => actions.openHandoff(item.id) : undefined}
-        className={
-          "block min-h-11 w-full rounded-md border p-3 text-left " +
-          (item.selected ? "border-blue-800 bg-blue-50" : "border-gray-400 bg-white")
-        }
-      >
-        <span className="flex flex-wrap items-center gap-2">
-          <Priority priority={item.priority} />
-          <span className="text-sm font-semibold">{item.status}</span>
-          {item.claim !== null && <span className="text-sm text-gray-700">{item.claim}</span>}
+    <button
+      type="button"
+      id={domId}
+      aria-current={item.selected ? "true" : undefined}
+      aria-disabled={enabled ? undefined : true}
+      onClick={enabled ? () => actions.openHandoff(item.id) : undefined}
+      className={
+        "block min-h-11 w-full rounded-md border p-3 text-left " +
+        (item.selected ? "border-blue-800 bg-blue-50" : "border-gray-400 bg-white")
+      }
+    >
+      <span className="flex flex-wrap items-center gap-2">
+        <Priority priority={item.priority} />
+        <span className="text-sm font-semibold">{item.status}</span>
+        {item.claim !== null && <span className="text-sm text-gray-700">{item.claim}</span>}
+      </span>
+      <span className="mt-1 block">{item.reason}</span>
+      {item.notice !== null && <Notice text={item.notice} />}
+      {item.systemTag !== null && (
+        <span className="mt-1 inline-block rounded border border-gray-600 px-2 text-sm text-gray-800">
+          {item.systemTag}
         </span>
-        <span className="mt-1 block">{item.reason}</span>
-        {item.notice !== null && <Notice text={item.notice} />}
-        {item.systemTag !== null && (
-          <span className="mt-1 inline-block rounded border border-gray-600 px-2 text-sm text-gray-800">
-            {item.systemTag}
-          </span>
-        )}
-        <span className="mt-1 block text-sm text-gray-700">{item.meta}</span>
-      </button>
+      )}
+      <span className="mt-1 block text-sm text-gray-700">{item.meta}</span>
+      {item.group !== null && (
+        // Ledger N5: text alone (zara's N5 UI review, N7: no decorative glyph); never colour alone.
+        <span className="mt-1 block text-sm font-semibold text-gray-900" data-group-line="">
+          {item.group.text}
+        </span>
+      )}
+    </button>
+  );
+}
+
+/** A network's hand-offs, listed in place under its first item (ledger N5). Where focus goes
+ * when one of its controls goes away: the "Show all" button that opened it. */
+function Members({ anchor, members, actions, enabled }: { anchor: string; members: MembersView; actions: StaffActions; enabled: boolean }) {
+  return (
+    <div
+      id={`vp-group-${anchor}`}
+      data-vp-focus-home={`vp-show-all-${anchor}`}
+      aria-busy={members.loading || undefined}
+      className="mt-2 border-l-4 border-gray-600 pl-3"
+    >
+      {members.loading && <p>Loading the hand-offs from the same network…</p>}
+      {members.error !== null && (
+        <p role="alert" className={ALERT}>
+          {members.error}
+        </p>
+      )}
+      {members.empty && <p>No hand-offs from this network are open now.</p>}
+      {members.orderNote !== null && <p className="mb-2 text-sm text-gray-800">{members.orderNote}</p>}
+      {members.items.length > 0 && (
+        <ul aria-label={GROUP_LIST_LABEL} className="flex flex-col gap-2">
+          {members.items.map((member) => (
+            <li key={member.id}>
+              <RowButton item={member} domId={`vp-member-${anchor}-${member.id}`} actions={actions} enabled={enabled} />
+            </li>
+          ))}
+        </ul>
+      )}
+      {members.showLoadMore && (
+        <div className="mt-2">
+          <Button onClick={() => actions.groupMore(anchor)} enabled={members.canLoadMore}>
+            {members.moreText}
+          </Button>
+        </div>
+      )}
+      {members.loadingMore && <p className="mt-2">Loading more…</p>}
+    </div>
+  );
+}
+
+function QueueRow({ item, actions, enabled }: { item: ItemView; actions: StaffActions; enabled: boolean }) {
+  const showAll = item.group?.showAll ?? null;
+  const expanded = item.group?.expanded === true;
+  return (
+    <li>
+      <RowButton item={item} domId={`vp-item-${item.id}`} actions={actions} enabled={enabled} />
+      {showAll !== null && (
+        <div className="mt-1">
+          {/* A disclosure: its state is `aria-expanded` and the arrow (hidden from readers), the
+              list below it while open. Never a group action: claim and resolve stay per item. */}
+          <button
+            type="button"
+            id={`vp-show-all-${item.id}`}
+            aria-expanded={expanded}
+            aria-controls={expanded ? `vp-group-${item.id}` : undefined}
+            onClick={() => actions.toggleGroup(item.id)}
+            className={SECONDARY}
+          >
+            <span aria-hidden="true">{expanded ? "▾ " : "▸ "}</span>
+            {showAll}
+            <span className="sr-only">{GROUP_SHOW_ALL_SUFFIX}</span>
+          </button>
+        </div>
+      )}
+      {item.members !== null && <Members anchor={item.id} members={item.members} actions={actions} enabled={enabled} />}
     </li>
   );
 }
@@ -255,6 +339,23 @@ function Queue({ queue, actions }: { queue: QueueView; actions: StaffActions }) 
           {queue.error}
         </p>
       )}
+      {queue.note !== null && (
+        // Not an alert (zara's N5 UI review, S3): what happened, said once in the polite region.
+        <p id="vp-queue-note" className={`mt-3 ${NOTE}`}>
+          {queue.note}
+        </p>
+      )}
+      {queue.skipped !== null && (
+        // S2: someone else's resolve or an expiry during a walk in the fair order; said politely.
+        <div className={`mt-3 ${NOTE}`}>
+          <p id="vp-queue-skipped">{queue.skipped}</p>
+          <div className="mt-2">
+            <Button onClick={actions.reloadQueue} describedBy="vp-queue-skipped">
+              Reload from the first page
+            </Button>
+          </div>
+        </div>
+      )}
       {queue.stale && (
         <div className={`mt-3 ${NOTE}`}>
           <p>The queue changed since these pages were loaded.</p>
@@ -262,6 +363,14 @@ function Queue({ queue, actions }: { queue: QueueView; actions: StaffActions }) 
             <Button onClick={actions.reloadQueue}>Reload from the first page</Button>
           </div>
         </div>
+      )}
+      {queue.orderNote !== null && (
+        // N5's cost redesign: why the network groups are not shown (or are again). Seen here,
+        // said once in the polite region when the order changes; not a live region itself.
+        <p id="vp-queue-order" data-order={queue.orderNote.kind} className={`mt-3 ${NOTE} font-semibold`}>
+          <span aria-hidden="true">ⓘ </span>
+          {queue.orderNote.text}
+        </p>
       )}
       {queue.loading && <p className="mt-3">Loading the queue…</p>}
       {queue.empty && <p className="mt-3">No hand-offs match these filters.</p>}
@@ -816,6 +925,13 @@ function QueueStatus({ status }: { status: QueueStatusView }) {
         // Drawn as an alert for either count: an unscreened item reads "treat as a possible emergency".
         <p id="vp-queue-counts" className={`mt-3 ${ALERT} font-semibold`}>
           {status.counts}
+        </p>
+      )}
+      {status.burst !== null && (
+        // Ledger N5 (Q-N5-5 (a)): a flood is on, and nothing was dropped. Seen, not live: each
+        // new urgent hand-off is still announced on its own.
+        <p id="vp-queue-burst" className={`mt-3 ${ALERT}`}>
+          {status.burst}
         </p>
       )}
     </>

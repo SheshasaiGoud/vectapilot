@@ -529,16 +529,38 @@ planted red-flag flood, or every health message while H1 is a stub or paid calls
 - Every row is kept, counted (`urgent_open`) and marked. Nothing is merged, hidden or dropped.
 - Each page also carries `urgent_groups` (how many networks the open urgent items come from) and
   `urgent_recent` (open urgent items that became urgent, created so or raised, in the last 10
-  minutes [proposal]). The dashboard shows a
-  burst line while `urgent_recent` is 10 or more [proposal; sofia's UI PR].
+  minutes [proposal]). The dashboard's counts line adds them, as in "40 urgent not resolved from
+  3 networks, 0 unscreened not resolved.", while there are fewer networks than items, and while
+  `urgent_recent` is 10 or more [proposal] it shows the burst line "Many urgent hand-offs in the
+  last 10 minutes. Each is still listed and counted." (both outside the sections, so they are
+  seen on the review page too).
+- **Arrival order:** a page past the fair read's budget is in arrival order (below, "The cost").
+  The dashboard then shows the banner "The server could not group the queue by network in time,
+  so some pages are read in arrival order for now. …" and keeps it up while reads flip between
+  the orders, until 3 fair reads in a row [proposal] with no arrival page shown; then it says
+  "The queue is grouped by network again: …". The list can be **mixed**: a fair page 1 with
+  arrival pages loaded after it (or the other way round). Pages read in arrival order have no
+  group lines and no Show all; within each priority they are oldest first, so **a new real
+  hand-off sorts last in its priority there**: rely on the urgent alert, the counts line and the
+  burst line, not on its place, and while `urgent_groups` is high go to step 3.
 - Claim and resolve stay per item (Q-N5-4 (a)): there is no bulk action.
 
 **What to do:**
 1. **Work page 1 from the top.** Each network's first item is there. On every item that says
-   "n − 1 more from the same network", open "Show all" before moving on: that network's later
-   items sort behind every newer network's first (the cost above), so a second real customer on
-   one Wi-Fi is found there, not further down the page. After resolving, start again from page 1
-   ("Load more" can skip an item a resolve moved earlier).
+   "n − 1 more from the same network", press "Show all n" before moving on (it lists that
+   network's hand-offs in place, under the item): that network's later items sort behind every
+   newer network's first (the cost above), so a second real customer on one Wi-Fi is found there,
+   not further down the page. An open Show all list is read again by itself when the queue shows
+   its network changed (a new member, one claimed or resolved by someone else).
+   **"Load more" while others resolve:** in the fair order a resolve moves that network's later
+   items one place earlier, so a page read after it can skip one. After **your own** resolve the
+   next "Load more" reads page 1 again and says so ("… the queue starts again at the first page:
+   none is skipped."). When **someone else's** resolve or an expiry lowers a count, the pages stay
+   and a note says one may have been skipped, with a "Reload from the first page" button: press
+   it, or open that network's Show all, which still lists the skipped item. In arrival order
+   nothing moves, so "Load more" just goes on. **While the arrival-order banner shows**, pages
+   read in arrival order have no groups: work them oldest first; Show all comes back with the
+   fair order.
 2. **One network's items:** "Show all" (`GET /v1/staff/handoffs?group_of=<id>`) lists that item's
    network's unresolved items of its rank. Read each one before resolving it. Resolve as
    `not_needed` only after reading: a real customer behind the same carrier address or /48 is in

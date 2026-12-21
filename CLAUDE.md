@@ -449,7 +449,8 @@ Planned: `scripts/`.
   2026-12-18: `SSLKEYLOGFILE` refused for database TLS (#133, N8), #134 row counts (N7), #135
   Redis TLS (N8); 2026-12-20: #136 `~/.postgresql/root.crl` refused (N13) and only local Redis
   hosts in local, test and ci (N14); built on `m10/queue-grouping`: urgent-queue flood grouping,
-  the API (N5: fair order by network, migration 0019, head; sofia's UI next). Still to build:
+  the API (N5: fair order by network, migration 0019, head; #137); sofia's UI on
+  `m10/queue-grouping-ui` (group rows and Show all, the burst line, the arrival banner). Still to build:
   PR 14 deploy workflow (waits on D35's deny rules).
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings

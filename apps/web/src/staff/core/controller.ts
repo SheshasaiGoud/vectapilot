@@ -60,6 +60,33 @@
  *   where `takes_label`, a reply only where `takes_reply`.
  * - **Session expiry** (S5): any 401 signs out and clears every item, text and name from the
  *   state before the next render; a result that arrives later is dropped.
+ * - **Flood grouping** (ledger N5): the server orders each rank by network (`fair`), so a
+ *   network's later items sort behind every newer network's first. A network's first item with
+ *   others behind it offers "Show all n" (`toggleGroup`), which lists that network's hand-offs in
+ *   place (`?group_of=<id>`, a hard requirement: during a flood it is what reaches them). A group
+ *   read changes neither the counts nor the marks: the queue's own reads and the 10 s poll keep
+ *   announcing news. After every applied page (a load or a poll), an open group whose item shows
+ *   another size, or one of whose listed members the page shows changed, is read again quietly
+ *   (zara's N5 UI review, B2); a member's own Refresh, claim or resolve reads every open group
+ *   again. No group action: claim and resolve stay per item (Q-N5-4 (a)).
+ * - **The order can change** (N5's cost redesign): a page past the server's budget is in arrival
+ *   order. Below the marks' cap (every urgent and unscreened hand-off marked) the order changes
+ *   nothing about the marks, so an unseen one is news as always (zara's N5 UI review, B1). At the
+ *   cap, the first read in an order the dashboard has not read since sign-in brings other items'
+ *   marks: they are its baseline, never news (zara's re-review N6), and only a count that rose is
+ *   news; later reads in either order compare with everything seen (shesha 2026-12-21, S1).
+ *   Known gap: one swap (a resolve and an arrival, counts equal) per order per dashboard life,
+ *   in the first capped read in that order, is not announced. The banner shows from any read in
+ *   arrival order until `FAIR_STREAK` fair reads in a row with no arrival page shown, and is said
+ *   once per such episode; its end is said once too.
+ * - **Paging** (zara N1; shesha 2026-12-21, S2): the member's own resolve moves that network's
+ *   later hand-offs one place earlier, so on a walk in the fair order the next "Load more" reads
+ *   the first page again (`restart`) and a Load more answer read across the resolve is dropped
+ *   for the first page. Someone else's resolve or an expiry (a count that fell) keeps the pages
+ *   and offers "Reload from the first page" (`skipped`): one moved hand-off may be skipped, which
+ *   page 1 and its network's Show all still reach. A walk in arrival order never restarts (its
+ *   keyset does not move). Appending keeps each id once (a fair cursor read in arrival order
+ *   repeats items, never skips one). The notes are seen and said politely, never alerts (S3).
  */
 
 import { request } from "../api/client.ts";
@@ -78,8 +105,29 @@ import {
 import { paths } from "../api/routes.ts";
 import type { ReviewFilter, StatusFilter, SystemFilter } from "../api/routes.ts";
 import { queueRank } from "../api/types.ts";
-import type { Decision, HandoffDetail, QueueItem, QueuePage, StaffLabel } from "../api/types.ts";
-import { BASE_TITLE, NO_NEWS, alertAnnouncement, countsText, pageTitle } from "./announce.ts";
+import type {
+  Decision,
+  HandoffDetail,
+  QueueItem,
+  QueueOrder,
+  QueuePage,
+  QueuePageItem,
+  StaffLabel,
+} from "../api/types.ts";
+import {
+  ARRIVAL_BANNER,
+  BASE_TITLE,
+  FAIR_AGAIN_NOTE,
+  FAIR_STREAK,
+  GROUP_GONE,
+  NO_NEWS,
+  OUT_OF_DATE,
+  PAGING_SKIPPED,
+  RESTARTED,
+  alertAnnouncement,
+  countsText,
+  pageTitle,
+} from "./announce.ts";
 import type { QueueCounts, QueueNews } from "./announce.ts";
 import {
   emptyDetail,
@@ -91,7 +139,16 @@ import {
   queueQueryOf,
   signedOutState,
 } from "./state.ts";
-import type { DashboardState, DetailState, ExtractionState, FieldDraft, PastMark, QueueState, Section } from "./state.ts";
+import type {
+  DashboardState,
+  DetailState,
+  ExtractionState,
+  FieldDraft,
+  GroupState,
+  PastMark,
+  QueueState,
+  Section,
+} from "./state.ts";
 import { correctionProblems, replyProblems } from "./validate.ts";
 import { plural } from "./words.ts";
 
@@ -197,7 +254,7 @@ function keepPastFirstPage(
   return [...kept.values()];
 }
 
-function sameItems(a: readonly QueueItem[], b: readonly QueueItem[]): boolean {
+function sameItems(a: readonly QueuePageItem[], b: readonly QueuePageItem[]): boolean {
   return (
     a.length === b.length &&
     a.every((item, index) => {
@@ -207,10 +264,119 @@ function sameItems(a: readonly QueueItem[], b: readonly QueueItem[]): boolean {
         item.count === other.count &&
         item.priority === other.priority &&
         item.status === other.status &&
-        item.claimedBy === other.claimedBy
+        item.claimedBy === other.claimedBy &&
+        // Ledger N5: "n - 1 more" and "k of n" are read from these, so a change offers a reload.
+        item.groupPosition === other.groupPosition &&
+        item.groupSize === other.groupSize
       );
     })
   );
+}
+
+/** Appends a page's items to those shown, each id once (zara N1): a fair page's cursor read in
+ * arrival order restarts its rank and repeats items, and a raise can move an item onto a later
+ * page. The first occurrence keeps its place; nothing is sorted. */
+export function appendNew(shown: readonly QueuePageItem[], added: readonly QueuePageItem[]): QueuePageItem[] {
+  const ids = new Set(shown.map((item) => item.id));
+  return [...shown, ...added.filter((item) => !ids.has(item.id))];
+}
+
+/** A network's first unresolved item of its rank with others behind it: the item that offers
+ * "Show all n" (ledger N5). Never on an arrival page (no group fields). */
+export function isGroupFirst(item: QueuePageItem): boolean {
+  return item.status !== "resolved" && item.groupPosition === 1 && item.groupSize !== null && item.groupSize > 1;
+}
+
+/** The open groups whose item is still shown and still its network's first with others behind
+ * it; the same object when none closed (no needless render). */
+function keepGroups(groups: Readonly<Record<string, GroupState>>, items: readonly QueuePageItem[]): Readonly<Record<string, GroupState>> {
+  const anchors = new Set(items.filter(isGroupFirst).map((item) => item.id));
+  const kept = Object.entries(groups).filter(([anchor]) => anchors.has(anchor));
+  return kept.length === Object.keys(groups).length ? groups : Object.fromEntries(kept);
+}
+
+/** Either count fell since the last read (zara N1): a resolve or an expiry may have moved a
+ * hand-off before a cursor read earlier. */
+function countsFell(before: QueueCounts | null, page: QueuePage): boolean {
+  return before !== null && (page.urgentOpen < before.urgent || page.unscreenedOpen < before.unscreened);
+}
+
+/** A cursor of a walk in the fair order: its position is not 0 (the API gives 0 exactly on a page
+ * in arrival order, whose keyset a resolve never moves: shesha 2026-12-21, S2). */
+export function fairCursor(cursor: string | null): boolean {
+  return cursor !== null && cursor.split(".")[2] !== "0";
+}
+
+/** Every urgent and unscreened hand-off not resolved is marked (below `AHEAD_MAX`): then the
+ * order changes nothing about which are marked (zara's N5 UI review, B1). */
+export function marksComplete(page: QueuePage): boolean {
+  return page.aheadMarks.length === page.urgentOpen + page.unscreenedOpen;
+}
+
+type OrderFields = Pick<QueueState, "order" | "arrivalEpisode" | "fairStreak" | "arrivalShown" | "fairAgain">;
+
+/** The order's state after an applied read (shesha 2026-12-21, S1, and zara's N5 UI review, N1):
+ * `shown` says what the read did to the list (`replace`d it, was `append`ed, or was `kept` out of
+ * it: a poll while more than one page is shown). `said`: the banner when an episode starts, the
+ * "grouped again" note when one ends, else null. */
+export function orderStep(
+  now: QueueState,
+  page: QueuePage,
+  shown: "replace" | "append" | "kept",
+): { fields: OrderFields; said: string | null } {
+  const arrival = page.order === "arrival";
+  const arrivalShown = shown === "replace" ? arrival : shown === "append" ? now.arrivalShown || arrival : now.arrivalShown;
+  if (arrival) {
+    return {
+      fields: { order: "arrival", arrivalEpisode: true, fairStreak: 0, arrivalShown, fairAgain: false },
+      said: now.arrivalEpisode ? null : ARRIVAL_BANNER,
+    };
+  }
+  if (!now.arrivalEpisode) {
+    return { fields: { order: "fair", arrivalEpisode: false, fairStreak: 0, arrivalShown, fairAgain: now.fairAgain }, said: null };
+  }
+  const fairStreak = now.fairStreak + 1;
+  if (fairStreak >= FAIR_STREAK && !arrivalShown) {
+    return { fields: { order: "fair", arrivalEpisode: false, fairStreak: 0, arrivalShown, fairAgain: true }, said: FAIR_AGAIN_NOTE };
+  }
+  return { fields: { order: "fair", arrivalEpisode: true, fairStreak, arrivalShown, fairAgain: false }, said: null };
+}
+
+/** Texts said together in the polite region (null parts left out). */
+function joined(...parts: (string | null)[]): string | null {
+  const said = parts.filter((part): part is string => part !== null);
+  return said.length > 0 ? said.join(" ") : null;
+}
+
+/** An open group the page shows changed since its last read (zara's N5 UI review, B2): its item
+ * with another size (a member arrived, or one was resolved or merged), or a listed member with
+ * another count, status, claim or priority. Not while it loads (a read in flight is newer than
+ * its last one: the next page compares again) or after a problem (the member reopens it). */
+export function groupOutdated(group: GroupState, items: readonly QueuePageItem[]): boolean {
+  if (!group.loaded || group.loading !== null || group.error !== null) return false;
+  const anchor = items.find((item) => item.id === group.anchor);
+  if (anchor?.groupSize != null && group.sizeAt !== null && anchor.groupSize !== group.sizeAt) return true;
+  const listed = new Map(group.items.map((item) => [item.id, item]));
+  return items.some((item) => {
+    const member = listed.get(item.id);
+    return (
+      member !== undefined &&
+      (member.count !== item.count ||
+        member.status !== item.status ||
+        member.claimedBy !== item.claimedBy ||
+        member.priority !== item.priority)
+    );
+  });
+}
+
+/** The network's size as a group's first page gives it: its item's own size in the fair order,
+ * else every member when one page listed them all, else unknown. */
+function groupSizeOf(anchor: string, page: QueuePage): number | null {
+  return page.items.find((item) => item.id === anchor)?.groupSize ?? (page.nextCursor === null ? page.items.length : null);
+}
+
+function emptyGroup(anchor: string): GroupState {
+  return { anchor, items: [], nextCursor: null, loading: null, error: null, loaded: false, order: null, sizeAt: null };
 }
 
 export class DashboardController {
@@ -230,12 +396,22 @@ export class DashboardController {
    * is announced even when no count rose (one resolved while another arrived, or a row raised:
    * m8/staff-unscreened), wherever it is in the queue. */
   #seenAhead = new Set<string>();
+  /** The orders whose marks have been committed since sign-in (shesha 2026-12-21, S1): the first
+   * capped read in a new order is its baseline, later ones compare with everything seen. */
+  #ordersRead = new Set<QueueOrder>();
   /** Numbers the queue problems said (zara's Z1): a new number is said again. */
   #problemSeq = 0;
   #queueSeq = 0;
   #reviewSeq = 0;
   #detailSeq = 0;
   #extractionSeq = 0;
+  /** Bumped by every resolve (zara N1): a read that started before the last bump may hold a
+   * cursor that skips a hand-off moved earlier. A count that fell is caught by comparing counts. */
+  #restartSeq = 0;
+  /** Numbers each group read; the latest per group (by the item it was opened from) wins, and a
+   * closed group's read in flight is dropped. */
+  #groupSeq = 0;
+  #groupSeqs = new Map<string, number>();
   #title = "";
 
   constructor(deps: DashboardDeps) {
@@ -315,6 +491,8 @@ export class DashboardController {
     this.#lifetime = new AbortController();
     this.#stopTimers();
     this.#seenAhead = new Set(); // defence in depth: a signed-out page needs a new login and controller
+    this.#ordersRead = new Set();
+    this.#groupSeqs = new Map();
     this.#set(signedOutState(reason));
   }
 
@@ -417,38 +595,66 @@ export class DashboardController {
 
   // ── The queue ─────────────────────────────────────────────────────────────────────────────
 
+  /** What a filter change keeps: the business's counts and burst numbers, the order last read
+   * and its episode, the problem and the note (no filter hides an urgent or unscreened item). */
+  #kept(): Pick<
+    QueueState,
+    "urgentOpen" | "unscreenedOpen" | "urgentGroups" | "urgentRecent" | "order" | "arrivalEpisode" | "fairStreak" | "unrefreshed" | "pastFirstPage"
+  > {
+    const { urgentOpen, unscreenedOpen, urgentGroups, urgentRecent, order, arrivalEpisode, fairStreak, unrefreshed, pastFirstPage } =
+      this.#state.queue;
+    return { urgentOpen, unscreenedOpen, urgentGroups, urgentRecent, order, arrivalEpisode, fairStreak, unrefreshed, pastFirstPage };
+  }
+
   setStatusFilter(status: StatusFilter): void {
     if (this.#state.phase !== "ready" || this.#state.queue.status === status) return;
-    const { urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } = this.#state.queue;
-    this.#patch({ queue: { ...emptyQueue(status, this.#state.queue.system), urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } });
+    this.#patch({ queue: { ...emptyQueue(status, this.#state.queue.system), ...this.#kept() } });
     void this.#loadQueue("first");
   }
 
   setSystemFilter(system: SystemFilter): void {
     if (this.#state.phase !== "ready" || this.#state.queue.system === system) return;
-    const { urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } = this.#state.queue;
-    this.#patch({ queue: { ...emptyQueue(this.#state.queue.status, system), urgentOpen, unscreenedOpen, unrefreshed, pastFirstPage } });
+    this.#patch({ queue: { ...emptyQueue(this.#state.queue.status, system), ...this.#kept() } });
     void this.#loadQueue("first");
   }
 
+  /** The member's own Refresh: the first page, then every open group again (their members may
+   * have been claimed or resolved). The "grouped by network again" note goes with it. */
   reloadQueue(): void {
     if (this.#state.phase !== "ready" || this.#state.queue.loading !== null) return;
-    void this.#loadQueue("first");
+    this.#patch({ queue: { ...this.#state.queue, fairAgain: false } });
+    void this.#loadQueue("first", { refreshAll: true });
   }
 
+  /** The next page, or the first page again after the member's own resolve on a walk in the fair
+   * order (zara N1; shesha 2026-12-21, S2). */
   loadMore(): void {
     const queue = this.#state.queue;
     if (this.#state.phase !== "ready" || queue.loading !== null || queue.nextCursor === null) return;
+    if (queue.restart && fairCursor(queue.nextCursor)) {
+      void this.#restartWalk();
+      return;
+    }
     void this.#loadQueue("more");
+  }
+
+  /** Reads the first page instead of the next one and says why, as a note (zara N1, S3); true
+   * when applied. */
+  async #restartWalk({ quiet = false } = {}): Promise<boolean> {
+    if (!(await this.#loadQueue("first", { quiet: true }))) return false;
+    this.#patch({ queue: { ...this.#state.queue, note: RESTARTED } });
+    if (!quiet) this.#say(RESTARTED);
+    return true;
   }
 
   /** Reads a page of the queue; true when this call (or the first-page load it handed over to)
    * applied a page, so a caller says "reloaded" only when it was (the pre-ship review). */
-  async #loadQueue(which: "first" | "more", { quiet = false, poll = false } = {}): Promise<boolean> {
+  async #loadQueue(which: "first" | "more", { quiet = false, poll = false, refreshAll = false } = {}): Promise<boolean> {
     const queue = this.#state.queue;
     const cursor = which === "more" ? queue.nextCursor : null;
     const seq = ++this.#queueSeq;
-    this.#patch({ queue: { ...queue, loading: which, error: null } });
+    const restartAt = this.#restartSeq;
+    this.#patch({ queue: { ...queue, loading: which, error: null, note: null } });
     const { result, current } = await this.#call("GET", paths.queue(queueQueryOf(queue, cursor)), undefined, poll);
     if (!current || seq !== this.#queueSeq) return false;
     const now = this.#state.queue;
@@ -456,10 +662,9 @@ export class DashboardController {
       // A cursor the server no longer takes (`invalid_cursor`, or the closed 422): start over.
       this.#patch({ queue: { ...now, loading: null } });
       // The reload failed (its problem is what is said) or a newer load replaced it: no note.
-      if (!(await this.#loadQueue("first"))) return false;
-      this.#patch({
-        queue: { ...this.#state.queue, error: "The next page was out of date, so the queue was reloaded from the first page." },
-      });
+      if (!(await this.#loadQueue("first", { quiet: true }))) return false;
+      this.#patch({ queue: { ...this.#state.queue, note: OUT_OF_DATE } });
+      if (!quiet) this.#say(OUT_OF_DATE);
       return true;
     }
     const page = result.kind === "response" && result.status === 200 ? parseQueuePage(result.body) : null;
@@ -473,17 +678,26 @@ export class DashboardController {
       }
       return false;
     }
-    const { news, seen, beyond } = this.#news(countsOf(now), page, which === "first");
+    const { news, seen, beyond } = this.#news(countsOf(now), page, which === "first", this.#rebaseline(page));
     const risen = news.urgent || news.unscreened;
-    if (risen && which === "more") {
+    // zara N1 and S2: only a walk in the fair order can skip a hand-off a resolve moved. The
+    // member's own resolve since this read started drops the page for the first one; a count
+    // that fell otherwise (someone else, an expiry) keeps it and offers a reload.
+    const fairWalk = which === "more" && fairCursor(cursor) && page.order === "fair";
+    const moved = fairWalk && this.#restartSeq !== restartAt;
+    const fell = fairWalk && countsFell(countsOf(now), page);
+    if (which === "more" && (risen || moved)) {
       // The new urgent or unscreened item sorts ahead of this page, towards page 1 (zara's PR 5
       // review), or is known by its mark only (M9 PR 6b): drop this page, keep its keys unseen,
-      // and read the first page again, which finds the news and announces it once.
+      // and read the first page again, which finds the news and announces it once. A move alone
+      // says why the list went back to page 1.
       this.#patch({ queue: { ...now, loading: null } });
-      return this.#loadQueue("first", { quiet });
+      return moved && !risen ? this.#restartWalk({ quiet }) : this.#loadQueue("first", { quiet });
     }
-    this.#commitSeen(seen);
-    const items = which === "more" ? [...now.items, ...page.items] : page.items;
+    this.#commitSeen(seen, page.order);
+    // Each id once (zara N1): a later page may repeat an item a raise or an order change moved.
+    const items = which === "more" ? appendNew(now.items, page.items) : page.items;
+    const step = orderStep(now, page, which === "more" ? "append" : "replace");
     this.#patch({
       queue: {
         ...now,
@@ -492,6 +706,13 @@ export class DashboardController {
         pages: which === "more" ? now.pages + 1 : 1,
         urgentOpen: page.urgentOpen,
         unscreenedOpen: page.unscreenedOpen,
+        urgentGroups: page.urgentGroups,
+        urgentRecent: page.urgentRecent,
+        ...step.fields,
+        // A first page read after the member's last resolve starts a walk no move can skip.
+        restart: which === "first" ? this.#restartSeq !== restartAt : now.restart,
+        skipped: which === "first" ? false : now.skipped || fell,
+        groups: keepGroups(now.groups, items),
         loading: null,
         error: null,
         unrefreshed: which === "first" ? null : now.unrefreshed,
@@ -502,15 +723,25 @@ export class DashboardController {
       announcements: this.#alertNews(news, countsOf(now), pageCounts(page)),
     });
     this.#markChanged(page.items);
-    if (!risen && !quiet) this.#sayLoaded(items.length, pageCounts(page));
+    const said = joined(step.said, fell && !now.skipped ? PAGING_SKIPPED : null);
+    if (!risen && !quiet) this.#sayLoaded(items.length, pageCounts(page), said);
+    else if (said !== null) this.#say(said);
+    if (refreshAll) this.#refreshGroups({ poll });
+    else this.#refreshOutdated(page.items, { poll });
     return true;
   }
 
+  /** The first capped read in an order not read since sign-in (B1 and S1, module docstring). */
+  #rebaseline(page: QueuePage): boolean {
+    return !marksComplete(page) && !this.#ordersRead.has(page.order);
+  }
+
   /** A screen reader does not read a title change: a load that finds urgent or unscreened
-   * hand-offs names both counts in the polite region too (zara's Z4), in the same fixed words. */
-  #sayLoaded(shown: number, counts: QueueCounts): void {
+   * hand-offs names both counts in the polite region too (zara's Z4), in the same fixed words;
+   * then what changed in the order, if anything (ledger N5). */
+  #sayLoaded(shown: number, counts: QueueCounts, order: string | null = null): void {
     const ahead = counts.urgent > 0 || counts.unscreened > 0 ? ` ${countsText(counts)}.` : "";
-    this.#say(`Queue loaded: ${plural(shown, "hand-off", "hand-offs")} shown.${ahead}`);
+    this.#say(`Queue loaded: ${plural(shown, "hand-off", "hand-offs")} shown.${ahead}${order === null ? "" : ` ${order}`}`);
   }
 
   /** The announcements after a page: a new, numbered announcement when there is news; the old
@@ -533,7 +764,7 @@ export class DashboardController {
    * the queue sets the baseline and announces nothing. A resolved item is never news (the
    * Resolved filter shows them: mutation review M17); the marks hold none. Nothing is marked seen
    * here: the caller commits `seen` when it applies the page. */
-  #news(before: QueueCounts | null, page: QueuePage, firstPage: boolean): PageNews {
+  #news(before: QueueCounts | null, page: QueuePage, firstPage: boolean, rebaseline = false): PageNews {
     const ahead = page.items.flatMap((item): PastMark[] => {
       const rank = queueRank(item);
       return item.status !== "resolved" && (rank === 0 || rank === 1) ? [{ key: seenKey(item), rank }] : [];
@@ -541,6 +772,14 @@ export class DashboardController {
     const marks = page.aheadMarks.map((mark) => ({ key: seenKey(mark), rank: mark.rank }));
     const seen = [...ahead, ...marks].map((entry) => entry.key);
     if (before === null) return { news: NO_NEWS, seen, beyond: [] };
+    if (rebaseline) {
+      // Ledger N5 (zara's re-review N6, B1, S1): the first capped read in a new order, whose 100
+      // marks are other items of the same queue. They are its baseline; only a count that rose
+      // is news.
+      const urgent = page.urgentOpen > before.urgent;
+      const unscreened = page.unscreenedOpen > before.unscreened;
+      return { news: urgent || unscreened ? { urgent, unscreened } : NO_NEWS, seen, beyond: [] };
+    }
     const shown = new Set(firstPage ? ahead.map((entry) => entry.key) : []);
     const unseen = [...(firstPage ? ahead : []), ...marks].filter((entry) => !this.#seenAhead.has(entry.key));
     // Page items are all `shown`, and the parser refuses a hand-off marked twice: one entry each.
@@ -557,8 +796,9 @@ export class DashboardController {
     };
   }
 
-  #commitSeen(seen: readonly string[]): void {
+  #commitSeen(seen: readonly string[], order: QueueOrder): void {
     for (const key of seen) this.#seenAhead.add(key);
+    this.#ordersRead.add(order);
   }
 
   /** A refresh saw the open hand-off with another count, priority, status or claim. */
@@ -585,6 +825,7 @@ export class DashboardController {
     try {
       const queue = state.queue;
       const seq = this.#queueSeq;
+      const restartAt = this.#restartSeq;
       // The 10 s poll is no member's request: it only checks the idle window (M10 PR 9), so an
       // open dashboard left alone signs out; its 401 shows the signed-out state (`#call`).
       const poll = paths.queue(queueQueryOf(queue, null));
@@ -606,29 +847,46 @@ export class DashboardController {
       // No counts yet: the first load failed, so this poll is the first good read. It sets the
       // baseline (no news, as a first load) and says the counts as a first load does (Z4).
       const firstRead = countsOf(now) === null;
-      const { news, seen, beyond } = this.#news(countsOf(now), page, true);
-      this.#commitSeen(seen); // a poll's page is applied or its news announced: either way, seen
+      const { news, seen, beyond } = this.#news(countsOf(now), page, true, this.#rebaseline(page));
+      // A poll's page is applied or its news announced: either way, seen.
+      this.#commitSeen(seen, page.order);
       this.#markChanged(page.items);
       const announcements = this.#alertNews(news, countsOf(now), pageCounts(page));
-      const counts = { urgentOpen: page.urgentOpen, unscreenedOpen: page.unscreenedOpen };
+      const counts = {
+        urgentOpen: page.urgentOpen,
+        unscreenedOpen: page.unscreenedOpen,
+        urgentGroups: page.urgentGroups,
+        urgentRecent: page.urgentRecent,
+      };
+      // Page 1 replaces what was shown: its cursor starts a walk, unless the member's resolve came
+      // after it was asked for (zara N1).
+      const fresh = { restart: this.#restartSeq !== restartAt, skipped: false, error: null, unrefreshed: null, stale: false, loaded: true };
       if (news.urgent || news.unscreened) {
         // Reload from the first page (zara's PR 3 review), whatever was shown.
-        const fresh = this.#state.queue;
-        const past = keepPastFirstPage(fresh.pastFirstPage, beyond, page, page.items);
+        const queueNow = this.#state.queue;
+        const past = keepPastFirstPage(queueNow.pastFirstPage, beyond, page, page.items);
+        const groups = keepGroups(queueNow.groups, page.items);
+        const step = orderStep(queueNow, page, "replace");
         this.#patch({
-          queue: { ...fresh, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, error: null, unrefreshed: null, stale: false, pastFirstPage: past, loaded: true },
+          queue: { ...queueNow, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, ...step.fields, ...fresh, groups, pastFirstPage: past },
           announcements,
         });
+        if (step.said !== null) this.#say(step.said);
+        this.#refreshOutdated(page.items, { poll: true });
         return;
       }
       const latest = this.#state.queue;
       if (latest.pages <= 1) {
         const past = keepPastFirstPage(latest.pastFirstPage, beyond, page, page.items);
+        const groups = keepGroups(latest.groups, page.items);
+        const step = orderStep(latest, page, "replace");
         this.#patch({
-          queue: { ...latest, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, error: null, unrefreshed: null, stale: false, pastFirstPage: past, loaded: true },
+          queue: { ...latest, items: page.items, nextCursor: page.nextCursor, pages: 1, ...counts, ...step.fields, ...fresh, groups, pastFirstPage: past },
           announcements,
         });
-        if (firstRead) this.#sayLoaded(page.items.length, pageCounts(page));
+        if (firstRead) this.#sayLoaded(page.items.length, pageCounts(page), step.said);
+        else if (step.said !== null) this.#say(step.said);
+        this.#refreshOutdated(page.items, { poll: true });
         return;
       }
       const firstPage = latest.items.slice(0, page.items.length);
@@ -636,9 +894,30 @@ export class DashboardController {
         !sameItems(firstPage, page.items) ||
         page.urgentOpen !== latest.urgentOpen ||
         page.unscreenedOpen !== latest.unscreenedOpen;
+      // zara N1 and S2: a count that fell (someone else's resolve, an expiry) may have moved a
+      // hand-off before the cursor of a walk in the fair order: the pages are kept and a note
+      // offers the reload. (No load is in flight here: one started after this poll would have
+      // dropped its answer above.)
+      const fell = fairCursor(latest.nextCursor) && countsFell(countsOf(latest), page);
       // The pages shown are kept: the note keeps only marks still marked and not among them.
       const past = keepPastFirstPage(latest.pastFirstPage, beyond, page, latest.items);
-      this.#patch({ queue: { ...latest, ...counts, error: null, unrefreshed: null, stale: latest.stale || changed, pastFirstPage: past }, announcements });
+      const step = orderStep(latest, page, "kept");
+      this.#patch({
+        queue: {
+          ...latest,
+          ...counts,
+          ...step.fields,
+          error: null,
+          unrefreshed: null,
+          stale: latest.stale || changed,
+          skipped: latest.skipped || fell,
+          pastFirstPage: past,
+        },
+        announcements,
+      });
+      const said = joined(step.said, fell && !latest.skipped ? PAGING_SKIPPED : null);
+      if (said !== null) this.#say(said);
+      this.#refreshOutdated(page.items, { poll: true });
     } finally {
       this.#pollInFlight = false;
     }
@@ -828,6 +1107,10 @@ export class DashboardController {
   async #resolveOutcome(id: string, result: HttpResult): Promise<void> {
     if (result.kind === "response" && result.status === 200 && parseQueueItem(result.body) !== null) {
       this.#say("Hand-off resolved.");
+      // zara N1: its group-mates moved one place earlier, so a cursor read before this resolve
+      // can skip one: the next "Load more" reads the first page again.
+      this.#restartSeq += 1;
+      if (this.#state.phase === "ready") this.#patch({ queue: { ...this.#state.queue, restart: true } });
       await this.#loadDetail(id, { notice: "Hand-off resolved.", label: null, reply: "" });
       void this.#refreshAfterChange();
       return;
@@ -895,10 +1178,96 @@ export class DashboardController {
     this.#patch({ detail: { ...now, copied: copied ? "copied" : "failed" } });
   }
 
-  /** After a claim or resolve: the queue's first page again (counts and order changed). */
+  /** After a claim or resolve: the queue's first page again (counts and order changed), then
+   * every group still open (its members' status, and their places, changed too). */
   async #refreshAfterChange(): Promise<void> {
     if (this.#state.phase !== "ready" || this.#state.queue.loading !== null) return;
-    await this.#loadQueue("first", { quiet: true });
+    await this.#loadQueue("first", { quiet: true, refreshAll: true });
+  }
+
+  // ── Groups (ledger N5) ────────────────────────────────────────────────────────────────────
+
+  /** "Show all n" on a network's first item: lists that network's hand-offs in place; pressed
+   * again, closes the list (a read in flight is then dropped). No group action exists: claim and
+   * resolve stay per item (Q-N5-4 (a)). */
+  toggleGroup(anchor: string): void {
+    if (this.#state.phase !== "ready") return;
+    const queue = this.#state.queue;
+    if (anchor in queue.groups) {
+      this.#groupSeqs.delete(anchor);
+      const groups = Object.fromEntries(Object.entries(queue.groups).filter(([id]) => id !== anchor));
+      this.#patch({ queue: { ...queue, groups } });
+      return;
+    }
+    const item = queue.items.find((entry) => entry.id === anchor);
+    if (item === undefined || !isGroupFirst(item)) return;
+    this.#patch({ queue: { ...queue, groups: { ...queue.groups, [anchor]: emptyGroup(anchor) } } });
+    void this.#loadGroup(anchor, "first");
+  }
+
+  /** The next page of a listed group (a group can be longer than one page during a flood). */
+  groupMore(anchor: string): void {
+    const group = this.#state.queue.groups[anchor];
+    if (this.#state.phase !== "ready" || group === undefined || group.loading !== null || group.nextCursor === null) return;
+    void this.#loadGroup(anchor, "more");
+  }
+
+  /** Every open group again, quietly (after the member's own Refresh, claim or resolve). */
+  #refreshGroups({ poll = false } = {}): void {
+    for (const anchor of Object.keys(this.#state.queue.groups)) void this.#loadGroup(anchor, "first", { quiet: true, poll });
+  }
+
+  /** The open groups the page shows changed, again, quietly (zara's N5 UI review, B2). After a
+   * poll it is no member's request either (`poll`: M10 PR 9, the idle window is not renewed). */
+  #refreshOutdated(items: readonly QueuePageItem[], { poll = false } = {}): void {
+    for (const group of Object.values(this.#state.queue.groups)) {
+      if (groupOutdated(group, items)) void this.#loadGroup(group.anchor, "first", { quiet: true, poll });
+    }
+  }
+
+  #patchGroup(anchor: string, change: Partial<GroupState>): void {
+    const queue = this.#state.queue;
+    const group = queue.groups[anchor];
+    if (group === undefined) return;
+    this.#patch({ queue: { ...queue, groups: { ...queue.groups, [anchor]: { ...group, ...change } } } });
+  }
+
+  /** One page of `anchor`'s group (`GET /v1/staff/handoffs?group_of=<id>`), read with the
+   * server's default filters, so it lists every unresolved member (the `n` of "Show all n"). Its
+   * counts and marks are not used (module docstring). True when applied. */
+  async #loadGroup(anchor: string, which: "first" | "more", { quiet = false, poll = false } = {}): Promise<boolean> {
+    const start = this.#state.queue.groups[anchor];
+    if (start === undefined) return false;
+    const cursor = which === "more" ? start.nextCursor : null;
+    const seq = ++this.#groupSeq;
+    this.#groupSeqs.set(anchor, seq);
+    this.#patchGroup(anchor, { loading: which, error: null });
+    const path = paths.queue({ status: "working", system: "all", cursor, groupOf: anchor });
+    const { result, current } = await this.#call("GET", path, undefined, poll);
+    if (!current || this.#groupSeqs.get(anchor) !== seq) return false;
+    const now = this.#state.queue.groups[anchor];
+    if (now === undefined) return false;
+    if (result.kind === "response" && result.status === 404) {
+      // Unknown here or expired (another business's id is the same 404): nothing to list.
+      this.#patchGroup(anchor, { items: [], nextCursor: null, loading: null, error: GROUP_GONE, loaded: true });
+      return false;
+    }
+    if (result.kind === "response" && result.status === 422 && which === "more") {
+      this.#patchGroup(anchor, { loading: null });
+      return this.#loadGroup(anchor, "first", { quiet, poll });
+    }
+    const page = result.kind === "response" && result.status === 200 ? parseQueuePage(result.body) : null;
+    if (page === null) {
+      const error = `The hand-offs from this network could not be loaded. ${readProblem(result, QUEUE_STORE)}`;
+      this.#patchGroup(anchor, { loading: null, error });
+      return false;
+    }
+    const items = which === "more" ? appendNew(now.items, page.items) : page.items;
+    const order: QueueOrder = which === "more" && now.order === "arrival" ? "arrival" : page.order;
+    const sizeAt = which === "first" ? groupSizeOf(anchor, page) : now.sizeAt;
+    this.#patchGroup(anchor, { items, nextCursor: page.nextCursor, loading: null, error: null, loaded: true, order, sizeAt });
+    if (!quiet) this.#say(`Listed ${plural(items.length, "hand-off", "hand-offs")} from the same network.`);
+    return true;
   }
 
   // ── Extraction review ─────────────────────────────────────────────────────────────────────

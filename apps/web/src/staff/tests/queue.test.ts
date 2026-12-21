@@ -13,7 +13,7 @@ import type { StatusFilter, SystemFilter } from "../api/routes.ts";
 import { ANNOUNCEMENT_ALPHABET, BASE_TITLE, POLITE_ALPHABET } from "../core/announce.ts";
 import { POLL_INTERVAL_MS } from "../core/controller.ts";
 import { SYSTEM_TAG } from "../core/view.ts";
-import { E1, FakeApi, H, Held, ME, ROUTE, act, allStrings, body, fixture, openDashboard, settle } from "./harness.ts";
+import { E1, FakeApi, H, Held, ME, ROUTE, act, allStrings, body, fixture, openDashboard, settle, withBurstNumbers } from "./harness.ts";
 import type { Dashboard } from "./harness.ts";
 
 type Page = {
@@ -27,7 +27,7 @@ type Page = {
 function page(name: string, change: (page: Page) => void = () => {}) {
   const value = body<Page>("queue", name);
   change(value);
-  return { status: 200, model: "QueuePageResponse", body: value };
+  return { status: 200, model: "QueuePageResponse", body: withBurstNumbers(value) };
 }
 
 const GUARD_ERROR_NOTICE = "Safety check could not run: treat as a possible emergency";
@@ -157,7 +157,9 @@ describe("the queue", () => {
     await act(() => d.controller.loadMore());
     assert.equal(d.api.calls.at(-1)?.path, "/v1/staff/handoffs");
     assert.equal(d.state().queue.pages, 1);
-    assert.match(d.view().queue.error ?? "", /reloaded from the first page/);
+    assert.equal(d.view().queue.note, "The next page was out of date, so the queue was reloaded from the first page.");
+    assert.equal(d.view().queue.error, null, "a note, not an alert (zara's N5 UI review, S3)");
+    assert.equal(d.state().announcements.polite, d.view().queue.note, "said politely");
   });
 
   test("the closed 422 on a cursor also reloads from the first page", async () => {
@@ -272,7 +274,7 @@ describe("the queue", () => {
     const page = body<{ items: Record<string, unknown>[]; urgent_open: number }>("queue", "urgent-raised");
     page.items.splice(1, 1); // the first urgent item was resolved meanwhile
     page.urgent_open = 1;
-    d.api.on(ROUTE.queue(), { status: 200, model: "QueuePageResponse", body: page });
+    d.api.on(ROUTE.queue(), { status: 200, model: "QueuePageResponse", body: withBurstNumbers(page) });
     await d.timers.advance(POLL_INTERVAL_MS);
     assert.equal(
       d.state().announcements.urgent,

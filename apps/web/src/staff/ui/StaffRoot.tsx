@@ -7,7 +7,8 @@
  * controller starts in an effect (it reads who is signed in, then the queue).
  *
  * Keyboard focus (WCAG 2.4.3): opening a hand-off or an extraction moves focus to its heading;
- * closing it returns focus to the item that opened it; a reload that shows a new version of the
+ * closing it returns focus to the row that opened it (a row in a listed network group included,
+ * ledger N5), or to the hand-off's own row; a reload that shows a new version of the
  * open hand-off moves focus to its message; a control that goes away (Claim after a
  * claim, "Load more" once the last page is read, a row the queue no longer has) hands focus to its
  * section (`data-vp-focus-home`: the section, or its heading, each `tabIndex={-1}`), never to the
@@ -39,6 +40,8 @@ const NO_ACTIONS: StaffActions = {
   reloadQueue: noop,
   loadMore: noop,
   openHandoff: noop,
+  toggleGroup: noop,
+  groupMore: noop,
   closeHandoff: noop,
   reloadHandoff: noop,
   claim: noop,
@@ -82,14 +85,20 @@ export function StaffRoot() {
     return () => controller.dispose();
   }, [controller]);
 
-  // Open → the heading; close → the item that opened it.
+  // Open → the heading; close → the row that opened it (its id is read when it is pressed: the
+  // same hand-off can be a row on the page and in a listed group), else the hand-off's own row.
   const detailId = view.detail?.id ?? null;
   const lastDetail = useRef<string | null>(null);
+  const opener = useRef<string | null>(null);
   useEffect(() => {
     const previous = lastDetail.current;
     lastDetail.current = detailId;
     if (detailId !== null && detailId !== previous) focusById("vp-detail-heading");
-    else if (detailId === null && previous !== null) focusById(`vp-item-${previous}`);
+    else if (detailId === null && previous !== null) {
+      const from = opener.current;
+      opener.current = null;
+      if (from === null || !focusById(from)) focusById(`vp-item-${previous}`);
+    }
   }, [detailId]);
 
   // A reload that showed a new version of the open hand-off (409 `handoff_changed`, or "Reload
@@ -147,7 +156,13 @@ export function StaffRoot() {
             setSystemFilter: (system) => controller.setSystemFilter(system),
             reloadQueue: () => controller.reloadQueue(),
             loadMore: () => controller.loadMore(),
-            openHandoff: (id) => controller.openHandoff(id),
+            openHandoff: (id) => {
+              const pressed = document.activeElement;
+              opener.current = pressed instanceof HTMLElement && pressed.id !== "" ? pressed.id : null;
+              controller.openHandoff(id);
+            },
+            toggleGroup: (anchor) => controller.toggleGroup(anchor),
+            groupMore: (anchor) => controller.groupMore(anchor),
             closeHandoff: () => controller.closeHandoff(),
             reloadHandoff: () => controller.reloadHandoff(),
             claim: () => void controller.claim(),
