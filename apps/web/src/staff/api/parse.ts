@@ -20,6 +20,7 @@ import {
   METRICS_WINDOWS,
   ORIGINS,
   PRIORITIES,
+  QUEUE_ORDERS,
   ROLES,
 } from "./types.ts";
 import type {
@@ -33,7 +34,9 @@ import type {
   KOfN,
   KindLatency,
   QueueItem,
+  QueueOrder,
   QueuePage,
+  QueuePageItem,
   ReviewField,
   ReviewItem,
   ReviewPage,
@@ -189,14 +192,58 @@ function readMarks(value: unknown): AheadMark[] {
   return marks;
 }
 
-function readQueuePage(value: unknown): QueuePage {
+/** One page item (ledger N5): the item and its two group numbers, each null or a whole number of
+ * at least 1, as they agree with the page's order (`readQueuePage`). */
+function readPageItem(value: unknown): QueuePageItem {
   const body = obj(value);
   return {
-    items: list(body.items, readItem),
-    nextCursor: readCursor(body.next_cursor, QUEUE_CURSOR_PATTERN),
-    urgentOpen: int(body.urgent_open),
+    ...readItem(body),
+    groupPosition: optInt(body.group_position, 1),
+    groupSize: optInt(body.group_size, 1),
+  };
+}
+
+/** The group numbers as the API's order gives them (`staff.models.QueuePageItem`; the fixture
+ * guard's rules): on an `arrival` page neither is set; on a `fair` page every item has its
+ * position, its size exactly when it is not resolved, and never a position past its size. Anything
+ * else is a contract drift, so the page is unreadable (never a group line that could be wrong). */
+function checkGroups(items: readonly QueuePageItem[], order: QueueOrder): void {
+  for (const item of items) {
+    if (order === "arrival") {
+      if (item.groupPosition !== null || item.groupSize !== null) fail();
+      continue;
+    }
+    if (item.groupPosition === null) fail();
+    if ((item.groupSize === null) !== (item.status === "resolved")) fail();
+    if (item.groupSize !== null && item.groupPosition > item.groupSize) fail();
+  }
+}
+
+function readQueuePage(value: unknown): QueuePage {
+  const body = obj(value);
+  const order = oneOf(QUEUE_ORDERS, body.order); // required: an unknown order fails closed
+  const items = list(body.items, readPageItem);
+  checkGroups(items, order);
+  const urgentOpen = int(body.urgent_open);
+  const urgentGroups = int(body.urgent_groups);
+  const urgentRecent = int(body.urgent_recent);
+  // Beside `urgent_open`, never instead (I3): at most one network per urgent item, and at least
+  // one while any is open; the recent ones are among the open ones.
+  if (urgentGroups > urgentOpen || (urgentGroups >= 1) !== (urgentOpen >= 1)) fail();
+  if (urgentRecent > urgentOpen) fail();
+  const cursor = readCursor(body.next_cursor, QUEUE_CURSOR_PATTERN);
+  // An arrival page's cursor carries position 0, a fair page's never (`staff.handoffs.CURSOR_PATTERN`):
+  // the walk stays in the order it is in (an arrival walk stays arrival).
+  if (cursor !== null && (cursor.split(".")[2] === "0") !== (order === "arrival")) fail();
+  return {
+    items,
+    nextCursor: cursor,
+    urgentOpen,
     unscreenedOpen: int(body.unscreened_open),
     aheadMarks: readMarks(body.ahead_marks),
+    urgentGroups,
+    urgentRecent,
+    order,
   };
 }
 

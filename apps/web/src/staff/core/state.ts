@@ -8,7 +8,8 @@ import type { QueueQuery, ReviewFilter, StatusFilter, SystemFilter } from "../ap
 import type {
   ExtractionDetail,
   HandoffDetail,
-  QueueItem,
+  QueueOrder,
+  QueuePageItem,
   ReviewItem,
   StaffLabel,
   StaffMe,
@@ -20,7 +21,9 @@ export type SignedOut = "not_signed_in" | "expired" | "logged_out";
 export interface QueueState {
   status: StatusFilter;
   system: SystemFilter;
-  items: QueueItem[];
+  /** Every item the pages shown brought, in the server's order, each id once (ledger N5, zara
+   * N1: a later page that repeats an id is not shown twice). */
+  items: QueuePageItem[];
   nextCursor: string | null;
   /** Pages shown (1 after a first-page load; each "Load more" adds one). */
   pages: number;
@@ -29,6 +32,44 @@ export interface QueueState {
   /** Its unscreened hand-offs below urgent not resolved, as last read (null: not read yet). Read
    * with `urgentOpen` from the same page, so both are null or neither. */
   unscreenedOpen: number | null;
+  /** How many networks `urgentOpen`'s hand-offs come from, and how many of them became urgent in
+   * the last 10 minutes, as last read with the counts (ledger N5; null: not read yet). */
+  urgentGroups: number | null;
+  urgentRecent: number | null;
+  /** The order of the last page read (ledger N5's cost redesign: `fair`, or `arrival` when the
+   * server could not read the fair order in time); null before the first. Kept across a filter
+   * change, like the counts. */
+  order: QueueOrder | null;
+  /** The arrival banner's episode (shesha 2026-12-21, S1): from any read in arrival order until
+   * `FAIR_STREAK` fair reads in a row with no arrival page shown. While on, the banner shows,
+   * however the reads flip; it is said once when the episode starts. Kept across a filter change
+   * (it is the server's state, not the list's). */
+  arrivalEpisode: boolean;
+  /** Fair reads in a row during the episode (polls and loads). */
+  fairStreak: number;
+  /** A page shown was read in arrival order (a first page that replaced the list, or a Load more
+   * answer appended to it): the episode cannot end while it is shown. */
+  arrivalShown: boolean;
+  /** The "grouped by network again" note after an episode ended, until the member's own reload,
+   * a filter change or the next read in arrival order. */
+  fairAgain: boolean;
+  /** "Load more" reads the first page again instead of the next one (zara N1; shesha 2026-12-21,
+   * S2): set by the member's own resolve, which moves its network's later hand-offs one place
+   * earlier; used only on a walk in the fair order (an arrival keyset never moves). Cleared by a
+   * first page read after the resolve. */
+  restart: boolean;
+  /** Someone else's resolve or an expiry lowered a count during a walk in the fair order (S2):
+   * the pages are kept, and a note offers "Reload from the first page" (one moved hand-off may
+   * have been skipped). Cleared by a first page. */
+  skipped: boolean;
+  /** A note after a Load more that read the first page instead (after the member's resolve, or a
+   * refused cursor): seen and said politely, never an alert (zara's N5 UI review, S3). Cleared by
+   * the next load. */
+  note: string | null;
+  /** The groups opened with "Show all n" (ledger N5), by the id of the item they were opened from
+   * (a network's first item of its rank). Only open groups are here; one whose item leaves the
+   * list, or stops being its network's first with others behind it, is closed. */
+  groups: Readonly<Record<string, GroupState>>;
   loading: "first" | "more" | null;
   /** The last problem reading a further page, or the note after a refused cursor (the list shown
    * stays the last one read). A first page that cannot be read is `unrefreshed`, shown outside
@@ -49,6 +90,26 @@ export interface QueueState {
   pastFirstPage: PastMark[];
   /** The first page has been read at least once. */
   loaded: boolean;
+}
+
+/** One network's hand-offs, listed in place under the item "Show all n" was pressed on
+ * (`GET /v1/staff/handoffs?group_of=<id>`, ledger N5). Its counts and marks are not read: the
+ * queue's own reads and the 10 s poll keep announcing news, as before. */
+export interface GroupState {
+  /** The item it was opened from. */
+  anchor: string;
+  items: QueuePageItem[];
+  nextCursor: string | null;
+  loading: "first" | "more" | null;
+  /** Fixed words: the group could not be listed (a 404 says why, in its own words). */
+  error: string | null;
+  loaded: boolean;
+  /** The order of the last page read of it: `arrival` lists its members without places (N6). */
+  order: QueueOrder | null;
+  /** The network's size as its last first-page read gave it (the item it was opened from, or all
+   * members when one page listed them; null when unknown): a queue page whose item shows another
+   * size reads the group again (zara's N5 UI review, B2). */
+  sizeAt: number | null;
 }
 
 /** One mark announced as past the first page: its (id, count) key and its rank. */
@@ -152,6 +213,17 @@ export function emptyQueue(status: StatusFilter = "working", system: SystemFilte
     pages: 0,
     urgentOpen: null,
     unscreenedOpen: null,
+    urgentGroups: null,
+    urgentRecent: null,
+    order: null,
+    arrivalEpisode: false,
+    fairStreak: 0,
+    arrivalShown: false,
+    fairAgain: false,
+    restart: false,
+    skipped: false,
+    note: null,
+    groups: {},
     loading: null,
     error: null,
     unrefreshed: null,

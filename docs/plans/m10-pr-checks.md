@@ -2132,6 +2132,8 @@ cursor becomes `v3.<rank>.<position>.<micros>.<id>` and v2 joins the retired for
   page's or poll's (`fair` to `arrival` or back), the UI shows a fixed banner saying the queue
   is in arrival order (or fair again) and **re-baselines the marks**: the items it now marks are
   the baseline, never announced as new, since only the order changed, not the items.
+  Narrowed 2026-12-21 (zara's N5 UI review B1, shesha's S1): only at the marks' cap, and only on
+  the first read in each order since sign-in; see "Built (the UI)" below.
 - **Claim and resolve stay per item** (own `seen_count` and label): safe. No group action: a bulk
   resolve closes items nobody read, a folded real one included; a bulk claim parks it.
 
@@ -2324,6 +2326,86 @@ zara's review applied the same day).**
   fields. sofia's UI PR builds the rows, Show all (a hard requirement), the counts and burst
   lines, the restart of "Load more" after a resolve or a count drop with appends deduped by id
   (zara N1), and their tests.
+
+**Built (the UI, sofia, 2026-12-21, `m10/queue-grouping-ui`, on `main` at aa9241c; no API change,
+no package; amended the same day with zara's review and shesha's S1–S2).** Every string below is
+fixed words and numbers inside S18's alphabet (a test checks each); the key is never read (the
+API never sends it).
+- **Read strictly** (`api/parse.ts`): `group_position`, `group_size` (null or a whole number ≥ 1),
+  `urgent_groups`, `urgent_recent` and `order` (required, `fair` or `arrival`; anything else makes
+  the page unreadable, as an unknown priority does); the guard's rules too: no group fields on an
+  arrival page, a position on every fair item, a size exactly on an unresolved one and never
+  below the position, `urgent_groups` and `urgent_recent` at most `urgent_open` (at least one
+  network while one is open), and a cursor at position 0 exactly on an arrival page.
+- **Rows** (S1's hard requirement): a network's first unresolved item with others behind it reads
+  "2 more from the same network" inside its row (text only, no glyph: zara N7), with a **Show all
+  3** disclosure button beside it (`aria-expanded`, `aria-controls` while open; its name "Show all
+  3 hand-offs from the same network"); a later one reads "Same network as an earlier hand-off (2
+  of 3)". Show all calls `GET /v1/staff/handoffs?group_of=<id>` with the server's default filters
+  (so it lists all n unresolved members) and lists them in place, each its own row ("First from
+  the same network (1 of 3)", then "… (k of 3)"), with "Load more from the same network" for a
+  group longer than a page; a group read in arrival order says "Listed in arrival order: places
+  in the network are not shown." (N6); a 404 reads "The hand-offs from this network could not be
+  listed: this hand-off expired or no longer exists. Refresh the queue." A group read changes
+  neither the counts nor the marks (the queue's reads and the 10 s poll still announce news).
+  **Kept current (zara B2):** after every applied page, a load or a poll, an open group whose
+  item shows another size, or one of whose listed members the page shows with another count,
+  status, claim or priority, is read again quietly (a poll's re-read carries the poll marker, so
+  it renews no idle window); the member's own Refresh, claim or resolve reads every open group
+  again; a group closes when its item stops being its network's first with others behind it.
+  Closing a hand-off opened from a group row returns focus to that row. No group action (Q-N5-4
+  (a)).
+- **Counts and burst lines** (outside the sections, seen, not live): "4 urgent not resolved from 2
+  networks, 1 unscreened not resolved." while `urgent_groups` < `urgent_open` (built from the same
+  words as the title and the announcements, which do not add the networks: zara N5), and "Many
+  urgent hand-offs in the last 10 minutes. Each is still listed and counted." while
+  `urgent_recent` ≥ 10 (`URGENT_RECENT_LINE`; "As last read: " first while the queue cannot be
+  refreshed).
+- **Arrival order** [wording a proposal for shesha]: from any read in arrival order, a banner in
+  the queue section, true of a mixed list too (zara N1, N3): "The server could not group the
+  queue by network in time, so some pages are read in arrival order for now. Pages read in
+  arrival order show no network groups, and within each priority the oldest hand-off comes first.
+  New hand-offs appear at the end of their priority: watch the alerts and the counts." It stays up
+  while reads flip, and is said once per episode in the polite region (not live itself). The
+  episode ends after `FAIR_STREAK` = 3 fair reads in a row [proposal, unmeasured] with no arrival
+  page shown (shesha S1); then "The queue is grouped by network again: each network's oldest
+  hand-off comes before any network's second." is shown and said once, until the member's own
+  Refresh, a filter change or the next read in arrival order. **The marks:** below the cap (every
+  urgent and unscreened hand-off marked) the order changes no mark, so an unseen one is news as
+  always (zara B1). At the cap, the first read in an order not read since sign-in is that order's
+  baseline (zara's re-review N6) and only a count that rose is news; later reads in either order
+  compare with every mark seen (shesha S1). Known gap: one swap (a resolve and an arrival, counts
+  equal) per order per dashboard life, in that order's first capped read, is not announced.
+- **Paging** (zara N1, shesha S2, S3): on a walk in the fair order, after the member's own
+  resolve the next "Load more" reads the first page again, and a Load more answer read across it
+  is dropped for the first page, with the note "A hand-off was resolved while you were paging, so
+  the queue starts again at the first page: none is skipped." When someone else's resolve or an
+  expiry lowers a count, the pages are kept (a Load more answer is appended) and a note offers a
+  "Reload from the first page" button: "Hand-offs were resolved or expired while you were paging,
+  so one may have been skipped. Reload from the first page, or use its network's Show all, to
+  reach it." That moved hand-off stays reachable on page 1 and through its network's Show all. A
+  walk in arrival order never restarts and gets no note (a resolve moves nothing in its keyset).
+  These notes and the refused-cursor note ("The next page was out of date, so the queue was
+  reloaded from the first page.") are seen and said politely, never alerts; `role="alert"` is
+  kept for real problems. Appending keeps each id once (first place kept); an arrival cursor
+  (position 0) is sent back unchanged.
+- **Tests:** `src/staff/tests/groups.test.ts` (84: parsing, query, rows, Show all with its 404,
+  late answers, paging and refreshes (B2, zara's P6), the arrival note (N6), counts and burst
+  lines, the banner's episode and the marks below and at the cap (B1 and S1, zara's P1 and P2),
+  the paging rules (S2 and S3, zara's P3), `sameItems`' group fields), two in `marks.test.ts` (a
+  new network's first item during a 1,000-item burst, by a count rise and by a swap: announced,
+  2nd on page 1, never "past the first page"), and the existing parser loop over every fixture
+  reads the 4 new cases: unit total 845 (755 before). Fixtures `queue:groups`, `group-of`,
+  `group-not-found` and `burst`. The fixture guard (463, 454 before) now lists `group_of`'s 404 on
+  the queue route (the route has sent it since #137; the guard's table had not), and pins
+  `QUEUE_ORDERS`, `URGENT_RECENT_LINE` and `URGENT_RECENT_MINUTES` to the API's, each with a red
+  proof. `e2e/staff-groups.spec.ts` (5 tests × 2 viewports: an open group by keyboard with focus
+  return, its 404, the burst line, the arrival banner after a poll, the paging note with its
+  reload button), axe clean in every state. Mutation pass: 56 mutants, each one exact replacement, B1, B2, S1, S2, S3 and N5–N7 included; the first run left 6 standing (4 missing tests, now added, and 2 replacements that matched nothing, now fixed), and all 56 are killed now. **Build note:** in a worktree whose
+  `node_modules` is a symlink, Turbopack refuses the build and `next build --webpack` builds
+  without Tailwind (its loader is Turbopack's), so `web e2e` fails axe's `target-size` on an
+  unstyled page, M8's specs included; the runs above used Turbopack on an APFS clone of
+  `node_modules`, CI's build.
 
 ## Human-only (shesha), never an agent
 - Creating cloud accounts, teams, projects, billing, budgets and alerts; buying a domain; DNS;

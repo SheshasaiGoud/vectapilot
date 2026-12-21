@@ -93,8 +93,11 @@ test.describe("staff dashboard: the queue", () => {
     await s.open();
     await s.ready();
     await s.press(s.button("Load more hand-offs"));
-    await expect(page.getByText("The next page was out of date, so the queue was reloaded from the first page.")).toBeVisible();
-    await expect(page.getByRole("alert").filter({ hasText: "out of date" })).toBeVisible();
+    await expect(page.locator("#vp-queue-note")).toHaveText("The next page was out of date, so the queue was reloaded from the first page.");
+    await expect(page.locator("#vp-queue-note")).toBeVisible();
+    // A note, said politely, never an alert (zara's N5 UI review, S3).
+    await expect(page.getByRole("alert").filter({ hasText: "out of date" })).toHaveCount(0);
+    await expect(page.locator("#vp-polite-live")).toHaveText("The next page was out of date, so the queue was reloaded from the first page.");
     expect(stack.count(QUEUE)).toBe(2);
     await expectStaffChecks(page, "invalid cursor");
   });

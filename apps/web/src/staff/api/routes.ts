@@ -60,14 +60,20 @@ export interface QueueQuery {
   status: StatusFilter;
   system: SystemFilter;
   cursor: string | null;
+  /** Ledger N5's Show all: the id of the hand-off whose network's group to list
+   * (`?group_of=<id>`), checked as an id before it reaches the URL. */
+  groupOf?: string | null;
 }
 
 /** The queue's query string: the server's own filters (it never hides an urgent or unscreened
- * item, PR 3), the cursor as the last page gave it. "working" is the server's default. */
-export function queueQuery({ status, system, cursor }: QueueQuery): string {
+ * item, PR 3), the group asked for (ledger N5), the cursor as the last page gave it, passed
+ * through unchanged (an arrival page's position 0 included: an arrival walk stays arrival).
+ * "working" is the server's default. */
+export function queueQuery({ status, system, cursor, groupOf = null }: QueueQuery): string {
   const params = new URLSearchParams();
   if (status !== "working") params.set("status", status);
   if (system !== "all") params.set("system", system === "only" ? "true" : "false");
+  if (groupOf !== null) params.set("group_of", segment(groupOf, UUID));
   if (cursor !== null) params.set("cursor", segment(cursor, QUEUE_CURSOR, QUEUE_CURSOR_MAX));
   const text = params.toString();
   return text === "" ? "" : `?${text}`;

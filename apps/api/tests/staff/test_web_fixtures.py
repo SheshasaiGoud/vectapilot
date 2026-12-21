@@ -75,7 +75,9 @@ virtualenv; the fixtures are read from `apps/web/` by a fixed path from this fil
   0 or 1 by it), and `QUEUE_CURSOR` in `src/staff/api/routes.ts` is
   `staff.handoffs.CURSOR_PATTERN` itself (a page with a next cursor of another form is
   unreadable), with `QUEUE_CURSOR_MAX` its `CURSOR_MAX` (N5: a `v3` cursor can be longer than an
-  id).
+  id). Ledger N5's UI: `QUEUE_ORDERS` is `QueuePageResponse.order`'s enum, `URGENT_RECENT_LINE`
+  the API's burst threshold and `URGENT_RECENT_MINUTES` its window in minutes, and the queue
+  route's codes include `group_of`'s 404 `handoff_not_found`.
 
 The red proofs (`test_the_guard_refuses_*`) run the same check on broken copies of real cases.
 """
@@ -246,7 +248,10 @@ ROUTE_CODES: Final[dict[tuple[str, str], dict[int, frozenset[str]]]] = {
     },
     ("POST", "/v1/staff/logout"): _WRITE,
     ("GET", "/v1/staff/me"): _READ,
-    ("GET", "/v1/staff/handoffs"): _merge(_READ, {422: _QUEUE_CURSOR, 503: _QUEUE_STORE}),
+    # Ledger N5: `?group_of=<id>` for an unknown, expired or another business's id is the one 404.
+    ("GET", "/v1/staff/handoffs"): _merge(
+        _READ, {404: _codes(Refusal.NOT_FOUND), 422: _QUEUE_CURSOR, 503: _QUEUE_STORE}
+    ),
     ("GET", _HANDOFF): _merge(_READ, {404: _codes(Refusal.NOT_FOUND), 503: _QUEUE_STORE}),
     ("POST", f"{_HANDOFF}/claim"): _merge(
         _WRITE,
@@ -869,6 +874,7 @@ BROKEN: Final[list[tuple[str, str, Callable[[dict[str, Any]], None]]]] = [
     ("claim 409 with resolve's code", "claim:already-claimed", _set("error", "handoff_changed")),
     ("decision 422 with the queue's code", "decisions:unchanged", _set("error", "reply_not_shown")),
     ("a word, not a code", "queue:invalid-cursor", _set("error", "Invalid Cursor")),
+    ("group_of's 404 with a borrowed code", "queue:group-not-found", _set("error", "not_claimed")),
     ("closed 422 echoing the input", "resolve:invalid", _set("input", "my reply")),
     ("metrics: a cost key", "metrics:data", _set("cost_usd", "0.01")),
     ("metrics: the models that answered", "metrics:data", _set("models_answered", ["m-1"])),
@@ -1359,6 +1365,7 @@ VOCABULARIES: Final[dict[str, tuple[type[BaseModel], str]]] = {
     "LEVELS": (ReviewField, "level"),
     "METRICS_WINDOWS": (StaffMetricsResponse, "window"),
     "METRICS_DROP_UNITS": (DropCount, "unit"),
+    "QUEUE_ORDERS": (QueuePageResponse, "order"),  # ledger N5's cost redesign
 }
 """Each list in `types.ts` and the API model field whose enum it must equal."""
 LITERALS: Final[dict[str, object]] = {
@@ -1433,6 +1440,8 @@ VOCABULARY_BROKEN: Final[list[tuple[str, str, str, str]]] = [
     ("a missing kind source", "types", '"row", "turn", ', '"row", '),
     ("an extra kind source", "types", '"agent_turn", "none"]', '"agent_turn", "none", "cache"]'),
     ("kind sources out of order", "types", '"row", "turn", ', '"turn", "row", '),
+    ("an extra queue order", "types", '"fair", "arrival"]', '"fair", "arrival", "network"]'),
+    ("a missing queue order", "types", '"fair", "arrival"]', '"fair"]'),
     ("REPLY_MAX lowered", "validate", "REPLY_MAX = 2_000", "REPLY_MAX = 1_000"),
     ("VALUE_MAX raised", "validate", "VALUE_MAX = 200", "VALUE_MAX = 255"),
 ]
@@ -1481,6 +1490,13 @@ def check_queue_rules(types_source: str, routes_source: str) -> None:
     assert ts_int(types_source, "AHEAD_MAX") == staff_handoffs.AHEAD_MAX, (
         "types.ts AHEAD_MAX != staff.handoffs.AHEAD_MAX"
     )
+    # Ledger N5: the burst line's threshold and window, as the dashboard says them.
+    assert ts_int(types_source, "URGENT_RECENT_LINE") == staff_handoffs.URGENT_RECENT_LINE, (
+        "types.ts URGENT_RECENT_LINE != staff.handoffs.URGENT_RECENT_LINE"
+    )
+    assert (
+        ts_int(types_source, "URGENT_RECENT_MINUTES") * 60 == staff_handoffs.URGENT_RECENT_SECONDS
+    ), "types.ts URGENT_RECENT_MINUTES != staff.handoffs.URGENT_RECENT_SECONDS in minutes"
     assert max_length(QueuePageResponse, "ahead_marks") == staff_handoffs.AHEAD_MAX
 
 
@@ -1492,6 +1508,13 @@ QUEUE_RULES_BROKEN: Final[list[tuple[str, str, str, str]]] = [
     ("a missing unscreened reason", "types", '"not_covered_language"]', "]"),
     ("an extra unscreened reason", "types", '"guard_error", ', '"guard_error", "budget", '),
     ("AHEAD_MAX raised", "limit", "AHEAD_MAX = 100;", "AHEAD_MAX = 101;"),
+    ("the burst line from 5", "limit", "URGENT_RECENT_LINE = 10;", "URGENT_RECENT_LINE = 5;"),
+    (
+        "the burst window in 15 minutes",
+        "limit",
+        "URGENT_RECENT_MINUTES = 10;",
+        "URGENT_RECENT_MINUTES = 15;",
+    ),
     (
         "the retired cursor form",
         "routes",

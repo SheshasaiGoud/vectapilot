@@ -112,8 +112,38 @@ export interface AheadMark {
   rank: 0 | 1;
 }
 
+/** How a page is ordered (`staff.handoffs.QueueOrder`, the type of `QueuePageResponse.order`; the
+ * staff fixture guard checks they are equal). `fair`: within each rank, each network's oldest item
+ * before any network's second (ledger N5). `arrival`: oldest first within each rank, because the
+ * fair order could not be read in time (N5's cost redesign); its items carry no group fields. A
+ * value outside this list makes the page unreadable (fail closed). */
+export const QUEUE_ORDERS = ["fair", "arrival"] as const;
+export type QueueOrder = (typeof QUEUE_ORDERS)[number];
+
+/** From how many `urgent_recent` items the dashboard shows its burst line (Q-N5-5 (a); the API's
+ * `staff.handoffs.URGENT_RECENT_LINE`, which the staff fixture guard checks it equals) [proposal:
+ * 10 items, unmeasured]. */
+export const URGENT_RECENT_LINE = 10;
+
+/** The window `urgent_recent` counts (`staff.handoffs.URGENT_RECENT_SECONDS`, 600 s) in minutes,
+ * as the burst line says it [proposal, unmeasured]. */
+export const URGENT_RECENT_MINUTES = 10;
+
+/** One item on a queue page (`staff.models.QueuePageItem`): the item, and its place in its
+ * network's group (ledger N5). Never the network key: the API never sends it, and nothing here
+ * could show it. */
+export interface QueuePageItem extends QueueItem {
+  /** 1 + the unresolved items of its rank from the same network that are older (1: its network's
+   * first, or an item without a network key). null on a page in arrival order. On a resolved item
+   * it orders only. */
+  groupPosition: number | null;
+  /** The unresolved items of its rank from the same network, itself included. null on a resolved
+   * item and on a page in arrival order. */
+  groupSize: number | null;
+}
+
 export interface QueuePage {
-  items: QueueItem[];
+  items: QueuePageItem[];
   nextCursor: string | null;
   /** The business's urgent hand-offs that are not resolved (open or claimed) and not expired,
    * whatever the cursor and filters (PR 3). */
@@ -124,6 +154,13 @@ export interface QueuePage {
   /** The marks of every item the two counts count, in the queue's order, up to `AHEAD_MAX`, whatever the
    * cursor and filters, read in the same snapshot (M9 PR 6b: closes M8's known limit Z5). */
   aheadMarks: AheadMark[];
+  /** How many networks `urgentOpen`'s hand-offs come from (an item without a network key counted
+   * on its own), in the same snapshot (ledger N5). At most `urgentOpen`. */
+  urgentGroups: number;
+  /** How many of `urgentOpen`'s hand-offs became urgent (created so, or raised) in the last 10
+   * minutes, in the same snapshot (ledger N5). At most `urgentOpen`. */
+  urgentRecent: number;
+  order: QueueOrder;
 }
 
 export const ACTION_STATES = ["pending", "expired", "executed", "failed"] as const;

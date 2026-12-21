@@ -47,6 +47,17 @@ export function body<T = Record<string, unknown>>(file: string, name: string): T
   return fixture(file, name).body as T;
 }
 
+/** A queue page variant as the API would send it (ledger N5): after a test changes
+ * `urgent_open`, `urgent_groups` and `urgent_recent` are kept within it, with at least one network
+ * while any urgent hand-off is open (the parser refuses anything else, as the fixture guard
+ * does). A variant that sets them itself, within those bounds, keeps its values. */
+export function withBurstNumbers<T extends { urgent_open: number }>(value: T): T {
+  const page = value as T & { urgent_groups: number; urgent_recent: number };
+  page.urgent_groups = Math.min(Math.max(page.urgent_groups, page.urgent_open > 0 ? 1 : 0), page.urgent_open);
+  page.urgent_recent = Math.min(page.urgent_recent, page.urgent_open);
+  return value;
+}
+
 export const ME = "5b0e1c3a-7d2f-4e8a-9c61-0f3b2a4d5e6f";
 export const H = (n: number) => `a1000000-0000-4000-8000-00000000000${n}`;
 export const E1 = "e2000000-0000-4000-8000-000000000001";

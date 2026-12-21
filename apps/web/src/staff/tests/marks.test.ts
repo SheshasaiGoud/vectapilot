@@ -14,7 +14,7 @@ import { parseQueuePage } from "../api/parse.ts";
 import { ANNOUNCEMENT_ALPHABET, BASE_TITLE, beyondText } from "../core/announce.ts";
 import { POLL_INTERVAL_MS } from "../core/controller.ts";
 import { deriveView } from "../core/view.ts";
-import { H, ROUTE, act, body, fixture, openDashboard } from "./harness.ts";
+import { H, ROUTE, act, body, fixture, openDashboard, withBurstNumbers } from "./harness.ts";
 
 type Mark = { id: string; count: number; rank: number };
 type Page = {
@@ -28,7 +28,7 @@ type Page = {
 function page(name: string, change: (page: Page) => void = () => {}) {
   const value = body<Page>("queue", name);
   change(value);
-  return { status: 200, model: "QueuePageResponse", body: value };
+  return { status: 200, model: "QueuePageResponse", body: withBurstNumbers(value) };
 }
 
 const NEW_UNSCREENED = "a1000000-0000-4000-8000-00000000000a";
@@ -337,5 +337,92 @@ describe("Z5: the marks beside every page (M9 PR 6b)", () => {
       (broken.ahead_marks[0] as Record<string, unknown>)[key] = value;
       assert.equal(parseQueuePage(broken), null, `${key} ${String(value)}`);
     }
+  });
+});
+
+/**
+ * Ledger N5 (I2, I4; the plan's §6 "UI"): during a 1,000-item burst from one network, a new
+ * network's first item is placed 2nd by the server's fair order, so it is on page 1 and among the
+ * marks; the dashboard announces it and shows it there, never as "past the first page". Bodies
+ * built as the API sends them (fair order, page of 50, 100 marks), from `queue:burst`'s item.
+ */
+describe("ledger N5: a new network's first item during a 1,000-item burst", () => {
+  const FLOOD = 1000;
+  const REAL = "b4000000-0000-4000-8000-000000000001";
+  const floodId = (n: number) => `b3000000-0000-4000-8000-${n.toString(16).padStart(12, "0")}`;
+  const template = body<{ items: Record<string, unknown>[] }>("queue", "burst").items[0];
+  const start = Date.parse("2026-11-24T11:40:00Z");
+
+  /** The flood's n-th item (1 = oldest), created a half second apart, its network's n of `size`. */
+  function floodItem(n: number, size: number): Record<string, unknown> {
+    const created = new Date(start + (n - 1) * 500).toISOString().replace(".000Z", "Z");
+    return { ...template, id: floodId(n), created_at: created, expires_at: "2026-12-24T11:40:00Z", group_position: n, group_size: size };
+  }
+
+  function burstPage({ real, resolvedOne = false }: { real: boolean; resolvedOne?: boolean }) {
+    // One flood item resolved meanwhile (the swap case): the flood keeps 999, its oldest gone.
+    const first = resolvedOne ? 2 : 1;
+    const size = resolvedOne ? FLOOD - 1 : FLOOD;
+    const flood: Record<string, unknown>[] = Array.from({ length: size }, (_, k) => ({ ...floodItem(first + k, size), group_position: k + 1 }));
+    const newcomer: Record<string, unknown> = { ...template, id: REAL, created_at: "2026-11-24T11:59:30Z", expires_at: "2026-12-24T11:59:30Z", group_position: 1, group_size: 1 };
+    // Fair order in rank 0: every network's first item (the flood's, then the newcomer's), then
+    // the flood's second, third...
+    const ordered = real ? [flood[0], newcomer, ...flood.slice(1)] : flood;
+    const items = ordered.slice(0, 50);
+    const last = items[items.length - 1];
+    const micros = Date.parse(String(last.created_at)) * 1000;
+    return {
+      status: 200,
+      model: "QueuePageResponse",
+      body: {
+        items,
+        next_cursor: `v3.0.${String(last.group_position)}.${micros}.${String(last.id).replaceAll("-", "")}`,
+        urgent_open: ordered.length,
+        unscreened_open: 0,
+        ahead_marks: ordered.slice(0, 100).map((item) => ({ id: item.id, count: 1, rank: 0 })),
+        urgent_groups: real ? 2 : 1,
+        urgent_recent: ordered.length, // all within the last 10 minutes at this page's "now"
+        order: "fair",
+      },
+    };
+  }
+
+  test("the count rose: announced, and on page 1 in 2nd place, never past the first page", async () => {
+    const d = await openDashboard({ queue: burstPage({ real: false }) });
+    assert.equal(d.state().queue.urgentOpen, FLOOD);
+    assert.equal(d.view().queueStatus.burst, "Many urgent hand-offs in the last 10 minutes. Each is still listed and counted.");
+    assert.equal(d.view().queueStatus.counts, "1000 urgent not resolved from 1 network, 0 unscreened not resolved.");
+    d.api.on(ROUTE.queue(), burstPage({ real: true }));
+    await d.timers.advance(POLL_INTERVAL_MS);
+    const state = d.state();
+    assert.equal(
+      state.announcements.urgent,
+      `Urgent alert 1: new or updated urgent hand-off. 1001 urgent not resolved, 0 unscreened not resolved. ${RELOADED}`,
+    );
+    assert.ok(!state.announcements.urgent.includes("past the first page"));
+    assert.match(state.announcements.urgent, ANNOUNCEMENT_ALPHABET);
+    const view = deriveView(state);
+    assert.equal(view.queue.items[1].id, REAL, "2nd: the flood's first, then this network's first");
+    assert.equal(view.queue.items.length, 50);
+    assert.equal(view.queue.items[1].group, null, "its own network's only item");
+    assert.deepEqual(view.queue.items[0].group, { text: "999 more from the same network", showAll: "Show all 1000", expanded: false });
+    assert.equal(view.queue.items[2].group?.text, "Same network as an earlier hand-off (2 of 1000)");
+    assert.equal(view.queue.pastFirstPage, null);
+    assert.equal(view.queueStatus.counts, "1001 urgent not resolved from 2 networks, 0 unscreened not resolved.");
+    assert.equal(d.titles.at(-1), `(1001 urgent, 0 unscreened) ${BASE_TITLE}`);
+  });
+
+  test("one flood item resolved as it arrived (the count unchanged): announced by its mark, on page 1", async () => {
+    const d = await openDashboard({ queue: burstPage({ real: false }) });
+    d.api.on(ROUTE.queue(), burstPage({ real: true, resolvedOne: true }));
+    await d.timers.advance(POLL_INTERVAL_MS);
+    const state = d.state();
+    assert.equal(state.queue.urgentOpen, FLOOD, "1,000 before and after");
+    assert.equal(
+      state.announcements.urgent,
+      `Urgent alert 1: new or updated urgent hand-off. 1000 urgent not resolved, 0 unscreened not resolved. ${RELOADED}`,
+    );
+    assert.equal(state.queue.items[1].id, REAL);
+    assert.equal(deriveView(state).queue.pastFirstPage, null);
   });
 });
