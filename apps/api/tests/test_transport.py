@@ -30,6 +30,7 @@ from vectapilot_api.opsreport import cli as opsreport_cli
 from vectapilot_api.opsreport.rows import ReportWindow
 from vectapilot_api.transport import (
     LOCAL_POSTGRES_HOSTS,
+    POSTGRES_HOST_REQUIRED,
     POSTGRES_LOCAL_HOST_REFUSED,
     POSTGRES_QUERY_REFUSED,
     POSTGRES_URL_UNREADABLE,
@@ -341,3 +342,135 @@ def test_every_redis_url_is_checked_in_settings_for_the_pool_keys(environment: s
         deployed_settings(environment, redis_url=TLS_REDIS_URL + "?max_connections=1")
     with pytest.raises(ValidationError, match="may not set max_connections"):
         make_settings(cache_redis_url="redis://127.0.0.1:1/0?socket_timeout=1")
+
+
+# ── zara's S1 on N11 (2026-12-21): a deployed database URL names a network host ─────────────
+
+HOST_REQUIRED: Final = (
+    "the database URL must name a network host on this environment (not empty, not a /path):"
+    " without one asyncpg connects over a Unix socket, which never starts TLS, so verify-full and"
+    " the CA pin would not apply (M10 ledger N11, zara's S1)"
+)
+HOSTLESS: Final = f"postgresql+asyncpg://vectapilot:{SECRET}@/vectapilot?ssl=verify-full"
+
+
+def asyncpg_addresses(host: str | None) -> list[Any]:
+    """Where asyncpg 0.32.0 would connect for SQLAlchemy's keyword arguments (no network)."""
+    from asyncpg import connect_utils  # type: ignore[import-untyped]  # no stubs
+
+    addrs, _ = connect_utils._parse_connect_dsn_and_args(
+        dsn=None,
+        host=host,
+        port=None,
+        user="vectapilot",
+        password=SECRET,
+        passfile=None,
+        database="vectapilot",
+        ssl="verify-full",
+        service=None,
+        servicefile=None,
+        direct_tls=None,
+        server_settings=None,
+        target_session_attrs=None,
+        krbsrvname=None,
+        gsslib=None,
+    )
+    return list(addrs)
+
+
+def test_the_host_text_is_written_out() -> None:
+    assert POSTGRES_HOST_REQUIRED == HOST_REQUIRED
+
+
+def test_asyncpg_tries_unix_sockets_without_a_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`connect_utils.py:567-574`: the socket directories before `localhost`; a socket address
+    is a `str`, connected with `create_unix_connection` and never TLS (1079-1080, 1142-1144)."""
+    monkeypatch.delenv("PGHOST", raising=False)
+    sockets = [a for a in asyncpg_addresses(None) if isinstance(a, str)]
+    assert sockets[:2] == ["/run/postgresql/.s.PGSQL.5432", "/var/run/postgresql/.s.PGSQL.5432"]
+
+
+def test_asyncpg_reads_pghost_only_without_a_host(monkeypatch: pytest.MonkeyPatch) -> None:
+    """`connect_utils.py:562-565` (`if not host:`): why `PGHOST` needs no refusal once a host is
+    required."""
+    monkeypatch.setenv("PGHOST", "/tmp")  # noqa: S108 (a socket directory, as asyncpg reads it)
+    assert asyncpg_addresses(None) == ["/tmp/.s.PGSQL.5432"]  # noqa: S108 (the socket's path)
+    assert asyncpg_addresses(HOST) == [(HOST, 5432)]
+
+
+def test_sqlalchemy_passes_no_host_for_a_hostless_url_and_keeps_percent_encoding_literal() -> None:
+    from sqlalchemy.dialects.postgresql.asyncpg import PGDialect_asyncpg
+    from sqlalchemy.engine import make_url
+
+    def arguments(url: str) -> dict[str, Any]:
+        found: dict[str, Any] = PGDialect_asyncpg().create_connect_args(make_url(url))[1]  # type: ignore[no-untyped-call]
+        return found
+
+    assert "host" not in arguments(HOSTLESS)
+    assert arguments(HOSTLESS.replace("@/", "@%2Ftmp/"))["host"] == "%2Ftmp"
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        HOSTLESS,
+        HOSTLESS.replace("@/", "@:25060/"),
+        HOSTLESS.replace(f":{SECRET}@/", "@/"),
+        HOSTLESS.replace("@/vectapilot", "@/tmp/vectapilot"),  # the path is the database's
+    ],
+    ids=["no-host", "port-only", "no-password", "path-after-at"],
+)
+def test_a_hostless_url_is_refused(url: str) -> None:
+    assert postgres_tls_problem(url) == HOST_REQUIRED
+
+
+def test_a_percent_encoded_slash_stays_a_literal_host() -> None:
+    # zara's measurement: `%2Ftmp` reaches asyncpg as the text `%2Ftmp`, a DNS name, not a socket.
+    assert postgres_tls_problem(HOSTLESS.replace("@/", "@%2Ftmp/")) is None
+
+
+def test_a_host_starting_with_a_slash_is_refused(monkeypatch: pytest.MonkeyPatch) -> None:
+    """No URL spelling yields one today (pydantic and SQLAlchemy both read `/` as the path), so
+    the parsed host is stood in for: the rule still refuses what asyncpg would treat as a
+    socket (`connect_utils.py:644`)."""
+    from sqlalchemy.engine import make_url
+
+    from vectapilot_api import transport
+
+    real = make_url
+
+    def socket_host(url: str) -> Any:
+        return real(url).set(host="/tmp")  # noqa: S108 (asyncpg's socket directory)
+
+    monkeypatch.setattr(transport, "make_url", socket_host)
+    assert postgres_tls_problem(VERIFIED) == HOST_REQUIRED
+
+
+def test_the_query_and_verify_full_are_named_before_the_host() -> None:
+    assert postgres_tls_problem(HOSTLESS.replace("?ssl=verify-full", "")) == (
+        POSTGRES_VERIFY_FULL_REQUIRED
+    )
+    assert postgres_tls_problem(HOSTLESS + "&host=elsewhere") == POSTGRES_QUERY_REFUSED
+
+
+@pytest.mark.parametrize("environment", TLS)
+def test_require_tls_refuses_a_hostless_url_with_pghost_set(
+    environment: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PGHOST", "/tmp")  # noqa: S108 (a socket directory, as asyncpg reads it)
+    with pytest.raises(InsecureTransport) as refused:
+        db.require_tls(HOSTLESS, environment)
+    assert str(refused.value) == HOST_REQUIRED
+    assert SECRET not in str(refused.value)
+
+
+@pytest.mark.parametrize("environment", PLAIN)
+def test_local_test_and_ci_keep_a_local_socket(environment: str) -> None:
+    db.require_tls(HOSTLESS.removesuffix("?ssl=verify-full"), environment)
+
+
+def test_a_deployed_apis_settings_refuse_a_hostless_url_before_the_rule() -> None:
+    # pydantic's `PostgresDsn` needs a host: the rule is defence in depth for every URL that
+    # reaches `require_tls` some other way (the commands' own sources).
+    with pytest.raises(ValidationError, match="empty host"):
+        deployed_settings("staging", database_url=HOSTLESS)

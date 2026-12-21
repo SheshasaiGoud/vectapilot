@@ -98,7 +98,9 @@ pattern (D11 (a)):
                                                 # no history file; no TLS key log, planted CA, OpenSSL config or TLS version change
    export VECTAPILOT_ENVIRONMENT=staging        # the target: the marker must agree
    export VECTAPILOT_OWNER_ACTOR=<your-slug>    # self-asserted, never an e-mail; not "local"
-   export PGSSLROOTCERT=<path to the provider's CA file>   # [to verify: where to download it]
+   export PGSSLROOTCERT=/absolute/path/to/the-providers-ca.crt   # [to verify: where to download it]
+   export VECTAPILOT_DATABASE_CA_SHA256="$(git show HEAD:deploy/env/staging.env | sed -n 's/^VECTAPILOT_DATABASE_CA_SHA256=//p')"
+                                                # the pin, from the committed template (ledger N11)
    read -rs "PW?owner password (paste): "; echo
    export VECTAPILOT_MIGRATION_DATABASE_URL="postgresql+asyncpg://vectapilot:${PW}@<host>:<port>/vectapilot?ssl=verify-full"
    unset PW
@@ -111,8 +113,33 @@ pattern (D11 (a)):
    `cache purge`) `SSLKEYLOGFILE`, `SSL_CERT_FILE`, `SSL_CERT_DIR` and `OPENSSL_CONF`. The `unset`
    stays as defence in depth, because not every TLS client checks them: on Linux (PR 14's
    runner) the deploy smoke's HTTPS client trusts a CA named by `SSL_CERT_FILE`/`SSL_CERT_DIR`
-   through truststore (and reads `OPENSSL_CONF`'s settings); it never writes a key log.
-   `PGSSLROOTCERT` is set on purpose: it is the trust anchor.
+   through truststore (and reads `OPENSSL_CONF`'s settings); it never writes a key log. Since
+   ledger N12 the smoke refuses those three itself on any `--environment` but local, test and ci
+   (exit 2).
+   `PGSSLROOTCERT` is set on purpose: it is the trust anchor, so it is **required and pinned**
+   (ledger N11). Outside local, test and ci every command and the API refuse to connect unless
+   `PGSSLROOTCERT` is an absolute path (unset or empty, asyncpg would quietly load
+   `~/.postgresql/root.crt` instead; `system` or `~/…` are not special words to asyncpg) to a
+   regular file (never a symbolic link, and writable by neither its group nor others:
+   `chmod 644` or `600` it after the download) of PEM certificates only, and **every**
+   certificate in it has the SHA-256 fingerprint `VECTAPILOT_DATABASE_CA_SHA256` names. Take the
+   pin from the committed template as above, never type it from somewhere else: the point of the
+   pin is that a CA file you did not mean to use is refused. Compare the downloaded file with it
+   once, before the first command (`match` printed, or stop):
+
+   ```sh
+   [ "$(openssl x509 -in "$PGSSLROOTCERT" -noout -fingerprint -sha256 | cut -d= -f2 | tr -d : | tr A-F a-f)" = "$VECTAPILOT_DATABASE_CA_SHA256" ] && echo match
+   ```
+
+   (`openssl x509` reads the first certificate only; a file with more than one is refused unless
+   each is the pinned one.) While the template's value is still empty, every deployed command
+   refuses: fill it first (section 17).
+
+   The URL must name the database's host (zara's S1 on N11): a URL without one, such as
+   `…@/vectapilot?ssl=verify-full`, is refused outside local, test and ci, because asyncpg then
+   reads `PGHOST` or tries Unix sockets (`/run/postgresql`, `/tmp`, …), which never start TLS,
+   so neither `verify-full` nor the pin would apply. With a host in the URL, asyncpg never
+   reads `PGHOST`.
 
    Check also that nothing sits at `~/.postgresql/root.crl` (`ls -la ~/.postgresql/` shows
    it): with `PGSSLCRL` unset asyncpg loads that file as if `PGSSLCRL` named it, so its
@@ -146,10 +173,13 @@ is now unlikely against a local server without TLS.
 - [ ] **Release check, `demo` level** (PR 4), from a clean, full-history checkout of that SHA:
 
   ```sh
-  uv run python -m vectapilot_api.evalgate release --level demo
+  uv run python -m vectapilot_api.evalgate release --level demo --environment staging
   ```
 
-  Last line `release check: passed (demo)`. Exit 0 passed · 1 blocked · 2 unreadable or refused.
+  `--environment` is required (staging or production; missing or anything else exits 2): it
+  names whose committed template's database CA pin is checked (ledger N11, zara's S2), so an
+  unpinned `production.env` never blocks a staging release. Last line
+  `release check: passed (demo)`. Exit 0 passed · 1 blocked · 2 unreadable or refused.
   It refuses to run if any provider key is set in the shell, even an empty one. `demo` checks
   the $0 tier only and cannot see CI's test gates. The deploy checks those for the SHA. `pilot`
   is blocked in M10, and that is the honest state.
@@ -289,6 +319,21 @@ What rollback mode will do, as the plan designs it (sofia B1, R4; planned, not b
   forward (a new release), not a downgrade.
 - Both apps will roll back together.
 - Whether the platform re-runs its pre-deploy job on a rollback is [to verify].
+
+**Before a rollback, or a deploy of an older SHA: the database CA pin** (ledger N17, zara's S3 on
+N11; for PR 14). The pin lives in the committed template, so an older SHA can carry an older
+pin, or an empty one. Compare the two before rolling back:
+
+```sh
+git show <target sha>:deploy/env/staging.env | grep '^VECTAPILOT_DATABASE_CA_SHA256='
+git show origin/main:deploy/env/staging.env | grep '^VECTAPILOT_DATABASE_CA_SHA256='
+```
+
+If they differ, the rolled-back stack refuses every database connection (an old or empty pin
+against today's CA file) unless the rollback renders the pin from `main`'s template, as N6 does
+for `kb reindex` [proposal for PR 14: N17 decides which; until then, stop and ask shesha]. A
+target SHA from before N11 has no pin at all and so cannot connect to a deployed database:
+roll forward instead.
 
 **Before a rollback, or a deploy of an older SHA, while any M11 window is open** (zara B3): the
 hold lives in the image (section 8.3), so an older image can close a window by accident. The
@@ -1210,6 +1255,34 @@ If one fails, D1 returns to shesha.
   retention.
 - [ ] The backend connections of the chosen node (the plan quotes 22 on 1 GiB).
 - [ ] Where to download the CA certificate, and that `verify-full` works with it.
+- [ ] (ledger N11, shesha) The CA's SHA-256 fingerprint: once the database exists, compute it
+  from the downloaded file (section 3's `openssl x509` line; 64 lowercase hex digits) and commit
+  it as `VECTAPILOT_DATABASE_CA_SHA256=` in `deploy/env/staging.env` (and in `production.env`
+  when PR 14 adds it) by a pull request. Until then the value is empty, marked
+  `[to verify on the day; shesha]`, and so: every deployed command and a deployed API refuse to
+  connect (`db.require_tls`, Settings); `evalgate release --environment <env>` blocks at `demo`
+  and `pilot` with that environment's template reason (only the target's: zara's S2); the deploy
+  smoke refuses (exit 2). Never invent a value to get past this. Before committing it,
+  cross-check the CA through a **second channel** (zara's N4): fetch the CA certificate once
+  from the console and once from the API (`doctl databases get-ca <database id>` [to verify on
+  the day: the command and its output format]) and compare both fingerprints; one download
+  alone could be a planted file.
+- [ ] (ledger N17, zara's S3) Whether DigitalOcean's managed Postgres CA is **per project or per
+  cluster** (one pin for staging and production, or one each; and whether a restore to a new
+  node, 10.3, brings a new CA and so a new pin).
+- [ ] (PR 14) The CA file is mounted or baked into the API's, the release task's and every job's
+  container as a **regular file** at an absolute path (no symbolic link, at most 64 KiB, PEM
+  certificates only, and writable by neither its group, others nor the app user: the check
+  refuses `g+w` and `o+w`, zara's N5), `PGSSLROOTCERT` names it, and
+  `VECTAPILOT_DATABASE_CA_SHA256` is rendered from the committed template, never typed into the
+  spec by hand. App Platform has no file mounts [to verify on the day], so PR 14 either bakes
+  the CA into the image (a `COPY` with `--chmod=0444`, then a rebuild when the CA rotates) or
+  writes it at start from a non-secret variable; either way the pin, not the file, is the check.
+  asyncpg re-reads the file at every new connection while the check runs when an engine is
+  built: a file that can change after start-up is outside the check (N11's TOCTOU note; ledger
+  N17's `cadata` proposal closes it).
+- [ ] (PR 14) The deploy workflow passes `--environment` to `evalgate release` (required since
+  zara's S2), and the rollback mode renders the pin as N17 decides.
 - [ ] How the owner's password is reset.
 - [ ] That "users cannot access the `superuser` role" still holds (12).
 - [ ] Whether a restore copies the trusted sources (10.4), and whether the restored cluster
@@ -1300,9 +1373,18 @@ proposal for shesha.
    for the variables named, a TLS key log can never record an owner session and no planted CA,
    OpenSSL configuration or version setting reaches either TLS client. Built 2026-12-18 too
    (ledger N13, N14): `~/.postgresql/root.crl` is refused while `PGSSLCRL` is unset, and local,
-   test and ci accept only local Redis URLs. Still open (proposals, ledger N11-N12): requiring
-   and pinning `PGSSLROOTCERT`, and the deploy smoke's HTTPS client. Keep the `unset` in
-   section 3 either way.
+   test and ci accept only local Redis URLs. Built 2026-12-21 (ledger N11, N12, shesha's
+   choice to build them before PR 14): `PGSSLROOTCERT` is required, absolute and pinned by
+   `VECTAPILOT_DATABASE_CA_SHA256` (the template's value stays empty until shesha fills it on the
+   day, section 17), and the deploy smoke refuses `SSL_CERT_FILE`, `SSL_CERT_DIR` and
+   `OPENSSL_CONF` outside local, test and ci. zara's review (2026-12-21) added: a database URL
+   must name a network host (no Unix socket), the CA file may not be group- or world-writable,
+   and `evalgate release` checks only its `--environment`'s pin. Still open [proposals for
+   shesha]: whether owner commands should read the pin from HEAD's template themselves instead
+   of the shell (today the shell's value is checked against the file, and section 3 takes it
+   from the template); ledger N17 for PR 14 (the rollback's pin source, the CA's scope, one
+   `SSLContext` per engine from the checked bytes, a CA-rotation step); and whether PR 14 runs
+   the smoke as `python -I -m …` (ledger N12). Keep the `unset` in section 3 either way.
 10. **A hold that does not travel with the image** (4.4, 8.3). Recommendation: an M11 ledger row,
     so a rollback can never close an open window by accident.
 

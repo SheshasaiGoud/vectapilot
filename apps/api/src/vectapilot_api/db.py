@@ -45,6 +45,7 @@ from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.transport import (
     postgres_key_log_problem,
     postgres_local_problem,
+    postgres_root_cert_problem,
     postgres_root_crl_problem,
     postgres_tls_env_problem,
     postgres_tls_problem,
@@ -312,8 +313,11 @@ def require_tls(url: str, environment: str) -> None:
     `PGSSLMAXPROTOCOLVERSION` or `OPENSSL_CONF` (`transport.postgres_tls_env_problem`), after the
     key log. Ledger N13 (2026-12-18), last: nor `~/.postgresql/root.crl` while `PGSSLCRL` is unset
     (`transport.postgres_root_crl_problem`: asyncpg loads it as `PGSSLCRL`; the home directory
-    as asyncpg finds it, `pathlib.Path.home()`; inert in the image, which has none). A deployed
-    API's Settings report the same at `create_app` (`_transport_errors`)."""
+    as asyncpg finds it, `pathlib.Path.home()`; inert in the image, which has none). Ledger N11
+    (2026-12-21), after it: `PGSSLROOTCERT` set, absolute and naming a regular file whose every
+    certificate matches `VECTAPILOT_DATABASE_CA_SHA256` (`transport.postgres_root_cert_problem`;
+    the file read once, here). A deployed API's Settings report the same at `create_app`
+    (`_transport_errors`)."""
     if environment in PLAIN_TRANSPORT_ENVIRONMENTS:
         problem = postgres_local_problem(url)
     else:
@@ -322,6 +326,7 @@ def require_tls(url: str, environment: str) -> None:
             or postgres_key_log_problem(os.environ)
             or postgres_tls_env_problem(os.environ)
             or postgres_root_crl_problem(os.environ)
+            or postgres_root_cert_problem(os.environ)
         )
     if problem is not None:
         raise InsecureTransport(problem)

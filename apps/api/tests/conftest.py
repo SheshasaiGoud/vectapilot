@@ -24,6 +24,10 @@ os.environ.pop("PGSSLCRL", None)
 os.environ.pop("PGSSLMINPROTOCOLVERSION", None)
 os.environ.pop("PGSSLMAXPROTOCOLVERSION", None)
 os.environ.pop("OPENSSL_CONF", None)
+# Ledger N11: the database's trust anchor and its pin come from `pinned_database_ca` below, never
+# from a developer's shell.
+os.environ.pop("PGSSLROOTCERT", None)
+os.environ.pop("VECTAPILOT_DATABASE_CA_SHA256", None)
 
 from collections.abc import Iterator, Mapping
 from typing import Any, Final
@@ -42,6 +46,7 @@ from tests.sharding import (
     parse_shard,
     split,
 )
+from tests.tls_certs import PROVIDER_CA, PROVIDER_CA_SHA256
 from vectapilot_api.config import Settings
 from vectapilot_api.main import create_app
 
@@ -229,6 +234,21 @@ def pytest_collection_modifyitems(config: pytest.Config, items: list[pytest.Item
     items[:] = [items[position] for position in keep]
     if deselected:
         config.hook.pytest_deselected(items=deselected)
+
+
+@pytest.fixture(scope="session", autouse=True)
+def pinned_database_ca(tmp_path_factory: pytest.TempPathFactory) -> Iterator[None]:
+    """Ledger N11: outside local, test and ci every database connection needs `PGSSLROOTCERT`
+    naming a CA file whose certificates match `VECTAPILOT_DATABASE_CA_SHA256`. Every test starts
+    in such a process: the public test provider CA written into this run's temporary folder (the
+    repository ignores `*.pem`) and its pin, so a test that builds deployed settings changes only
+    the rule it checks. N11's own tests unset or replace them (`tests/test_root_cert.py`)."""
+    path = tmp_path_factory.mktemp("n11-tls") / "provider-ca.pem"
+    path.write_text(PROVIDER_CA)
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setenv("PGSSLROOTCERT", str(path))
+        patch.setenv("VECTAPILOT_DATABASE_CA_SHA256", PROVIDER_CA_SHA256)
+        yield
 
 
 @pytest.fixture

@@ -35,6 +35,7 @@ import pytest
 
 from scripts import eval_gate, rescore_gate, thresholds_gate
 from tests.test_rescore_gate import commit_all, git, kind, summarize_in_place, write
+from vectapilot_api.deploy.envtemplate import TemplateError, database_ca_pin, parse_template
 from vectapilot_api.evalgate import cli, handwrites, ledgers, measure, release, review
 from vectapilot_api.evalgate import thresholds as th
 from vectapilot_api.evalgate.repo import (
@@ -49,6 +50,7 @@ from vectapilot_api.evalgate.repo import (
 from vectapilot_api.evalgate.targets import RunFacts
 
 REPO: Final = thresholds_gate.REPO_ROOT
+DEMO: Final = ["release", "--level", "demo", "--environment", "staging"]
 STAMP: Final = "20261216T090000Z"
 TEST_RUN: Final = f"{STAMP}-live-test"
 SHA: Final = "c" * 64
@@ -588,6 +590,8 @@ def inputs(*entries: Mapping[str, Any], **changes: Any) -> release.Inputs:
         ledger_lines={"support_qa": 1},
         redteam={},
         hand_writes={h.name: True for h in handwrites.PILOT_HAND_WRITES},
+        environment="staging",
+        database_ca_pin=None,
     )
     return replace(base, **changes)
 
@@ -962,6 +966,8 @@ def test_today_pilot_is_blocked_with_honest_reasons_and_no_invented_number() -> 
             )
         },
         hand_writes={h.name: False for h in handwrites.PILOT_HAND_WRITES},
+        environment="staging",
+        database_ca_pin=today_pin_problem(),
     )
     report = release.decide(today, "pilot")
     got, text = reasons(report), "\n".join(report.output())
@@ -980,7 +986,62 @@ def test_today_pilot_is_blocked_with_honest_reasons_and_no_invented_number() -> 
         f"§6 targets met but not shown at 95 % confidence: 0 of {targets} (target entries; 0 met"
         in text
     )
+    assert EMPTY_PIN in got  # ledger N11: the committed staging pin is empty until the day
     assert report.output()[-1].startswith("release check: BLOCKED at pilot (")
+
+
+# ── Ledger N11: the database CA pin of every committed deployed template ───────────────────
+
+STAGING_TEMPLATE: Final = "deploy/env/staging.env"
+EMPTY_PIN: Final = (
+    "deploy/env/staging.env: VECTAPILOT_DATABASE_CA_SHA256 is empty [to verify on the day;"
+    " shesha]: every database connection on this environment is refused until it holds the"
+    " provider's CA fingerprint (M10 ledger N11)"
+)
+MISSING_PIN: Final = (
+    "deploy/env/staging.env: VECTAPILOT_DATABASE_CA_SHA256 must be present, the provider's CA"
+    " fingerprint (M10 ledger N11)"
+)
+NO_TEMPLATE: Final = (
+    "no committed deploy/env/staging.env at HEAD: nothing pins this environment's database CA"
+    " (M10 ledger N11)"
+)
+PRODUCTION_TEMPLATE: Final = "deploy/env/production.env"
+PRODUCTION_EMPTY_PIN: Final = EMPTY_PIN.replace("staging.env", "production.env")
+PIN: Final = "ab" * 32
+
+
+def today_pin_problem() -> str | None:
+    """The committed staging template's pin as `gather` reads it (the file itself, not HEAD)."""
+    data = (REPO / STAGING_TEMPLATE).read_bytes()
+    try:
+        database_ca_pin(parse_template(data, environment="staging"))
+    except TemplateError as error:
+        return str(error)
+    return None
+
+
+def test_the_committed_staging_pin_is_empty_until_shesha_fills_it() -> None:
+    assert today_pin_problem() == EMPTY_PIN
+
+
+@pytest.mark.parametrize("level", release.LEVELS)
+@pytest.mark.parametrize("problem", [EMPTY_PIN, MISSING_PIN, NO_TEMPLATE])
+def test_both_levels_block_on_the_target_template_without_its_pin(level: Any, problem: str) -> None:
+    report = release.decide(inputs(TARGET, HARD, database_ca_pin=problem), level)
+    assert report.blocked == [problem]
+    assert "database CA pin (ledger N11): deploy/env/staging.env not pinned" in report.lines
+
+
+def test_the_target_environment_is_named_and_its_pinned_template_blocks_nothing() -> None:
+    report = release.decide(inputs(TARGET, environment="production"), "demo")
+    assert report.blocked == []
+    assert "database CA pin (ledger N11): deploy/env/production.env pinned" in report.lines
+    assert report.lines[0].startswith("level demo for production at HEAD ")
+
+
+def test_the_release_environments_are_the_deployed_ones() -> None:
+    assert release.ENVIRONMENTS == ("production", "staging")
 
 
 # ── The command ────────────────────────────────────────────────────────────────────────────
@@ -990,7 +1051,7 @@ def test_a_provider_key_refuses_the_run_naming_it_and_never_its_value(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     monkeypatch.setenv("VOYAGE_API_KEY", "TEST-ONLY-zq5")
-    assert cli.main(["release", "--level", "demo", "--repo", "/nonexistent"]) == 2
+    assert cli.main([*DEMO, "--repo", "/nonexistent"]) == 2
     out = capsys.readouterr().out
     assert "VOYAGE_API_KEY" in out and "zq5" not in out
 
@@ -1000,7 +1061,19 @@ def test_an_empty_provider_key_still_refuses(monkeypatch: pytest.MonkeyPatch) ->
     assert release.provider_keys_present() == ["VECTAPILOT_ANTHROPIC_API_KEY"]
 
 
-@pytest.mark.parametrize("argv", [[], ["release"], ["release", "--level", "prod"]])
+@pytest.mark.parametrize(
+    "argv",
+    [
+        [],
+        ["release"],
+        ["release", "--level", "prod", "--environment", "staging"],
+        ["release", "--level", "demo"],  # zara's S2: the environment is required
+        ["release", "--level", "demo", "--environment", "local"],
+        ["release", "--level", "demo", "--environment", "Staging"],
+        ["release", "--level", "demo", "--environment", ""],
+    ],
+    ids=["none", "no-level", "bad-level", "no-environment", "local", "case", "empty"],
+)
 def test_bad_arguments_exit_2(argv: list[str]) -> None:
     assert cli.main(argv) == 2
 
@@ -1008,7 +1081,7 @@ def test_bad_arguments_exit_2(argv: list[str]) -> None:
 def test_an_unreadable_repository_exits_2(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert cli.main(["release", "--level", "demo", "--repo", str(tmp_path)]) == 2
+    assert cli.main([*DEMO, "--repo", str(tmp_path)]) == 2
     assert capsys.readouterr().out.startswith("release check: cannot run:")
 
 
@@ -1052,6 +1125,7 @@ def e2e_template(tmp_path_factory: pytest.TempPathFactory) -> Path:
     write(root, ".gitignore", "evals/reports/tmp/\n")
     write(root, "evals/thresholds.json", fixture_thresholds(TARGET))
     write(root, "src/a.py", "x = 1\n")
+    write(root, STAGING_TEMPLATE, pinned_template(PIN))
     add_test_run(root, commit_all(root, "code"))
     commit_all(root, "run")
     return root
@@ -1062,7 +1136,9 @@ def repo(e2e_template: Path, tmp_path: Path) -> Path:
     return Path(shutil.copytree(e2e_template, tmp_path / "repo", symlinks=True))
 
 
-def run_cli(root: Path, level: str) -> subprocess.CompletedProcess[str]:
+def run_cli(
+    root: Path, level: str, environment: str = "staging"
+) -> subprocess.CompletedProcess[str]:
     return subprocess.run(  # noqa: S603 (this test's own arguments)
         [
             sys.executable,
@@ -1071,6 +1147,8 @@ def run_cli(root: Path, level: str) -> subprocess.CompletedProcess[str]:
             "release",
             "--level",
             level,
+            "--environment",
+            environment,
             "--repo",
             str(root),
         ],
@@ -1130,6 +1208,77 @@ def test_e2e_a_tracked_change_blocks(repo: Path) -> None:
     write(repo, "src/a.py", "x = 3\n")
     demo = run_cli(repo, "demo")
     assert demo.returncode == 1 and "1 tracked files differ from HEAD" in demo.stdout
+
+
+def pinned_template(pin: str | None, environment: str = "staging") -> str:
+    """A template in the committed format (TEST-ONLY): `pin` None leaves the name out."""
+    return f"VECTAPILOT_ENVIRONMENT={environment}\n" + (
+        "" if pin is None else f"VECTAPILOT_DATABASE_CA_SHA256={pin}\n"
+    )
+
+
+@pytest.mark.parametrize(
+    ("pin", "why"), [("", EMPTY_PIN), (None, MISSING_PIN)], ids=["empty", "missing"]
+)
+def test_e2e_a_committed_template_without_its_pin_blocks_demo(
+    repo: Path, pin: str | None, why: str
+) -> None:
+    write(repo, STAGING_TEMPLATE, pinned_template(pin))
+    commit_all(repo, "the pin")
+    demo = run_cli(repo, "demo")
+    assert demo.returncode == 1
+    assert f"release check: blocked: {why}" in demo.stdout.splitlines()
+    assert demo.stdout.splitlines()[-1] == "release check: BLOCKED at demo (1 reasons)"
+
+
+def test_e2e_an_uncommitted_pin_does_not_count(repo: Path) -> None:
+    write(repo, STAGING_TEMPLATE, pinned_template(""))
+    commit_all(repo, "empty the pin")
+    write(repo, STAGING_TEMPLATE, pinned_template(PIN))  # the working copy only: HEAD decides
+    demo = run_cli(repo, "demo")
+    assert f"release check: blocked: {EMPTY_PIN}" in demo.stdout.splitlines()
+
+
+def test_e2e_a_pin_that_is_not_hex_blocks_naming_the_line_not_the_value(repo: Path) -> None:
+    write(repo, STAGING_TEMPLATE, pinned_template("AB" * 32))
+    commit_all(repo, "an upper-case pin")
+    demo = run_cli(repo, "demo")
+    assert demo.returncode == 1
+    assert (
+        "release check: blocked: deploy/env/staging.env:2: VECTAPILOT_DATABASE_CA_SHA256 must be"
+        " 64 lowercase hex digits (a SHA-256 fingerprint), or empty until it is filled on the day"
+    ) in demo.stdout.splitlines()
+    assert "AB" * 32 not in demo.stdout
+
+
+def test_e2e_only_the_target_environments_pin_counts(repo: Path) -> None:
+    """zara's S2: an unpinned production template never blocks a staging release, and blocks a
+    production one; a missing production template blocks production only."""
+    assert run_cli(repo, "demo", "production").stdout.splitlines()[-2:] == [
+        "release check: blocked: no committed deploy/env/production.env at HEAD: nothing pins"
+        " this environment's database CA (M10 ledger N11)",
+        "release check: BLOCKED at demo (1 reasons)",
+    ]
+    write(repo, PRODUCTION_TEMPLATE, pinned_template("", "production"))
+    commit_all(repo, "an unpinned production template")
+    staging = run_cli(repo, "demo")
+    assert staging.returncode == 0, staging.stdout
+    assert "release check: database CA pin (ledger N11): deploy/env/staging.env pinned" in (
+        staging.stdout.splitlines()
+    )
+    production = run_cli(repo, "demo", "production")
+    assert production.returncode == 1
+    assert f"release check: blocked: {PRODUCTION_EMPTY_PIN}" in production.stdout.splitlines()
+    write(repo, PRODUCTION_TEMPLATE, pinned_template(PIN, "production"))
+    commit_all(repo, "pin production")
+    assert run_cli(repo, "demo", "production").returncode == 0
+
+
+def test_e2e_no_deployed_template_blocks_demo(repo: Path) -> None:
+    (repo / STAGING_TEMPLATE).unlink()
+    commit_all(repo, "drop the template")
+    demo = run_cli(repo, "demo")
+    assert demo.returncode == 1 and f"release check: blocked: {NO_TEMPLATE}" in demo.stdout
 
 
 def test_e2e_a_shallow_or_missing_repository_cannot_run(tmp_path: Path) -> None:
@@ -1245,8 +1394,13 @@ def test_n4_demo_does_not_probe_the_hand_writes(repo: Path) -> None:
     def rescored(_: Path) -> Rescored:
         return Rescored(True, 0, HOLDS_LINE, (), {}, ())
 
-    assert release.gather(repo, level="demo", rescore=rescored, probes=no_probe).hand_writes == {}
-    probed = release.gather(repo, level="pilot", rescore=rescored, probes=lambda: {"x": True})
+    gathered = release.gather(
+        repo, level="demo", environment="staging", rescore=rescored, probes=no_probe
+    )
+    assert gathered.hand_writes == {}
+    probed = release.gather(
+        repo, level="pilot", environment="staging", rescore=rescored, probes=lambda: {"x": True}
+    )
     assert probed.hand_writes == {"x": True}
 
 
@@ -1308,9 +1462,9 @@ def test_n8_a_freeze_without_its_date_is_unreadable() -> None:
 def test_s1_an_unwritable_summary_exits_2_before_any_verdict(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(cli, "gather", lambda repo, level: inputs())
+    monkeypatch.setattr(cli, "gather", lambda repo, level, environment: inputs())
     summary = tmp_path / "no-such-folder" / "summary.md"
-    assert cli.main(["release", "--level", "demo", "--summary", str(summary)]) == 2
+    assert cli.main([*DEMO, "--summary", str(summary)]) == 2
     out = capsys.readouterr().out
     assert out.startswith("release check: cannot run:") and "passed" not in out
 
@@ -1321,18 +1475,18 @@ def test_s1_an_unexpected_error_exits_2_naming_its_type_only(
     def crash(inputs: release.Inputs, level: str) -> release.Report:
         raise ValueError("TEST-ONLY-text-never-printed")
 
-    monkeypatch.setattr(cli, "gather", lambda repo, level: inputs())
+    monkeypatch.setattr(cli, "gather", lambda repo, level, environment: inputs())
     monkeypatch.setattr(cli, "decide", crash)
-    assert cli.main(["release", "--level", "pilot"]) == 2
+    assert cli.main(["release", "--level", "pilot", "--environment", "staging"]) == 2
     assert capsys.readouterr().out == "release check: cannot run: unexpected ValueError\n"
 
 
 def test_s1_the_summary_holds_every_printed_line(
     monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], tmp_path: Path
 ) -> None:
-    monkeypatch.setattr(cli, "gather", lambda repo, level: inputs())
+    monkeypatch.setattr(cli, "gather", lambda repo, level, environment: inputs())
     summary = tmp_path / "summary.md"
-    assert cli.main(["release", "--level", "demo", "--summary", str(summary)]) == 0
+    assert cli.main([*DEMO, "--summary", str(summary)]) == 0
     printed = capsys.readouterr().out.splitlines()
     assert printed[-1] == "release check: passed (demo)"
     assert "\n".join(printed) in summary.read_text("utf-8")

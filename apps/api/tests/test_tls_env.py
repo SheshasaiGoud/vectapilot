@@ -38,6 +38,7 @@ from tests.cache.helpers import SHOP_A, FakeRedis, as_redis
 from tests.conftest import make_settings
 from tests.deployed import TLS_REDIS_URL, deployed_settings
 from tests.test_key_log import ENTRIES, provision_urls, run_preflight_cli
+from tests.tls_certs import PROVIDER_CA, TEST_CA
 from vectapilot_api import db, db_provision, main
 from vectapilot_api.cache.cli import CacheCliSettings
 from vectapilot_api.cache.cli import main as cache_main
@@ -78,47 +79,6 @@ POSTGRES_VARIABLES: Final = (
 )
 EVERY_VARIABLE: Final = (*DEFAULT_CONTEXT, *POSTGRES_VARIABLES)
 
-TEST_CA: Final = """-----BEGIN CERTIFICATE-----
-MIIC5DCCAcygAwIBAgIJAPdGhvpIfW4sMA0GCSqGSIb3DQEBCwUAMB4xHDAaBgNV
-BAMME044IFRlc3QgQXR0YWNrZXIgQ0EwIBcNMjYxMjE4MDU1NjI2WhgPMjEyNjEx
-MjQwNTU2MjZaMB4xHDAaBgNVBAMME044IFRlc3QgQXR0YWNrZXIgQ0EwggEiMA0G
-CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCW+tdfNc2OYUODLJE9pn2z3T8/AJf3
-mLX4EQbumYe5h+nocPJDX33anheNV1viO2v9Gsf8LOdeSGO45Wv2MHUqGHqt5NdM
-FeRMt6wG5b0pL248OMglIF5+1X6I9FwKyF/9cXzigiov/TJiG2g4dgWKmZernaqj
-ZP0f8JAv4O7TLOhtORuLzOyAWUkTXeuzn1be65b+BualUFS+DTz/7TygZv0gzbGJ
-/71u6i2Awhihb9B0fG7GD4wnfPkzDXAwDn/J2JIiKsrpcJ8aoYMd84UORTah6A8P
-LhHFvNIA8TVhzvdQie68akRKyKqY+e5S/p98cQgw3PZnXZjV1PBn5oVRAgMBAAGj
-IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEB
-CwUAA4IBAQAaId4o3eTyxJdofOKobB5atALRMj4fMbB1pbdf9wync9JiLQsAhUsL
-VM/ECjHudn/GZmNEYgv86ShvEGTxzc3Kd+tPjSXMUacN7Cb65rH0rW/r4N0nLLWS
-vK6MDwoGddojkXKYn0B/ObbKVynt4qf69FWh5UTBIA0jpJGtZc84fQY/rzkBKn5w
-hKAPThgkANBOmOsuvKeB7yu+KWz3Er4KnIGWpJXXkqt+sw+KYq82X9HLJ7HMtPFl
-Z5y/8OE03PDyYNYehs0rF8XJkNsqkJfxKZP90JRZh6JWV2A9tMFrfMLjI1QNJa0P
-h+XiBySGaP50wCu/YigDL6QpnQJtDHHB
------END CERTIFICATE-----
-"""
-"""A CA nobody should trust (CN "N8 Test Attacker CA", CA:TRUE, valid to 2126)."""
-PROVIDER_CA: Final = """-----BEGIN CERTIFICATE-----
-MIIC5DCCAcygAwIBAgIJALsSY8JzgU7DMA0GCSqGSIb3DQEBCwUAMB4xHDAaBgNV
-BAMME044IFRlc3QgUHJvdmlkZXIgQ0EwIBcNMjYxMjE4MDYwMDM5WhgPMjEyNjEx
-MjQwNjAwMzlaMB4xHDAaBgNVBAMME044IFRlc3QgUHJvdmlkZXIgQ0EwggEiMA0G
-CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQClhXbgbzmwtGEvtOccPS8m5EFr0YKS
-1IgixmHFCIFcdnCjehaxGejoO0KNXeV9Mx9Ip0xZ0cpchLM6eJzycFOF3dvcJR4e
-GH5C4tS1KogVuVYFXPBV6ySKBhL1GbFZEbVmZSfye+6adzi8Zc399XkVl5dRrcFD
-WLgVNT/BuLdENZ1nmflkXcb2Qus5KhSh8ajTZCue7+g83yZ8o1wsGTpJ6TNqS4BH
-0Nat9+c70W38TOOThTbCXvdhLPXLfcU3LW3cw6pKb7vlHjNqcVt0jT+XJiBqMDqH
-AljMXUb8iwjsEPduyoTrzrQD0jAVy22/hTcpwG8xyBPlNkYupIw9LhklAgMBAAGj
-IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEB
-CwUAA4IBAQBLLQE5fE/kj8MzcL1VJUBcrHGgAgpoEz8mbA05fHUygbxmbgU7Tlg1
-uURr+b0IN8ejM5A/lA20ufv2ltN7REay4cYHQtxMoLFsC7rqIyEIi2ZAMGk9lXWn
-yjFhwRzuGVExot54tDydM9JyTfwH3NwKngwYO8koEQy+Kqq1xXI2r+1Uq0s6mzdp
-f7SVSIC8/uPvOzAT7AZ/JnOOrGxWkuu+snBq8WBqtxzBXyx768GNECEFY/pbqe4c
-cnxxDZN2K4jYJ/mLZ7QuKR24c11DqdqoGQV5WpD67HsJh6hNqFW421nSguGTugWR
-a52d19QI3pg/ku1ot1Gsr78EhfZX/uxS
------END CERTIFICATE-----
-"""
-"""The stand-in for the database provider's CA in `PGSSLROOTCERT` (CN "N8 Test Provider CA")."""
-
 
 class Reached(Exception):
     """An engine factory was called: the transport check let the process through."""
@@ -137,8 +97,10 @@ def factories(monkeypatch: pytest.MonkeyPatch) -> None:
 
 @pytest.fixture
 def clean(monkeypatch: pytest.MonkeyPatch) -> Iterator[pytest.MonkeyPatch]:
-    """None of the variables under test (nor the key log, nor asyncpg's root CA) is set."""
-    for name in (*EVERY_VARIABLE, "PGSSLROOTCERT"):
+    """None of the variables under test (nor the key log) is set. `PGSSLROOTCERT` and its pin
+    stay conftest's (ledger N11 requires them outside local, test and ci); the asyncpg tests set
+    their own root (`provider_root`)."""
+    for name in EVERY_VARIABLE:
         monkeypatch.delenv(name, raising=False)
     yield monkeypatch
 

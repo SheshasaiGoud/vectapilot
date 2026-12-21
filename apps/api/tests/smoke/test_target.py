@@ -281,11 +281,82 @@ def test_on_a_deployed_environment_the_window_comes_from_the_committed_template(
 
 def test_the_committed_staging_template_holds_the_settings_defaults() -> None:
     data = (REPO_ROOT / "deploy" / "env" / "staging.env").read_bytes()
-    checked = staging(lambda e: data)
+    values = parse_template(data, environment="staging").values
     fields = Settings.model_fields
 
-    assert checked.client_limit == fields["session_limit_client_per_minute"].default == 10
-    assert checked.business_limit == fields["session_limit_business_per_minute"].default == 60
+    assert int(values[SESSION_LIMIT_CLIENT]) == fields["session_limit_client_per_minute"].default
+    assert int(values[SESSION_LIMIT_BUSINESS]) == (
+        fields["session_limit_business_per_minute"].default
+    )
+    assert (int(values[SESSION_LIMIT_CLIENT]), int(values[SESSION_LIMIT_BUSINESS])) == (10, 60)
+
+
+# ── Ledger N11: the template's database CA pin ──────────────────────────────────────────────
+
+EMPTY_PIN: Final = (
+    "deploy smoke: refused: deploy/env/staging.env: VECTAPILOT_DATABASE_CA_SHA256 is empty [to"
+    " verify on the day; shesha]: every database connection on this environment is refused until"
+    " it holds the provider's CA fingerprint (M10 ledger N11)"
+)
+
+
+def test_the_committed_staging_template_is_refused_until_its_pin_is_filled(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    """Today's committed file: its pin is empty until shesha fills it on the day, so the smoke
+    refuses (exit 2) rather than report the failed checks of a stack that cannot have started."""
+    data = (REPO_ROOT / "deploy" / "env" / "staging.env").read_bytes()
+    assert refused(argv(), capsys, templates=lambda e: data) == [EMPTY_PIN]
+
+
+def without_pin(data: bytes) -> bytes:
+    return b"".join(
+        line for line in data.splitlines(keepends=True) if b"DATABASE_CA_SHA256" not in line
+    )
+
+
+@pytest.mark.parametrize(
+    ("change", "why"),
+    [
+        (
+            lambda data: without_pin(data) + b"VECTAPILOT_DATABASE_CA_SHA256=\n",
+            EMPTY_PIN.removeprefix("deploy smoke: refused: "),
+        ),
+        (
+            without_pin,
+            "deploy/env/staging.env: VECTAPILOT_DATABASE_CA_SHA256 must be present, the"
+            " provider's CA fingerprint (M10 ledger N11)",
+        ),
+        (
+            lambda data: without_pin(data) + b"VECTAPILOT_DATABASE_CA_SHA256=" + b"AB" * 32 + b"\n",
+            "deploy/env/staging.env:7: VECTAPILOT_DATABASE_CA_SHA256 must be 64 lowercase hex"
+            " digits (a SHA-256 fingerprint), or empty until it is filled on the day",
+        ),
+    ],
+    ids=["empty", "missing", "not-lowercase-hex"],
+)
+def test_a_deployed_smoke_needs_the_templates_pin(
+    capsys: pytest.CaptureFixture[str], change: Callable[[bytes], bytes], why: str
+) -> None:
+    data = change(template())
+    assert refused(argv(), capsys, templates=lambda e: data) == [f"deploy smoke: refused: {why}"]
+    assert "AB" * 32 not in why
+
+
+def test_a_local_smoke_reads_no_template_and_needs_no_pin() -> None:
+    def no_template(environment: str) -> bytes | None:
+        raise AssertionError("a local smoke read a template")
+
+    checked = target(
+        environment="test",
+        widget_origin=LOCAL_WIDGET,
+        staff_origin=LOCAL_STAFF,
+        businesses=BUSINESSES,
+        client_limit=CLIENT_LIMIT,
+        business_limit=BUSINESS_LIMIT,
+        templates=no_template,
+    )
+    assert checked.limits_from == "the arguments"
 
 
 @pytest.mark.parametrize(

@@ -1,4 +1,5 @@
-"""`uv run python -m vectapilot_api.evalgate release --level demo|pilot` (see `cli.py`)."""
+"""`uv run python -m vectapilot_api.evalgate release --level demo|pilot --environment ENV` (see
+`cli.py`)."""
 
 import sys
 

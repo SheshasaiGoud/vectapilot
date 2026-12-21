@@ -27,7 +27,8 @@ from pydantic import ValidationError
 from tests.conftest import make_settings
 from tests.deployed import deployed_settings
 from tests.test_key_log import ENTRIES, run_preflight_cli
-from tests.test_tls_env import PROVIDER_CA, TEST_CA, asyncpg_context, subjects
+from tests.test_tls_env import asyncpg_context, subjects
+from tests.tls_certs import PROVIDER_CA, TEST_CA
 from vectapilot_api import db, db_provision, main
 from vectapilot_api.db import InsecureTransport, require_markers, require_tls
 from vectapilot_api.transport import (
@@ -59,13 +60,13 @@ HOME_NAME: Final = "n13-canary-home"
 @pytest.fixture
 def home(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[Path]:
     """`$HOME` (what `Path.home()` reads first, asyncpg's lookup) an empty directory, and none
-    of the TLS variables set."""
+    of the TLS variables set but `PGSSLROOTCERT` and its pin, conftest's file outside this home
+    (ledger N11 requires them outside local, test and ci)."""
     directory = tmp_path / HOME_NAME
     directory.mkdir()
     monkeypatch.setenv("HOME", str(directory))
     for name in (
         "PGSSLCRL",
-        "PGSSLROOTCERT",
         "PGSSLMINPROTOCOLVERSION",
         "PGSSLMAXPROTOCOLVERSION",
         "OPENSSL_CONF",

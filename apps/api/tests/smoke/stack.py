@@ -111,6 +111,10 @@ def argv(
     return args
 
 
+TEMPLATE_PIN: Final = "ab" * 32
+"""A pin's shape (ledger N11): the smoke checks the template holds one, never its value."""
+
+
 def template(
     client_limit: int = CLIENT_LIMIT,
     business_limit: int = BUSINESS_LIMIT,
@@ -124,6 +128,7 @@ def template(
         "VECTAPILOT_EMBEDDINGS_DIMENSION=1024\n"
         f"VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE={client_limit}\n"
         f"VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE={business_limit}\n"
+        f"VECTAPILOT_DATABASE_CA_SHA256={TEMPLATE_PIN}\n"  # ledger N11: a filled pin (TEST-ONLY)
     ).encode()
 
 

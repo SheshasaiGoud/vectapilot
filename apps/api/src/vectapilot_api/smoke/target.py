@@ -33,6 +33,22 @@ builds one or raises `Refused`, whose message names rules and arguments, never a
   N is at most `MAX_CLIENT_WINDOW` [proposal]: the check sends N + 1 session creations. M must be
   larger than N, or a 429 at N + 1 could come from the business's window and prove nothing about
   the client's (Settings already requires client <= business; equal is the case refused here).
+- **The database CA pin** (ledger N11): on a deployed environment the same template must hold
+  `VECTAPILOT_DATABASE_CA_SHA256` with a value (`envtemplate.database_ca_pin`). The smoke opens no
+  database, but PR 14 renders the stack's pin from this file, and with it empty or missing every
+  database connection of that stack is refused: the smoke says so first (exit 2) instead of
+  reporting the failed checks of a stack that cannot have started.
+- **The TLS environment** (ledger N12, zara's review of N8's follow-up): outside
+  `config.PLAIN_TRANSPORT_ENVIRONMENTS` none of `SMOKE_TLS_ENV_VARS` may be set, an empty value
+  included (`tls_env_problem`, checked by `cli.py` once the target is known). The client passes
+  `trust_env=False`, so httpx2 reads neither `SSL_CERT_FILE` nor `SSL_CERT_DIR` itself, but on
+  Linux (PR 14's runner) truststore loads OpenSSL's default verify paths
+  (`truststore/_openssl.py:36-38`), which those two replace, and OpenSSL applies `OPENSSL_CONF`
+  to every context: a CA planted there could fake a green smoke. `SSLKEYLOGFILE` is not refused:
+  only `ssl.create_default_context()` copies it into a context, and the smoke's client never
+  builds one (httpx2 with `trust_env=False` builds a `truststore.SSLContext`, a plain context);
+  a key log would expose the smoke's own synthetic traffic, never make it pass
+  (`tests/smoke/test_tls_env.py` pins both).
 
 The paid and live flags (`PAID_FLAGS`) and a provider key in the process environment are refused
 before anything else (`cli.py`): the smoke never needs either.
@@ -41,7 +57,7 @@ before anything else (`cli.py`): the smoke never needs either.
 import ipaddress
 import re
 import socket
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Final, get_args
 from urllib.parse import urlsplit
@@ -49,6 +65,7 @@ from urllib.parse import urlsplit
 from vectapilot_api.config import (
     DEPLOYED_ENVIRONMENTS,
     LOCAL_ENVIRONMENTS,
+    PLAIN_TRANSPORT_ENVIRONMENTS,
     PROCESS_ENV_ONLY,
     PROVIDER_KEY_ENV_VARS,
     SMOKE_ENVIRONMENTS,
@@ -58,8 +75,15 @@ from vectapilot_api.deploy.envtemplate import (
     SESSION_LIMIT_BUSINESS,
     SESSION_LIMIT_CLIENT,
     TemplateError,
+    database_ca_pin,
     parse_template,
     template_path,
+)
+from vectapilot_api.transport import (
+    DEFAULT_CONTEXT_ENV_VARS,
+    KEY_LOG_VARIABLE,
+    OPENSSL_CONFIG_ENV_VARS,
+    variables_set,
 )
 
 ENVIRONMENTS: Final[tuple[str, ...]] = get_args(Environment)
@@ -89,6 +113,17 @@ PROVIDER_KEYS: Final = tuple(
 """As the release check's (`evalgate.release.PROVIDER_KEYS`): a provider key under any name the
 code or an SDK reads; its presence, even empty, in any letter case, refuses the run."""
 FORBIDDEN_CHARACTERS: Final = re.compile(r"[\s`]")
+SMOKE_TLS_ENV_VARS: Final = (
+    *(name for name in DEFAULT_CONTEXT_ENV_VARS if name != KEY_LOG_VARIABLE),
+    *OPENSSL_CONFIG_ENV_VARS,
+)
+"""Ledger N12: what could change what the smoke's HTTPS client trusts or how it negotiates on
+Linux (module docstring): `SSL_CERT_FILE`, `SSL_CERT_DIR` and `OPENSSL_CONF`, never the key log."""
+SMOKE_TLS_ENV_REFUSED: Final = (
+    "{names} must not be set when --environment is not local, test or ci, empty included: on"
+    " Linux the smoke's HTTPS client trusts a CA they name and applies OpenSSL's configuration,"
+    " so a green smoke could be faked (M10 ledger N12): unset them"
+)
 
 Templates = Callable[[str], bytes | None]
 """`environment` -> its committed template's bytes at HEAD, or None (`envtemplate`)."""
@@ -198,16 +233,32 @@ def _template_limits(environment: str, templates: Templates) -> tuple[int, int, 
             " from its template"
         )
     try:
-        values = parse_template(data, environment=environment).values
+        parsed = parse_template(data, environment=environment)
     except TemplateError as error:
         raise Refused(str(error)) from None
+    values = parsed.values
     limits: list[int] = []
     for name in (SESSION_LIMIT_CLIENT, SESSION_LIMIT_BUSINESS):
         raw = values.get(name)
         if raw is None or not raw.isdigit():
             raise Refused(f"{where} must set {name} to a whole number")
         limits.append(int(raw))
+    try:
+        database_ca_pin(parsed)  # ledger N11 (module docstring): present and filled
+    except TemplateError as error:
+        raise Refused(str(error)) from None
     return limits[0], limits[1], where
+
+
+def tls_env_problem(environment: str, environ: Mapping[str, str]) -> str | None:
+    """Why `environ` (the process's) could fake a green smoke against `environment`, or None
+    (ledger N12, module docstring): outside `PLAIN_TRANSPORT_ENVIRONMENTS` any of
+    `SMOKE_TLS_ENV_VARS` set. Fixed text naming the variables, never a value."""
+    if environment in PLAIN_TRANSPORT_ENVIRONMENTS:
+        return None
+    if found := variables_set(environ, SMOKE_TLS_ENV_VARS):
+        return SMOKE_TLS_ENV_REFUSED.format(names=", ".join(found))
+    return None
 
 
 def target(
