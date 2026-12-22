@@ -5,6 +5,7 @@ each input line written before its send, only the allowed routes, and the typed 
 import dataclasses
 import io
 import json
+import platform
 import re
 import shutil
 from collections.abc import Callable, Iterator
@@ -35,6 +36,7 @@ from tests.convoeval.helpers import (
     turn,
     write_sessions,
 )
+from tests.interpreter_checks import assert_recorded, assert_rescored_from_run_json
 from vectapilot_api.convoeval import runs
 from vectapilot_api.convoeval.cli import main
 from vectapilot_api.convoeval.driver import ALLOWED_PATHS, WARMUP_ROUNDS, Refused, loopback_url
@@ -281,6 +283,27 @@ def test_a_dry_run_end_to_end(tmp_path: Path) -> None:
     assert "TEST-ONLY" not in texts
     assert [p.name for p, t in files.items() if TRACE_CANARY in t] == [JOIN_FILE]
     assert dataset_dir.exists()
+
+
+def test_a_dry_run_records_its_interpreter(tmp_path: Path) -> None:
+    """Ledger N18 (B): run.json, summary.md and summary.json state the driver's interpreter
+    (`driver_python_version`; the API is another process); `summarize` takes it from run.json."""
+    _, root = _repo(tmp_path)
+    fake = FakeWidget(search_root=_reports(root))
+    assert _run(_io(root, fake), "--business", PAWS)[0] == 0
+    run_dir = next((_reports(root) / "tmp" / "conversations").iterdir())
+    summaries = ("summary.md", "summary.json")
+    key = "driver_python_version"  # zara's S2: the driver's, not the measured API's
+    assert_recorded(run_dir, summaries, key=key)
+    running = platform.python_version()
+    assert f"- Python {running} (the driver's; the API's is not recorded)" in (
+        (run_dir / "summary.md").read_text("utf-8").splitlines()
+    )
+    run_json = json.loads((run_dir / RUN_FILE).read_text("utf-8"))
+    assert "python_version" not in run_json  # one name only
+    assert_rescored_from_run_json(
+        run_dir, summaries, lambda: main(["summarize", str(run_dir)], out=io.StringIO()), key=key
+    )
 
 
 def test_a_confirm_after_no_proposal_is_skipped_without_a_request(tmp_path: Path) -> None:

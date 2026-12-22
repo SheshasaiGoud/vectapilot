@@ -83,6 +83,7 @@ from vectapilot_api.convoeval.summary import (
     write_summary,
 )
 from vectapilot_api.evalrun.ledger import append_ledger
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import GitInfo, confirmed, read_git, stdout_is_terminal
 
 PROG: Final = "python -m vectapilot_api.convoeval"
@@ -340,6 +341,7 @@ async def _drive_business(
             freeze_sha256=_sha256(freeze) if freeze.is_file() else None,
             commit=git.commit,
             uncommitted_changes=git.uncommitted_changes,
+            driver_python_version=running_python(),
             environment=environment,
             base_url=base_url,
             business_id=business,

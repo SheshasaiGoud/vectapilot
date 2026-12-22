@@ -40,6 +40,7 @@ from tests.extraction.standins import (
 )
 from tests.extraction.standins import run as run_service
 from tests.intenteval.harness_helpers import FakeRepo
+from tests.interpreter_checks import assert_recorded, assert_rescored_from_run_json
 from vectapilot_api.evalrun.budget import record_for
 from vectapilot_api.evalrun.ledger import parse_ledger
 from vectapilot_api.extracteval import runs
@@ -128,6 +129,18 @@ def test_a_dry_run_scores_every_fixture_and_labels_itself(
     assert summary.splitlines()[2].startswith(f"**{DRY_LABEL}**")
     assert "DRY RUN: a scripted fake model over fixture documents" in out
     assert "(DRY RUN: git ignores it)" in out
+
+
+def test_a_dry_run_records_its_interpreter(tmp_path: Path) -> None:
+    """Ledger N18 (B): run.json and summary.md state the interpreter; `summarize` takes it from
+    run.json; the fingerprint never sees it."""
+    repo, folder, code = run_dry(tmp_path)
+    assert code == 0
+    assert_recorded(folder, (SUMMARY_MD,))
+    assert "python_version" not in read_run(folder).fingerprint.model_dump_json()
+    assert_rescored_from_run_json(
+        folder, (SUMMARY_MD,), lambda: harness_main(["summarize", str(folder)], io_for(repo))
+    )
 
 
 def test_a_dry_run_shows_e3_failures_and_the_invariant_check_by_id(tmp_path: Path) -> None:

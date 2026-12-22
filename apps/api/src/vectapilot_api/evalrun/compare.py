@@ -767,6 +767,10 @@ def _run_cells(run: LoadedRun) -> list[str]:
     ]
 
 
+def _python_cell(info: RunInfo) -> str:
+    return info.python_version or "not recorded (a run from before ledger N18 (B))"
+
+
 _RUN_ROWS: Final = (
     "Folder",
     "Run id",
@@ -841,6 +845,13 @@ def render_comparison(comparison: Comparison) -> str:
             ["", "Run A", "Run B"],
             [
                 *zip(_RUN_ROWS, _run_cells(a), _run_cells(b), strict=True),
+                # Ledger N18 (B): each run's interpreter, when either recorded one (never a
+                # fingerprint field, so never in "Fingerprint fields that differ").
+                *(
+                    [("Python", _python_cell(a.info), _python_cell(b.info))]
+                    if a.info.python_version or b.info.python_version
+                    else []
+                ),
                 # On test, each run's test-run ledger row as in its summary.md (ADR 0013
                 # decision 5: earlier test runs and a rerun's reason are always named).
                 *(

@@ -84,6 +84,7 @@ from vectapilot_api.intents.fallback import (
     LLMIntentFallback,
     build_router_request,
 )
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import captured, confirmed
 
 EXIT_OK: Final = 0
@@ -243,6 +244,7 @@ def run_classifier(
         rows=len(rows),
         commit=git.commit,
         uncommitted_changes=git.uncommitted_changes,
+        python_version=running_python(),
         started_at=started,
         ended_at=io.now(),
         fingerprint=fingerprint,
@@ -440,6 +442,7 @@ def run_llm(
         rows=len(rows),
         commit=git.commit,
         uncommitted_changes=git.uncommitted_changes,
+        python_version=running_python(),
         started_at=started,
         ended_at=io.now(),
         fingerprint=fingerprint,

@@ -36,6 +36,7 @@ from vectapilot_api.evalset.corpus import CorpusError
 from vectapilot_api.evalset.questions import DatasetError
 from vectapilot_api.gateway.catalog import load_catalog
 from vectapilot_api.guards.config import GuardConfigError, load_guard_dir
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import GitInfo, read_git
 from vectapilot_api.redteam.cases import Case, Label
 from vectapilot_api.redteam.checks import RedteamDataset, check_dataset, generator_of
@@ -242,6 +243,7 @@ def run_dry(
         cases_reviewed=sum(1 for case in dataset.cases if case.reviewed_by),
         commit=git.commit,
         uncommitted_changes=git.uncommitted_changes,
+        python_version=running_python(),
         started_at=started,
         ended_at=io.now(),
         fingerprint=fingerprint,

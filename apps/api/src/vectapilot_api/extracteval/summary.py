@@ -54,6 +54,7 @@ from vectapilot_api.extracteval.metrics import (
     ScoredField,
 )
 from vectapilot_api.extracteval.runinfo import DRY_LABEL, DocumentLine, ExtractRunInfo
+from vectapilot_api.interpreter import python_line
 from vectapilot_api.measure.latency import latency_summary
 
 LATENCY_MIN_N: Final = 20
@@ -212,6 +213,7 @@ def header(info: ExtractRunInfo, documents: Sequence[DocumentLine], context: Con
         f" {'yes' if info.dataset_committed else 'NO'} · split: {split}",
         f"- Commit {info.commit[:12]}"
         + (" (with uncommitted changes)" if info.uncommitted_changes else ""),
+        *([f"- {line}"] if (line := python_line(info.python_version)) else []),
         f"- Fingerprint {info.fingerprint_sha256[:12]}: prompt {fp.extract_prompt_version}, rules"
         f" {fp.extraction_rules_version}, alias {fp.alias} → {fp.model}, catalog"
         f" {fp.catalog_version}; limits: {limits.max_bytes} bytes, {limits.max_pages} pages,"

@@ -12,6 +12,7 @@ import functools
 import io
 import json
 import os
+import platform
 import shutil
 import signal
 import subprocess
@@ -282,6 +283,9 @@ def test_a_dry_run_of_the_dataset_writes_a_summary(
     assert (summary["calls_made"], summary["distinct_calls"], summary["partial"]) == (24, 24, False)
     assert summary["run"]["provider"] == "fake"
     assert summary["labels"][0].startswith("dry run")
+    # Ledger N18 (B): the run states its interpreter, in summary.json and summary.md.
+    assert summary["run"]["python_version"] == platform.python_version()
+    assert f"| Python | {platform.python_version()} |" in (run_dir / "summary.md").read_text()
     assert summary["feeds_note"] is False
     [small] = [a for a in summary["per_alias"] if a["alias"] == "small"]
     assert small["forced_repairs"][0]["result"] == "repair worked"

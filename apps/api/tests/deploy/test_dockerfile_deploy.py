@@ -3,7 +3,7 @@
 The image itself is checked in CI's `deploy image` job (scripts/deploy_image_check.py inside the
 image). These pin what can be read without building it:
 - every base image by digest, both Python stages on the same one, Node's major equal to
-  `.nvmrc`, uv equal to CI's setup-uv;
+  `.nvmrc`, uv equal to CI's setup-uv and to the dev image's (tag and digest);
 - the runtime stage copies exactly the expected sources, root-owned (no `--chown`, `--chmod`),
   and ends as `USER app` (never root);
 - dependencies from the lock without dev tools, `npm ci` and the product build;
@@ -117,15 +117,99 @@ def test_node_is_the_nvmrc_major(deploy: dict[str, list[tuple[str, str]]]) -> No
     assert node.startswith(f"node:{major}.")
 
 
+SETUP_UV_VERSION: Final = re.compile(
+    r"uses: astral-sh/setup-uv@(?P<sha>[0-9a-f]{40}) # v[0-9.]+\n        with:\n"
+    r"          version: \"(?P<version>[^\"]+)\""
+)
+"""The pinned SHA and the `version` input right under each setup-uv step (its first `with:`)."""
+
+SETUP_UV_NEWEST_KNOWN: Final = {"1db35dd8eee11c5894872e0b383ae6c406cf738d": (0, 13, 9)}
+"""Per pinned setup-uv SHA, the newest uv in its `src/download/checksum/known-checksums.json`
+(v10.4.0, "update known checksums for 0.13.9"; read with `gh api` on 2026-12-22, ledger N18).
+For a uv missing from that table, setup-uv's `checksum.ts` falls back to the checksum in the
+manifest it downloads alongside, so the hash is no longer one pinned in our SHA (zara's N2): a
+newer `version` needs a setup-uv bump first, and a new SHA needs its row here."""
+
+
+def release(version: str) -> tuple[int, ...]:
+    assert re.fullmatch(r"[0-9]+\.[0-9]+\.[0-9]+", version), version
+    return tuple(int(part) for part in version.split("."))
+
+
+def setup_uv_problems(workflow: str) -> list[str]:
+    """Each setup-uv step whose SHA has no row in `SETUP_UV_NEWEST_KNOWN`, or whose `version` is
+    newer than the newest uv that SHA's checksum table lists."""
+    problems = []
+    for match in SETUP_UV_VERSION.finditer(workflow):
+        newest = SETUP_UV_NEWEST_KNOWN.get(match["sha"])
+        if newest is None:
+            problems.append(f"setup-uv@{match['sha'][:12]}: no newest known uv recorded")
+        elif release(match["version"]) > newest:
+            problems.append(
+                f"setup-uv@{match['sha'][:12]}: uv {match['version']} is newer than"
+                f" {'.'.join(map(str, newest))}, the newest in its checksum table"
+            )
+    return problems
+
+
+def uv_images(text: str) -> list[str]:
+    """Every `COPY --from=…astral-sh/uv…` source in a Dockerfile, as written."""
+    return [
+        arguments.split()[0].removeprefix("--from=")
+        for keyword, arguments in instructions(text)
+        if keyword == "COPY" and "astral-sh/uv" in arguments
+    ]
+
+
 def test_uv_is_ci_and_compose_version(deploy: dict[str, list[tuple[str, str]]]) -> None:
-    uv = next(
-        arguments.split()[0]
+    """One uv everywhere (ledger N18 (B)): the deploy image's, the dev image's (the same tag and
+    digest) and every setup-uv step's `version`, so the uv that locks and syncs on CI is the one
+    inside both images."""
+    uvs = [
+        arguments.split()[0].removeprefix("--from=")
         for keyword, arguments in deploy["build"]
         if keyword == "COPY" and "astral-sh/uv" in arguments
-    )
+    ]
+    assert len(uvs) == 1
+    uv = uvs[0]
+    assert PINNED.fullmatch(uv), uv
     version = uv.split(":")[1].split("@")[0]
-    assert f'version: "{version}"' in WORKFLOW.read_text("utf-8")
-    assert f"ghcr.io/astral-sh/uv:{version} " in DEV_DOCKERFILE.read_text("utf-8")
+    workflow = WORKFLOW.read_text("utf-8")
+    setup_uv = [match["version"] for match in SETUP_UV_VERSION.finditer(workflow)]
+    assert len(setup_uv) == workflow.count("uses: astral-sh/setup-uv@") == 5
+    assert set(setup_uv) == {version}
+    assert uv_images(DEV_DOCKERFILE.read_text("utf-8")) == [uv]
+    assert setup_uv_problems(workflow) == []
+
+
+@pytest.mark.parametrize(
+    ("version", "sha", "problem"),
+    [
+        ("0.13.9", "1db35dd8eee11c5894872e0b383ae6c406cf738d", None),
+        ("0.13.1", "1db35dd8eee11c5894872e0b383ae6c406cf738d", None),
+        (
+            "0.13.10",
+            "1db35dd8eee11c5894872e0b383ae6c406cf738d",
+            "setup-uv@1db35dd8eee1: uv 0.13.10 is newer than 0.13.9, the newest in its checksum"
+            " table",
+        ),
+        (
+            "0.14.0",
+            "1db35dd8eee11c5894872e0b383ae6c406cf738d",
+            "setup-uv@1db35dd8eee1: uv 0.14.0 is newer than 0.13.9, the newest in its checksum"
+            " table",
+        ),
+        ("0.13.9", "f" * 40, "setup-uv@ffffffffffff: no newest known uv recorded"),
+    ],
+)
+def test_a_uv_past_setup_uvs_checksum_table_is_refused(
+    version: str, sha: str, problem: str | None
+) -> None:
+    step = (
+        f"      - uses: astral-sh/setup-uv@{sha} # v10.4.0\n        with:\n"
+        f'          version: "{version}" # x\n'
+    )
+    assert setup_uv_problems(step) == ([] if problem is None else [problem])
 
 
 def test_the_runtime_copies_exactly_the_expected_sources(

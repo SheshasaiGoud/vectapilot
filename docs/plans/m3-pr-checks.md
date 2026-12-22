@@ -202,6 +202,9 @@ About 12 merges, 2 of them hand-writes, plus the close-out's folder PRs. shesha 
      catalog (with the note marking those costs stale) and bumping it and re-running M2's vector
      dev run (paid).
    - Tripwire: PR 5's fingerprint pin turns CI red on any catalog or prompt bump.
+   - The interpreter is not frozen (ledger N18 (B), shesha 2026-12-22: 3.12.15 to 3.12.16 inside
+     the window, recorded rather than waited for): every run's `run.json` records
+     `python_version`, outside the fingerprint, and the summary shows it.
 2. **M2's test run on M2's dev code** [D3]. shesha runs M2's live test run on the branch
    that adds only the dev folder on top of the dev run's commit (`m2/close-out`, as suggested in
    M2). M3 merges on `main` then cannot affect it.

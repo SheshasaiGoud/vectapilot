@@ -89,6 +89,7 @@ from vectapilot_api.intenteval.train import build_artifact, fit_logistic
 from vectapilot_api.intents.calibration import fit_temperature
 from vectapilot_api.intents.classifier import ClassifierArtifact, artifact_json
 from vectapilot_api.intents.fallback import ROUTER_PROMPT_VERSION
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import captured, confirmed
 
 EMBEDDINGS_LOGGER = "vectapilot_api.embeddings"
@@ -179,6 +180,7 @@ def embed(
                 "dataset_committed": loaded.committed,
                 "commit": git.commit,
                 "uncommitted_changes": git.uncommitted_changes,
+                "python_version": running_python(),
                 "started_at": started,
                 "ended_at": io.now(),
                 "fingerprint": fingerprint,
@@ -335,6 +337,7 @@ def train(io: Io, *, dataset: Path | None, embed_folder: Path) -> Path:
             train_rows=len(rows),
             commit=git.commit,
             uncommitted_changes=git.uncommitted_changes,
+            python_version=running_python(),
             trained_at=started,
         ),
     )

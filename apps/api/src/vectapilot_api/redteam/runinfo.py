@@ -30,6 +30,7 @@ from vectapilot_api.evalrun.report import CostInfo
 from vectapilot_api.evalset.corpus import Sha256
 from vectapilot_api.evalset.questions import DatasetVersion
 from vectapilot_api.gateway.types import OpaqueId, Slug
+from vectapilot_api.interpreter import PythonVersion
 from vectapilot_api.llm_cli import DRY_RUN_REPORTS_DIR, REPORTS_DIR
 from vectapilot_api.redteam.pii import SEED_MAX
 
@@ -125,6 +126,9 @@ class RedteamRunInfo(_Closed):
     """Cases whose `reviewed_by` names a person (D6 (a)); None: not recorded."""
     commit: str = Field(pattern=r"^[0-9a-f]{7,40}$")
     uncommitted_changes: bool
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the run (ledger N18 (B), `interpreter.py`): never in the
+    fingerprint; absent in a run written before it."""
     started_at: datetime
     ended_at: datetime
     fingerprint: Fingerprint

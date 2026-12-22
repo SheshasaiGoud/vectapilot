@@ -256,11 +256,11 @@ def test_another_python_patch_is_refused(tree: Path, capsys: pytest.CaptureFixtu
     assert lines[-1] == REFUSED
 
 
-@pytest.mark.parametrize("expected", ["", "3.12", "3.12.15 ", ">=3.12", "3.12.15rc1", "v3.12.15"])
+@pytest.mark.parametrize("expected", ["", "3.12", "3.12.16 ", ">=3.12", "3.12.16rc1", "v3.12.16"])
 def test_a_python_version_that_is_not_one_release_is_refused(expected: str) -> None:
     """CI's `sed` finding no tag gives "": refused, never read as "any version"."""
-    assert interpreter_problems(expected, running="3.12.15") == [
-        f"--python-version {expected!r}: not one exact version such as 3.12.15"
+    assert interpreter_problems(expected, running="3.12.16") == [
+        f"--python-version {expected!r}: not one exact version such as 3.12.16"
     ]
 
 

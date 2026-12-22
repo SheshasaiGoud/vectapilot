@@ -29,6 +29,7 @@ from dataclasses import dataclass
 from typing import Final
 
 from vectapilot_api.evalrun.budget import usd
+from vectapilot_api.interpreter import python_line
 from vectapilot_api.measure.latency import latency_summary
 from vectapilot_api.tooleval.metrics import (
     DECISION_HANDOFF_REASONS,
@@ -113,6 +114,7 @@ def header(info: ToolRunInfo, lines: Sequence[ResultLine]) -> list[str]:
         f" {'yes' if info.dataset_committed else 'NO'} · split: {split}",
         f"- Commit {info.commit[:12]}"
         + (" (with uncommitted changes)" if info.uncommitted_changes else ""),
+        *([f"- {line}"] if (line := python_line(info.python_version)) else []),
         f"- Fingerprint {info.fingerprint_sha256[:12]}: prompt {fp.agent_prompt_version}, alias"
         f" {fp.alias} → {fp.model}, catalog {fp.catalog_version}; limits: {limits.max_steps}"
         f" steps, turn {limits.turn_timeout_s:g} s, attempt {limits.attempt_timeout_s:g} s,"

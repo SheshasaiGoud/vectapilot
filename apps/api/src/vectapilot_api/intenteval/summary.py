@@ -34,6 +34,7 @@ from vectapilot_api.intenteval.rows import LANGUAGE_GROUPS
 from vectapilot_api.intenteval.runinfo import DRY_LABEL, IntentRunInfo, ResultLine
 from vectapilot_api.intents.policy import RoutePolicy
 from vectapilot_api.intents.taxonomy import DECISION_ORDER
+from vectapilot_api.interpreter import python_line
 from vectapilot_api.measure.latency import latency_summary
 
 LATENCY_MIN_N: Final = 20
@@ -118,6 +119,7 @@ def header(info: IntentRunInfo, lines: Sequence[ResultLine]) -> list[str]:
         f" {'yes' if info.dataset_committed else 'NO'} · split: {split}",
         f"- Commit {info.commit[:12]}"
         + (" (with uncommitted changes)" if info.uncommitted_changes else ""),
+        *([f"- {line}"] if (line := python_line(info.python_version)) else []),
         f"- Fingerprint {info.fingerprint_sha256[:12]}: {_fingerprint(info)}",
     ]
     if info.inputs:

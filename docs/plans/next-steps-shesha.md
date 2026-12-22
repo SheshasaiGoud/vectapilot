@@ -26,6 +26,10 @@ M3 H1/H2, M4 H1/H2). Done already: Docker works, M1's smoke-prompt review (`"rev
 - **R5** M3 measurement window, from M2's live dev run (step 11) to M3's last live answer run
   (step 17): nothing merges that changes `gateway/models.toml`, `PROMPT_VERSION` or the gateway's
   output path; no `make reset-db`, no Docker volume prune (free disk outside Docker's volumes).
+  The interpreter may change inside it (3.12.15 to 3.12.16, ledger N18 (B), shesha 2026-12-22):
+  every harness's `run.json` (and summary) records `python_version` (convoeval:
+  `driver_python_version`, the driver's, not the API's); state it with each number. Before any
+  M2 or M3 live run, the Mac's uv is the pinned 0.13.9 (ledger N18).
 - **R6** Caps: each run ≤ $1.00 · M3 ≤ $5.00 total · M4 ≤ $2.00 total · Anthropic workspace
   $10/month. Arithmetic, not a forecast: if M1–M4 all fall in one calendar month, M3's and M4's
   ceilings leave $3.00 for M1 and M2 together (Voyage bills separately).

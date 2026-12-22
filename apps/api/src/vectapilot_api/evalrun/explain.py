@@ -66,6 +66,7 @@ from vectapilot_api.embeddings.base import EmbeddingSpec
 from vectapilot_api.embeddings.fake import FakeEmbedder
 from vectapilot_api.embeddings.runner import EmbeddingRunner, batch_deadline_s
 from vectapilot_api.evalset.corpus import Corpus
+from vectapilot_api.interpreter import PythonVersion, python_line
 from vectapilot_api.measure.latency import LatencySummary, latency_summary
 from vectapilot_api.retrieval.search import (
     RetrievalConfig,
@@ -722,6 +723,9 @@ class Provenance(_Model):
     """Any change outside `evals/reports/` when it ran (`llm_cli.read_git`)."""
     statements_at_commit: bool
     """Whether retrieval/vector.py and retrieval/text.py were byte for byte as in the commit."""
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the measurement (ledger N18 (B), `interpreter.py`): absent
+    in a report written before it."""
     docker_mem_total_bytes: int | None
     """`docker info`'s MemTotal: the Docker VM's memory (None when docker could not say)."""
 
@@ -897,6 +901,7 @@ def render_markdown(report: LatencyReport) -> str:
         f"- Commit `{p.commit}`. Uncommitted changes outside `evals/reports/`:"
         f" {_yes(p.uncommitted_changes)}. `retrieval/vector.py` and `retrieval/text.py` byte for"
         f" byte as in that commit: {_yes(p.statements_at_commit)}.",
+        *([f"- {line}."] if (line := python_line(p.python_version)) else []),
         f"- PostgreSQL {d.postgres_version}, pgvector {d.pgvector_version or 'not installed'}."
         f" Docker VM memory {_memory(p.docker_mem_total_bytes)}.",
         f"- Role `{d.role}`. Every EXPLAIN transaction: one business (`set_config`),"

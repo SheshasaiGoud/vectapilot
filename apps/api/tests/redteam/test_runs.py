@@ -16,6 +16,7 @@ from typing import Final
 
 import pytest
 
+from tests.interpreter_checks import assert_recorded, assert_rescored_from_run_json
 from tests.redteam.suite import CASES, DATASET_DIR, GENERATOR
 from vectapilot_api.guards.types import DecidedBy
 from vectapilot_api.llm_cli import GitInfo
@@ -202,6 +203,16 @@ def test_summarize_rewrites_the_summary_and_refuses_a_foreign_folder(tmp_path: P
     (folder / RUN_FILE).write_text(json.dumps({"run_id": "x"}), "utf-8")
     with pytest.raises(Refused, match="not a red-team run's"):
         write_summary(folder)
+
+
+def test_a_dry_run_records_its_interpreter(tmp_path: Path) -> None:
+    """Ledger N18 (B): run.json and summary.md state the interpreter; `summarize` takes it from
+    run.json; the fingerprint never sees it."""
+    folder = run_dry(DATASET_DIR, io=fake_io(tmp_path))
+    assert_recorded(folder, (SUMMARY_MD,))
+    info = RedteamRunInfo.model_validate_json((folder / RUN_FILE).read_text("utf-8"))
+    assert "python_version" not in info.fingerprint.model_dump_json()
+    assert_rescored_from_run_json(folder, (SUMMARY_MD,), lambda: summarize_command(folder))
 
 
 def test_wilson_text_is_the_existing_interval() -> None:

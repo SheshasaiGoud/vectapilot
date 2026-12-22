@@ -1644,6 +1644,28 @@ def test_the_run_table_shows_each_runs_retrieval_and_points_to_the_hybrid_summar
     assert "(run A vector, run B hybrid)" in out
 
 
+def test_the_run_table_names_each_runs_interpreter_when_one_is_recorded(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Ledger N18 (B): an M2 run and an M3 run may straddle the 3.12.15 to 3.12.16 bump."""
+    older = two_runs(tmp_path / "older", complete(A_FIRST), complete(B_FIRST))
+    _, out, _ = run_compare(tmp_path / "older", older, capsys)
+    assert "| Python |" not in out  # neither recorded: the table as before
+
+    folders = two_runs(
+        tmp_path / "newer",
+        complete(A_FIRST),
+        complete(B_FIRST),
+        b_changes={"python_version": "3.12.16"},
+    )
+    code, out, _ = run_compare(tmp_path / "newer", folders, capsys)
+    assert code == 0
+    assert (
+        "| Python | not recorded (a run from before ledger N18 (B)) | 3.12.16 |" in out.splitlines()
+    )
+    assert "python_version" not in out  # not a fingerprint field
+
+
 def test_two_vector_runs_have_no_pointer_to_a_hybrid_summary(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:

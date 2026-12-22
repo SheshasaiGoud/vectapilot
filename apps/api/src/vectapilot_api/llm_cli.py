@@ -103,6 +103,7 @@ from vectapilot_api.gateway.gateway import logger as gateway_logger
 from vectapilot_api.gateway.providers.base import ProviderRequest, ProviderResponse
 from vectapilot_api.gateway.providers.fake import FakeProvider, FakeReply
 from vectapilot_api.gateway.types import CallOutcome, CallRecord, LLMRequest, Message
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.log import JsonFormatter
 from vectapilot_api.measure.budget import (
     MAX_USD_CEILING,
@@ -870,6 +871,7 @@ def run(argv: Sequence[str] | None, io: Io) -> int:
             dataset_committed=dataset_committed,
             commit=git.commit,
             uncommitted_changes=git.uncommitted_changes,
+            python_version=running_python(),
             provider="anthropic" if args.live else "fake",
             started_at=started_at,
             catalog_version=catalog.catalog_version,
