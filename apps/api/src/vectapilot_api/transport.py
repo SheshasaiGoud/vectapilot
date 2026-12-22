@@ -39,7 +39,9 @@ the same context when the URL does not name them (and the query allowlist keeps 
 certificate in it becomes a trusted CA beside `PGSSLROOTCERT`'s, and a file holding another CA
 and a CRL that CA signed makes verify-full accept that CA's certificates;
 `PGSSLMINPROTOCOLVERSION` replaces asyncpg's own TLS 1.2 floor (`connect_utils.py:801-808`;
-OpenSSL's security level 2 still refuses TLS 1.0 and 1.1 today, measured with OpenSSL 3.5.9);
+OpenSSL's security level 2 still refuses TLS 1.0 and 1.1 today, measured with OpenSSL 3.5.9,
+python-build-standalone's under the local CPython 3.12.15: ledger N18 pins one CPython release,
+not one OpenSSL, and the images link Debian's, which CI's deploy image check prints);
 `PGSSLMAXPROTOCOLVERSION` caps the version (`TLSv1.2` switches TLS 1.3 off). Each is pinned in
 `tests/test_tls_env.py` without a network; the handshakes (the CRL file's CA accepted, TLS 1.3
 off) were measured by hand on 2026-12-18 with throwaway keys that were never committed.

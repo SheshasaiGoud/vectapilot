@@ -238,7 +238,11 @@ MAIN_PUSH: Final = "github.event_name == 'push' && github.ref == 'refs/heads/mai
 def test_ci_builds_the_deploy_image_from_the_root_on_every_event() -> None:
     build = job("deploy-image")
 
-    assert "docker build --file apps/api/Dockerfile.deploy --platform linux/amd64 \\\n" in build
+    # `--target runtime`: the stage the contents step's `sed` reads (ledger N18, zara's N2).
+    assert (
+        "docker build --file apps/api/Dockerfile.deploy --target runtime "
+        "--platform linux/amd64 \\\n" in build
+    )
     assert "            --tag vectapilot-deploy:ci .\n" in build  # the root is the context
     assert "\n    if:" not in build  # pull requests and pushes alike
     assert "permissions" not in build  # the workflow's `contents: read` only
@@ -250,7 +254,7 @@ def test_ci_checks_the_image_contents_and_requires_the_exact_verdict() -> None:
 
     assert (
         "docker run --rm -i --network none vectapilot-deploy:ci python -I - "
-        "< apps/api/scripts/deploy_image_check.py" in build
+        '--python-version "$TAG_VERSION" < apps/api/scripts/deploy_image_check.py' in build
     )
     assert "grep -qx 'deploy image check: holds'" in build
     assert 'test "$STATUS" -eq 0' in build
