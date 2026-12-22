@@ -438,7 +438,7 @@ def _read_root_cert(path: str) -> bytes | str:
 
 def _pem_certificates(data: bytes) -> list[bytes]:
     """The DER of each certificate block in `data`, or [] when `data` is anything but one or more
-    `PEM_CERTIFICATE` blocks and whitespace, or a block's base64 is not strict, or its DER is not
+    `PEM_CERTIFICATE` blocks and whitespace, or a block's base64 is not canonical, or its DER is not
     exactly one certificate OpenSSL parses. Stricter than OpenSSL's own PEM reader (which skips
     text between blocks and reads CRLs and keys too), so both always see the same certificates."""
     found: list[bytes] = []
@@ -451,11 +451,14 @@ def _pem_certificates(data: bytes) -> list[bytes]:
         block = PEM_CERTIFICATE.match(data, position)
         if block is None:
             return []
+        text = block.group(1).replace(b"\r", b"").replace(b"\n", b"")
         try:
-            der = base64.b64decode(
-                block.group(1).replace(b"\r", b"").replace(b"\n", b""), validate=True
-            )
+            der = base64.b64decode(text, validate=True)
         except binascii.Error:
+            return []
+        # Canonical base64 only: how strict `validate=True` is about padding changed within
+        # Python 3.12's patch releases (3.12.3 accepts excess `=`), so the round trip decides.
+        if base64.b64encode(der) != text:
             return []
         if not _one_certificate(der):
             return []

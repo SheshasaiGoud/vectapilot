@@ -36,7 +36,7 @@ from tests.deployed import deployed_settings
 from tests.test_key_log import ENTRIES, provision_urls, run_preflight_cli
 from tests.test_tls_env import asyncpg_context, subjects
 from tests.tls_certs import PROVIDER_CA, PROVIDER_CA_SHA256, TEST_CA, TEST_CA_SHA256
-from vectapilot_api import db, db_provision, main
+from vectapilot_api import db, db_provision, main, transport
 from vectapilot_api.db import InsecureTransport, require_markers, require_tls
 from vectapilot_api.db_provision import ProvisionError, provision
 from vectapilot_api.transport import (
@@ -411,6 +411,23 @@ def test_whitespace_around_and_crlf_line_ends_are_accepted(content: str, tmp_pat
 )
 def test_anything_but_pem_certificates_is_refused(content: bytes, tmp_path: Path) -> None:
     assert checked(env(ca_file(tmp_path, content))) == NOT_PEM
+
+
+def test_only_canonical_base64_is_read_on_every_python_patch_release(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """`b64decode(validate=True)` accepts excess `=` on CPython 3.12.3 (CI) but not 3.12.15, and
+    unused bits set on both: the round trip refuses either on any patch release. `_one_certificate`
+    is stubbed so the base64 rule alone decides; the canonical spelling is the positive control."""
+    monkeypatch.setattr(transport, "_one_certificate", lambda der: True)
+
+    def block(text: str) -> bytes:
+        return f"-----BEGIN CERTIFICATE-----\n{text}\n-----END CERTIFICATE-----\n".encode()
+
+    assert transport._pem_certificates(block("aGVsbG8=")) == [b"hello"]
+    assert transport._pem_certificates(block("aGVsbG9=")) == []  # unused bits set
+    assert transport._pem_certificates(block("aGVsbG8==")) == []  # excess padding
+    assert transport._pem_certificates(block("aGVsbG8=====")) == []
 
 
 def test_a_file_at_the_size_limit_is_read_and_one_byte_more_is_refused(tmp_path: Path) -> None:
