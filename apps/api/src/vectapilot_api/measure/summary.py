@@ -75,6 +75,7 @@ from vectapilot_api.gateway.types import (
     Slug,
     Usd,
 )
+from vectapilot_api.interpreter import PythonVersion
 from vectapilot_api.measure.dataset import DatasetVersion, SmokeCase
 from vectapilot_api.measure.latency import LatencySummary, latency_summary
 from vectapilot_api.measure.records import MeasuredCall
@@ -169,6 +170,9 @@ class RunInfo(_Closed):
     commit: Commit
     uncommitted_changes: bool
     """True when the working tree differed from `commit`, which then does not name the code."""
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the run (ledger N18 (B), `interpreter.py`): a description,
+    never a check; absent in a run written before it."""
     provider: Literal["fake", "anthropic"]
     started_at: AwareDatetime
     catalog_version: OpaqueId
@@ -873,6 +877,7 @@ def _md_run(summary: RunSummary) -> str:
             "Commit",
             f"{run.commit} (uncommitted changes: {'yes' if run.uncommitted_changes else 'no'})",
         ),
+        *([("Python", run.python_version)] if run.python_version else []),
         ("Provider", run.provider),
         ("Started", run.started_at.isoformat()),
         ("Catalog version", run.catalog_version),

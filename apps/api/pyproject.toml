@@ -33,7 +33,7 @@ vectapilot-llm = "vectapilot_api.llm_cli:main"
 vectapilot-db-provision = "vectapilot_api.db_provision:main"
 
 [build-system]
-requires = ["uv_build>=0.12.24,<0.13.0"]
+requires = ["uv_build>=0.13.9,<0.14.0"]
 build-backend = "uv_build"
 
 [dependency-groups]

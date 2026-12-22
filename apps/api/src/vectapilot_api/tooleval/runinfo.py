@@ -35,6 +35,7 @@ from vectapilot_api.evalset.corpus import Sha256, describe_validation_error
 from vectapilot_api.evalset.questions import DatasetError, Split
 from vectapilot_api.gateway.types import BusinessId, OpaqueId, Slug, Usd
 from vectapilot_api.intenteval.rows import LanguageGroup
+from vectapilot_api.interpreter import PythonVersion
 from vectapilot_api.llm_cli import DRY_RUN_REPORTS_DIR, REPORTS_DIR
 from vectapilot_api.tooleval.scenarios import ExpectedKind
 from vectapilot_api.tooleval.split import SandboxPins
@@ -151,6 +152,9 @@ class ToolRunInfo(_Closed):
     scenarios: int = Field(ge=0)
     commit: str
     uncommitted_changes: bool
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the run (ledger N18 (B), `interpreter.py`): never in the
+    fingerprint; absent in a run written before it."""
     started_at: datetime
     ended_at: datetime
     fingerprint: Fingerprint

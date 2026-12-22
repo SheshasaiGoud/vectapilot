@@ -20,6 +20,8 @@ before step 7 is free.
    that check runs on every list: each leg and the fused list;
 4. writes the run folder: `run.json`, `results.jsonl`, `answers.jsonl`, `labels.jsonl` (template),
    the three record logs, and `summary.md` / `summary.json` recomputed from those files.
+   `run.json` records the interpreter (`python_version`, ledger N18 (B)) and the summary's
+   "Python" row shows it: quote it with every number in the note.
 
 Live folders go to `evals/reports/support_qa/v0.1/<UTC start>-live-<split>/` (committed); dry runs
 to the same path under the git-ignored `evals/reports/tmp/`. Exit codes: 0 complete, 1 failed or

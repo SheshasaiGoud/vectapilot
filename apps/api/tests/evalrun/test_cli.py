@@ -6,6 +6,7 @@ real key; the "live" paths run with fake Settings values and the stand-in, so no
 import dataclasses
 import io
 import json
+import platform
 import tomllib
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
@@ -28,10 +29,11 @@ from tests.evalrun.helpers import (
     question,
     run_info,
 )
+from tests.interpreter_checks import assert_recorded, assert_rescored_from_run_json
 from vectapilot_api.answer.prompt import PROMPT_VERSION
 from vectapilot_api.config import Settings
 from vectapilot_api.db import DeploymentMismatch
-from vectapilot_api.evalrun import cli
+from vectapilot_api.evalrun import cli, explain
 from vectapilot_api.evalrun.cli import Io, Refused, committed_dev_run
 from vectapilot_api.evalrun.dryrun import DRY_RUN_ANSWER
 from vectapilot_api.evalrun.harness import RunConfig, RunOutcome, Target
@@ -929,22 +931,65 @@ M2_RUN_KEYS: Final = frozenset(
 )  # fmt: skip
 """RunInfo's fields at 4140a48 (PR 6 merged, before PR 5), typed out from that commit."""
 
+N18_KEYS: Final = frozenset({"python_version"})
+"""The one key a run written since ledger N18 (B) adds to M2's: the interpreter (shesha,
+2026-12-22: M3's runs record it instead of waiting for the measurement window). It narrows
+ananya's A5: M2's own code at 4140a48 (extra="forbid") would refuse such a run.json, while every
+RunInfo since reads both forms (the key is optional and absent from an older run's dump). Every
+other key stays M2's, and the fingerprint never sees it."""
+
 
 @pytest.mark.parametrize("flags", [(), ("--m3-spend",)], ids=["vector", "vector-m3-spend"])
 def test_a_vector_run_json_has_exactly_m2s_keys_unless_named_by_m3_spend(
     world: World, flags: tuple[str, ...]
 ) -> None:
-    # Review of PR 5, ananya A5: M2's RunInfo (extra="forbid") must still read a vector run.json.
+    # Review of PR 5, ananya A5: a vector run.json has M2's keys, plus N18 (B)'s interpreter.
     assert world.run("run", "--split", "dev", *flags) == 0
 
     [out] = run_dirs(world)
     raw = json.loads((out / RUN_FILE).read_text())
     if flags:
-        assert set(raw) == M2_RUN_KEYS | {"m3_spend"} and raw["m3_spend"] is True
+        assert set(raw) == M2_RUN_KEYS | N18_KEYS | {"m3_spend"} and raw["m3_spend"] is True
     else:
-        assert set(raw) == M2_RUN_KEYS
+        assert set(raw) == M2_RUN_KEYS | N18_KEYS
         assert RunInfo.model_validate(raw).m3_spend is False  # read back as False
     assert "retrieval" not in raw["config"]
+    # An older run.json (no interpreter) is still read, and dumps to the same keys.
+    older = {k: v for k, v in raw.items() if k not in N18_KEYS}
+    reread = RunInfo.model_validate(older)
+    assert reread.python_version is None
+    assert set(json.loads(reread.model_dump_json())) == set(older)
+
+
+def test_the_latency_reports_provenance_records_its_interpreter(
+    world: World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """zara's N1: M3's latency report states its interpreter (ledger N18 (B)), from the same
+    helper `latency` uses; no database and no `docker info` (stubbed)."""
+    monkeypatch.setattr(explain, "docker_mem_total", lambda: 4109217792)
+    io_ = world.io()
+    provenance = cli.latency_provenance(io_, io_.git())
+    assert provenance.python_version == platform.python_version()
+    assert (provenance.commit, provenance.uncommitted_changes) == (COMMIT, False)
+    assert provenance.docker_mem_total_bytes == 4109217792
+    assert f'"python_version": "{platform.python_version()}"' in provenance.model_dump_json(
+        indent=2
+    )
+
+
+def test_a_run_records_its_interpreter_and_summarize_reads_it_from_run_json(
+    world: World,
+) -> None:
+    """Ledger N18 (B): run.json, summary.md and summary.json state the interpreter; summarize
+    takes it from run.json; the config fingerprint never sees it."""
+    assert world.run("run", "--split", "dev") == 0
+    [out] = run_dirs(world)
+    summaries = ("summary.md", "summary.json")
+    assert_recorded(out, summaries)
+    info = RunInfo.model_validate_json((out / RUN_FILE).read_text("utf-8"))
+    assert "python_version" not in json.dumps(run_fingerprint_payload(info))
+    assert info.config_fingerprint == fingerprint_digest(run_fingerprint_payload(info))
+    assert_rescored_from_run_json(out, summaries, lambda: world.run("summarize", str(out)))
 
 
 def test_a_vector_runs_fingerprint_stays_m2s_and_a_hybrid_one_has_its_own(world: World) -> None:

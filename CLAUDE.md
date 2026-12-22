@@ -470,25 +470,39 @@ Planned: `scripts/`.
   installed; `nvm use 22` switches back for other projects.
 - A Claude desktop session keeps the PATH it was launched with, so it may still see Node 22 until
   the app restarts. Prefix commands with `PATH="$HOME/.nvm/versions/node/v24.21.0/bin:$PATH"` if so.
-- Python **3.12.15**, one CPython release for the local run, CI and the dev image (ledger N18,
-  after #139 passed locally and failed on CI's 3.12.3). `apps/api/.python-version` and
+- Python **3.12.16**, one CPython release for the local run, CI and both images (ledger N18,
+  after #139 passed locally and failed on CI's 3.12.3; (B), shesha 2026-12-22: everything on
+  3.12.16 before PR 14's first deploy). `apps/api/.python-version` and
   `packages/mcp_server/.python-version` decide it; CI's `UV_PYTHON_PREFERENCE: only-managed`
-  makes uv download its managed build of that release (about 33 MiB per job, from uv's metadata;
-  measured on the PR's first run) from releases.astral.sh, hash-checked, never the runner's
-  Python (allowed by shesha 2026-12-22; no `cache-python`). One CPython release, not one OpenSSL,
-  SQLite or expat: locally and on CI they are python-build-standalone's, in the images Debian's
-  (the deploy image check prints them). Open (N18 (B), shesha 2026-12-22): `Dockerfile.deploy`
-  stays on 3.12.16 until a later PR, before PR 14's first deploy, bumps uv and every pin to it.
-  **To bump:** both `.python-version` files; both stages of `apps/api/Dockerfile` and of
-  `apps/api/Dockerfile.deploy` (tag and `@sha256:` digest, read from Docker Hub's tag API and
-  `docker buildx imagetools inspect`); then `uv python install <release>` here. A release newer
-  than uv knows (`uv python list --all-versions`) needs a uv bump first: Homebrew here, CI's
-  setup-uv `version` (setup-uv's own checksum list fails closed on a uv it does not know, so
-  setup-uv may need its bump too), both Dockerfiles' uv image (`test_dockerfile_deploy.py` pins
-  it equal to setup-uv's), the `uv_build` bounds in both pyprojects, then re-lock both projects
-  (`uv lock` and `uv lock --check` in `apps/api`, `make mcp-lock`). A partial bump fails a test:
-  the pins and the Dockerfiles' tags in `tests/test_python_pin.py` (API and MCP), and a tag whose
-  digest holds another release in CI's `api image` and `deploy image` jobs.
+  makes uv download its managed build of that release from releases.astral.sh, hash-checked
+  against the SHA-256 built into uv, never the runner's Python (allowed by shesha 2026-12-22; no
+  `cache-python`; 3.12.15 measured 32.7 MiB per job on #140's CI). uv **0.13.9** on CI
+  (setup-uv's `version`) and in both Dockerfiles' `ghcr.io/astral-sh/uv` image by tag and digest
+  (`test_dockerfile_deploy.py`). **The Mac's uv** (shesha, 2026-12-22): a pinned 0.13.9 from the
+  release tarball into `~/.local/bin` (archive and binary sha256 in ledger N18), then
+  `brew uninstall uv` (Homebrew's formula is 0.14.0), by the lead right after this PR merges and
+  **before any M2 or M3 live run**; until then the Mac has Homebrew's uv 0.12.24, which cannot
+  install 3.12.16, so local commands on main fail the pin check. One CPython release, not
+  one OpenSSL, SQLite or expat: locally and on CI they are python-build-standalone's, in the
+  images Debian's (the deploy image check prints them). **M3's window:** every eval harness's
+  run metadata records `platform.python_version()` (`vectapilot_api/interpreter.py`; convoeval's
+  as `driver_python_version`, since the API it drives is another process), so each measured
+  number states its interpreter; it is never in a fingerprint, a verdict, a ledger or
+  `path_map` (`.python-version` is not mapped: a bump never makes a run stale).
+  **To bump:** both `.python-version` files; all four Python stages of `apps/api/Dockerfile` and
+  `apps/api/Dockerfile.deploy` on one tag and `@sha256:` digest (read from Docker Hub's tag API
+  and `docker buildx imagetools inspect`); then `uv python install <release>` here. A release
+  newer than uv knows (`uv python list --all-versions`) needs a uv bump first: the Mac's uv,
+  CI's setup-uv `version` in every step (setup-uv's `KNOWN_CHECKSUMS` at our pinned SHA lists up
+  to 0.13.9; past it, setup-uv falls back to the manifest's checksum, so bump setup-uv and its
+  row in `test_dockerfile_deploy.py`'s `SETUP_UV_NEWEST_KNOWN` too), both
+  Dockerfiles' uv image (one tag and digest, equal to setup-uv's), the `uv_build` bounds in both
+  pyprojects, then re-lock both projects (`uv lock` and `uv lock --check` in `apps/api`,
+  `make mcp-lock`). A partial bump fails a test: the pins and the Dockerfiles' tags in
+  `tests/test_python_pin.py` (API and MCP), uv in `tests/deploy/test_dockerfile_deploy.py`, and a
+  tag whose digest holds another release in CI's `api image` and `deploy image` jobs. uv's
+  managed Pythons share a minor-version link (`cpython-3.12-…`) that venvs follow: installing a
+  newer patch re-points it for every 3.12 venv on this Mac.
 
 ## Known issues
 - A stray `~/package-lock.json` exists outside the repo (not ours). `turbopack.root` pins the repo
@@ -496,7 +510,7 @@ Planned: `scripts/`.
 - Next.js collects anonymous telemetry by default locally (disabled in CI).
 - In the Claude desktop browser pane, animation frames are heavily throttled and plain screenshots
   can be stale: verify with DOM checks and the `zoom` capture instead.
-- System Python is 3.9.6; the API uses uv-managed Python 3.12.15 (never the system one; see
+- System Python is 3.9.6; the API uses uv-managed Python 3.12.16 (never the system one; see
   Environment).
 - `httpx2` — No on 2026-10-12, **reversed 2026-10-14** with `anthropic` 1.x (ADR 0006), in effect
   since step 5: `TestClient` uses `httpx2`, pytest runs with plain warnings-as-errors, classic `httpx`

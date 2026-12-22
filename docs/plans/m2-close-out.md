@@ -267,6 +267,8 @@ before the freeze (every question as `unassigned`); steps 13 and 15 cannot.
 - **From this run on, keep the measurement window** (M3 plan D3 (a), decided 2026-10-23; until
   M3's last live answer run):
   - No catalog, prompt or output-path change merges (step 11).
+  - The interpreter is not frozen (ledger N18 (B), shesha 2026-12-22): `run.json` records
+    `python_version` and the summary shows it; the note states it with each number.
   - Keep the local data: no `make reset-db`, Docker volume prune or other deletion of database
     data. M3's hybrid runs reuse this run's chunks and embeddings, and a re-ingest is a paid
     re-embed, perhaps with different vectors. If disk space runs short, free it outside the

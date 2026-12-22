@@ -45,6 +45,7 @@ from vectapilot_api.agent.responses import HandoffReason
 from vectapilot_api.convoeval.driver import Observed, OutcomeLine, Step
 from vectapilot_api.convoeval.scenarios import DesignTag
 from vectapilot_api.intents.policy import Priority
+from vectapilot_api.interpreter import PythonVersion, python_line
 
 RUN_FILE: Final = "run.json"
 INPUTS_FILE: Final = "inputs.jsonl"
@@ -87,6 +88,11 @@ class RunInfo(BaseModel):
     freeze_sha256: str | None
     commit: str
     uncommitted_changes: bool
+    driver_python_version: PythonVersion = None
+    """`platform.python_version()` of the driver process (ledger N18 (B), `interpreter.py`; zara's
+    S2): the API it measures is a separate process whose interpreter this run cannot see, so the
+    name says whose it is. Never in the config fingerprint or the ledger; absent in a run written
+    before it."""
     environment: str
     base_url: str
     business_id: str
@@ -207,6 +213,12 @@ class Summary:
             "freeze_sha256": info.freeze_sha256,
             "commit": info.commit,
             "uncommitted_changes": info.uncommitted_changes,
+            # Only when recorded: a run written before ledger N18 (B) re-scores byte for byte.
+            **(
+                {"driver_python_version": info.driver_python_version}
+                if info.driver_python_version
+                else {}
+            ),
             "business_id": info.business_id,
             "environment": info.environment,
             "design_target": info.design_target,
@@ -270,6 +282,11 @@ def render_markdown(summary: Summary, info: RunInfo) -> str:
         f" {info.scenarios_sha256}, freeze sha256 {info.freeze_sha256 or 'none (not frozen)'}",
         f"- Code: commit {info.commit}"
         + (" with uncommitted changes" if info.uncommitted_changes else ""),
+        *(
+            [f"- {line} (the driver's; the API's is not recorded)"]
+            if (line := python_line(info.driver_python_version))
+            else []
+        ),
         f"- Config: environment {info.environment}, {info.base_url}, concurrency"
         f" {info.concurrency}, pace {info.pace_ms} ms, warm-up {info.warmup_rounds} rounds,"
         f" {info.driver_version}" + (f", cap ${info.max_usd}" if info.max_usd else ""),

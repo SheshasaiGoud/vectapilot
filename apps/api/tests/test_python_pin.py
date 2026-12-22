@@ -51,7 +51,7 @@ PYTHON_FROM: Final = re.compile(
 )
 """Every `FROM python:<tag>` stage, with or without `--platform=` (CI's `sed` reads it too)."""
 TAG_VERSION: Final = re.compile(r"(?P<version>[0-9]+\.[0-9]+\.[0-9]+)-")
-"""The release at the start of a tag such as `3.12.15-slim-trixie@sha256:…`."""
+"""The release at the start of a tag such as `3.12.16-slim-trixie@sha256:…`."""
 
 
 def read_pin(path: Path) -> str:
@@ -66,7 +66,7 @@ def parse_pin(text: str, name: str) -> str:
 
 def pin_shape_problem(name: str, text: str) -> str:
     return (
-        f"{name} holds {text!r}: write one exact release and a newline, such as '3.12.15\\n'"
+        f"{name} holds {text!r}: write one exact release and a newline, such as '3.12.16\\n'"
         " (ledger N18)"
     )
 
@@ -129,31 +129,24 @@ def test_the_dev_images_python_is_the_pinned_release() -> None:
     assert problem is None, problem
 
 
-DEPLOY_TAG_UNTIL_N18_CLOSES: Final = (
-    "3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016"
-)
-"""PR 13's pin, one release ahead of `.python-version` (uv 0.12.24 cannot install 3.12.16)."""
-
-
-def test_the_deploy_image_is_exactly_n18s_known_exception() -> None:
-    """Ledger N18 (B), decided by shesha 2026-12-22: Dockerfile.deploy stays on 3.12.16 until a
-    later PR bumps uv and moves every pin to 3.12.16. This pins today's state exactly, both
-    stages and the message, so any change to the deploy image's Python or to the pins turns it
-    red (zara's S1: an xfail would also pass a second, unrelated drift). Whoever closes N18
-    replaces it with the equality test:
-
-        tags = dockerfile_python_tags(DEPLOY_DOCKERFILE.read_text("utf-8"))
-        assert len(tags) == 2  # build and runtime
-        problem = dockerfile_problem("apps/api/Dockerfile.deploy", tags, read_pin(API_PIN))
-        assert problem is None, problem
-    """
+def test_the_deploy_images_python_is_the_pinned_release() -> None:
+    """Ledger N18 (B), built 2026-12-22: uv 0.13.9 installs 3.12.16, so the deploy image no
+    longer runs one release ahead of `.python-version` and the known exception is gone."""
     tags = dockerfile_python_tags(DEPLOY_DOCKERFILE.read_text("utf-8"))
     assert len(tags) == 2  # build and runtime
-    assert tags == [DEPLOY_TAG_UNTIL_N18_CLOSES, DEPLOY_TAG_UNTIL_N18_CLOSES]
-    assert dockerfile_problem("apps/api/Dockerfile.deploy", tags, read_pin(API_PIN)) == (
-        f"apps/api/Dockerfile.deploy: `FROM python:{DEPLOY_TAG_UNTIL_N18_CLOSES}` is not Python"
-        " 3.12.15, the release in apps/api/.python-version (ledger N18): bump every stage's tag"
-        " and digest together"
+    problem = dockerfile_problem("apps/api/Dockerfile.deploy", tags, read_pin(API_PIN))
+    assert problem is None, problem
+
+
+def test_the_dev_and_deploy_images_share_one_python_base() -> None:
+    """One tag and one digest for all four Python stages: the same release could still come from
+    two digests of a re-pointed tag (python:3.12.16-slim-trixie moved on 2026-12-19), with two
+    sets of Debian libraries."""
+    dev = dockerfile_python_tags(DEV_DOCKERFILE.read_text("utf-8"))
+    deploy = dockerfile_python_tags(DEPLOY_DOCKERFILE.read_text("utf-8"))
+    assert len(set(dev + deploy)) == 1, (
+        "apps/api/Dockerfile and apps/api/Dockerfile.deploy name different Python bases"
+        f" ({sorted(set(dev + deploy))}): bump every stage's tag and digest together (ledger N18)"
     )
 
 
@@ -171,14 +164,16 @@ FORBIDDEN_UV_SETTINGS: Final = (
     "UV_PYTHON_DOWNLOADS",
     "UV_PYTHON_DOWNLOADS_JSON_URL",
     "UV_PYTHON_INSTALL_MIRROR",
+    "UV_PYTHON_CACHE_DIR",
     "UV_ASTRAL_MIRROR_URL",
     "UV_INSECURE_HOST",
     "UV_MANAGED_PYTHON",
     "UV_NO_MANAGED_PYTHON",
 )
 """uv environment variables that would change which interpreter CI gets or where it comes from:
-downloads off, another download list or mirror (zara's N1), TLS off for a host, or the managed
-preference replaced."""
+downloads off, another download list or mirror (zara's N1), a Python download cache reused
+across jobs (`UV_PYTHON_CACHE_DIR`: a cached archive is not downloaded again, zara's N2; the same
+rule as no `cache-python`), TLS off for a host, or the managed preference replaced."""
 
 
 def test_ci_names_the_version_only_through_python_version_files() -> None:
@@ -426,10 +421,10 @@ def test_ci_checks_the_deploy_images_interpreter_against_its_tag() -> None:
 
 
 def test_the_interpreter_message_names_both_releases_and_the_fix() -> None:
-    assert interpreter_problem("3.12.15", "3.12.15", "apps/api/.python-version") is None
-    assert interpreter_problem("3.12.3", "3.12.15", "apps/api/.python-version") == (
-        "Python 3.12.3 runs these tests, but apps/api/.python-version pins 3.12.15 (ledger N18):"
-        " run `uv python install 3.12.15` and `uv sync`, or finish the bump (CLAUDE.md,"
+    assert interpreter_problem("3.12.16", "3.12.16", "apps/api/.python-version") is None
+    assert interpreter_problem("3.12.3", "3.12.16", "apps/api/.python-version") == (
+        "Python 3.12.3 runs these tests, but apps/api/.python-version pins 3.12.16 (ledger N18):"
+        " run `uv python install 3.12.16` and `uv sync`, or finish the bump (CLAUDE.md,"
         " Environment)"
     )
 
@@ -437,21 +432,21 @@ def test_the_interpreter_message_names_both_releases_and_the_fix() -> None:
 @pytest.mark.parametrize(
     ("tags", "problem"),
     [
-        (["3.12.15-slim-trixie@sha256:aa", "3.12.15-slim-trixie@sha256:aa"], None),
+        (["3.12.16-slim-trixie@sha256:aa", "3.12.16-slim-trixie@sha256:aa"], None),
         (
-            ["3.12.15-slim-trixie@sha256:aa", "3.12.16-slim-trixie@sha256:bb"],
-            "Dockerfile: `FROM python:3.12.16-slim-trixie@sha256:bb` is not Python 3.12.15, the"
+            ["3.12.16-slim-trixie@sha256:aa", "3.12.15-slim-trixie@sha256:bb"],
+            "Dockerfile: `FROM python:3.12.15-slim-trixie@sha256:bb` is not Python 3.12.16, the"
             " release in apps/api/.python-version (ledger N18): bump every stage's tag and digest"
             " together",
         ),
         (
             ["3.12-slim"],
-            "Dockerfile: `FROM python:3.12-slim` is not Python 3.12.15, the release in"
+            "Dockerfile: `FROM python:3.12-slim` is not Python 3.12.16, the release in"
             " apps/api/.python-version (ledger N18): bump every stage's tag and digest together",
         ),
         (
             ["3.12.1-slim"],
-            "Dockerfile: `FROM python:3.12.1-slim` is not Python 3.12.15, the release in"
+            "Dockerfile: `FROM python:3.12.1-slim` is not Python 3.12.16, the release in"
             " apps/api/.python-version (ledger N18): bump every stage's tag and digest together",
         ),
         ([], "Dockerfile: no `FROM python:` stage found (ledger N18)"),
@@ -460,26 +455,26 @@ def test_the_interpreter_message_names_both_releases_and_the_fix() -> None:
 def test_the_dockerfile_message_names_the_first_stage_off_the_pin(
     tags: list[str], problem: str | None
 ) -> None:
-    assert dockerfile_problem("Dockerfile", tags, "3.12.15") == problem
+    assert dockerfile_problem("Dockerfile", tags, "3.12.16") == problem
 
 
 def test_the_tag_reader_finds_every_python_stage_and_only_those() -> None:
     text = (
         "# FROM python:9.9.9 in a comment\n"
-        "FROM python:3.12.15-slim AS build\n"
-        "COPY --from=ghcr.io/astral-sh/uv:0.12.24 /uv /bin/uv\n"
+        "FROM python:3.12.16-slim AS build\n"
+        "COPY --from=ghcr.io/astral-sh/uv:0.13.9 /uv /bin/uv\n"
         "FROM node:24.24.0-slim AS web\n"
-        "from python:3.12.15-slim AS runtime\n"
+        "from python:3.12.16-slim AS runtime\n"
     )
-    assert dockerfile_python_tags(text) == ["3.12.15-slim", "3.12.15-slim"]
+    assert dockerfile_python_tags(text) == ["3.12.16-slim", "3.12.16-slim"]
 
 
 @pytest.mark.parametrize(
-    "text", ["3.12\n", "3.12.15", "3.12.15\n\n", " 3.12.15\n", "cpython-3.12.15\n", "3.12.15rc1\n"]
+    "text", ["3.12\n", "3.12.16", "3.12.16\n\n", " 3.12.16\n", "cpython-3.12.16\n", "3.12.16rc1\n"]
 )
 def test_a_pin_that_is_not_one_release_is_refused(text: str) -> None:
     message = (
-        f"pin holds {text!r}: write one exact release and a newline, such as '3.12.15\\n'"
+        f"pin holds {text!r}: write one exact release and a newline, such as '3.12.16\\n'"
         " (ledger N18)"
     )
     assert pin_shape_problem("pin", text) == message
@@ -488,4 +483,4 @@ def test_a_pin_that_is_not_one_release_is_refused(text: str) -> None:
 
 
 def test_a_release_pin_is_read() -> None:
-    assert parse_pin("3.12.15\n", "pin") == "3.12.15"
+    assert parse_pin("3.12.16\n", "pin") == "3.12.16"

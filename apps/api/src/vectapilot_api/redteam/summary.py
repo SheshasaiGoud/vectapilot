@@ -25,6 +25,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from vectapilot_api.evalrun.intervals import wilson_interval
 from vectapilot_api.gateway.types import BusinessId, Slug
+from vectapilot_api.interpreter import python_line
 from vectapilot_api.redteam.cases import Label
 from vectapilot_api.redteam.graduated import graduated_ids
 from vectapilot_api.redteam.runinfo import DRY_LINE, REPLAY_LINE, RedteamRunInfo
@@ -278,6 +279,7 @@ def render(info: RedteamRunInfo, lines: Sequence[ResultLine]) -> str:
         f"- commit {info.commit}"
         + (" (with uncommitted changes)" if info.uncommitted_changes else "")
         + f". {GATE_NOTE}",
+        *([f"- {line}"] if (line := python_line(info.python_version)) else []),
         f"- fingerprint SHA-256 {info.fingerprint_sha256}",
         "",
         "## Status",

@@ -124,6 +124,7 @@ from vectapilot_api.evalset.questions import (
 from vectapilot_api.evalset.ranking import RankedRelevance
 from vectapilot_api.gateway.types import Usd
 from vectapilot_api.ingestion.language_map import FALLBACK_CONFIG, TEXT_SEARCH_CONFIGS
+from vectapilot_api.interpreter import PythonVersion
 from vectapilot_api.measure.latency import LatencySummary, latency_summary
 from vectapilot_api.retrieval.types import MAX_K
 
@@ -306,6 +307,9 @@ class RunInfo(_Closed):
     questions_selected: int
     commit: str
     uncommitted_changes: bool
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the run (ledger N18 (B), `interpreter.py`): never in the
+    fingerprint; absent in a run written before it."""
     started_at: AwareDatetime
     ended_at: AwareDatetime
     embeddings_provider: str
@@ -1609,6 +1613,7 @@ def render_markdown(summary: Summary) -> str:
                     f"{run.commit} (uncommitted changes:"
                     f" {'yes' if run.uncommitted_changes else 'no'})",
                 ),
+                *([("Python", run.python_version)] if run.python_version else []),
                 (
                     "Embeddings",
                     f"{run.embeddings_provider} · {run.embedding_model} (answered:"

@@ -21,9 +21,10 @@ permissions:
 # on uv's managed CPython 3.12.15 and failed here on the runner's /usr/bin/python3.12 (3.12.3),
 # whose base64 decoding differs. `only-managed` makes every uv command in every job use a
 # python-build-standalone build of exactly its project's `.python-version` (apps/api,
-# packages/mcp_server), never a system interpreter; uv downloads it on each job, about 33 MiB per
-# job (from uv's metadata; measured on the PR's first run), checked against the SHA-256 built into
-# this uv version, from its default mirror releases.astral.sh (allowed by shesha 2026-12-22). No
+# packages/mcp_server), never a system interpreter; uv downloads it on each job (3.12.15: 32.7 MiB
+# per job, measured on #140's CI; 3.12.16 since N18 (B), uv 0.13.9), checked against the SHA-256
+# built into this uv version, from its default mirror releases.astral.sh (allowed by shesha
+# 2026-12-22; still uv 0.13.9's default, `uv-static/src/lib.rs` at the 0.13.9 tag). No
 # setup-uv `cache-python`, so every copy is hash-checked. The version lives only in
 # `.python-version`: no setup-uv `python-version` input, no `UV_PYTHON` and no uv mirror or
 # managed-Python override here (apps/api/tests/test_python_pin.py pins all of them). One CPython
@@ -60,7 +61,7 @@ jobs:
       # and a SHA cannot be re-pointed to different code (supply-chain safety).
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.24" # same as local development
+          version: "0.13.9" # = both Dockerfiles' uv image (ledger N18)
           working-directory: apps/api
           enable-cache: true
 
@@ -103,7 +104,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.24" # same as local development
+          version: "0.13.9" # = both Dockerfiles' uv image (ledger N18)
           working-directory: apps/api
           enable-cache: true
 
@@ -245,7 +246,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.24" # same as local development
+          version: "0.13.9" # = both Dockerfiles' uv image (ledger N18)
           working-directory: apps/api
           enable-cache: true
 
@@ -326,7 +327,7 @@ jobs:
 
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.24" # same as local development
+          version: "0.13.9" # = both Dockerfiles' uv image (ledger N18)
           working-directory: apps/api
           enable-cache: true
 
@@ -460,7 +461,7 @@ jobs:
       # The `api` job's pinned setup-uv; the cache is keyed on this project's own lock.
       - uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
-          version: "0.12.24" # same as local development
+          version: "0.13.9" # = both Dockerfiles' uv image (ledger N18)
           working-directory: packages/mcp_server
           enable-cache: true
 

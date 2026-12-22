@@ -4,6 +4,7 @@ H2's stand-ins or without H2. Unit; `run_scenario` is replaced where a stop is t
 
 import asyncio
 import json
+import platform
 from collections.abc import Sequence
 from decimal import Decimal
 from io import StringIO
@@ -14,6 +15,7 @@ import pytest
 from sqlalchemy.ext.asyncio import AsyncEngine
 
 from tests.intenteval.harness_helpers import FakeRepo
+from tests.interpreter_checks import assert_recorded, assert_rescored_from_run_json
 from tests.tooleval.fakes import CANNED_SUCCESS, UNWRITTEN_H2, canned_metrics
 from tests.tooleval.helpers import frozen_on_split, parsed, scenario
 from tests.tooleval.results import result
@@ -329,6 +331,21 @@ def test_summarize_refuses_a_folder_whose_results_do_not_match_run_json(tmp_path
     write_lines(tmp_path / "results.jsonl", [LINES[0]])
     with pytest.raises(Refused, match="1 line"):
         summarize_command(Io(metrics=canned_metrics()), tmp_path)
+
+
+def test_summarize_states_the_interpreter_from_run_json(tmp_path: Path) -> None:
+    """Ledger N18 (B): the summary's Python line comes from run.json, never the re-scorer."""
+    info = tool_run_info("t").model_copy(
+        update={"python_version": platform.python_version(), "scenarios": len(LINES)}
+    )
+    write_json(tmp_path / "run.json", info)
+    write_lines(tmp_path / "results.jsonl", list(LINES))
+    io_ = Io(metrics=canned_metrics())
+    assert summarize_command(io_, tmp_path) == 0
+    assert_recorded(tmp_path, ("summary.md",))
+    assert_rescored_from_run_json(
+        tmp_path, ("summary.md",), lambda: summarize_command(io_, tmp_path)
+    )
 
 
 def test_the_label_sheet_prints_replies_behind_a_gutter_and_writes_the_template_once(

@@ -97,7 +97,7 @@ LIBRARIES: Final = (
 )
 """(label, module, attribute) of each linked library's version string."""
 EXACT_VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
-"""One release, as `platform.python_version()` prints it (`3.12.15`): no `3.12`, no range."""
+"""One release, as `platform.python_version()` prints it (`3.12.16`): no `3.12`, no range."""
 
 
 def walk(root: Path) -> Iterator[Path]:
@@ -125,7 +125,7 @@ def interpreter_problems(expected: str, running: str | None = None) -> list[str]
     """The image's interpreter is exactly `expected` (ledger N18). `running` is for the tests."""
     actual = platform.python_version() if running is None else running
     if not EXACT_VERSION.fullmatch(expected):
-        return [f"--python-version {expected!r}: not one exact version such as 3.12.15"]
+        return [f"--python-version {expected!r}: not one exact version such as 3.12.16"]
     if actual != expected:
         return [f"Python {actual} runs in the image, not {expected} (ledger N18)"]
     return []

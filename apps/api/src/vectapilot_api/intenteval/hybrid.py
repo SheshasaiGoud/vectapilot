@@ -68,6 +68,7 @@ from vectapilot_api.intenteval.steps import (
     train,
 )
 from vectapilot_api.intents.decide import RouterThresholds
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import GitInfo
 
 H1_MISSING: Final = (
@@ -185,6 +186,8 @@ def summarize_hybrid(
             "dry_reason": dry_reason,
             "commit": git.commit,
             "uncommitted_changes": git.uncommitted_changes,
+            # This replay scores now: its own interpreter, never its inputs' (ledger N18 (B)).
+            "python_version": running_python(),
             "started_at": started,
             "ended_at": io.now(),
             "fingerprint": fingerprint,

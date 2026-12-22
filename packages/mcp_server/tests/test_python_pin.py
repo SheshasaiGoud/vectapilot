@@ -22,7 +22,7 @@ def parse_pin(text: str) -> str:
     match = PIN_TEXT.fullmatch(text)
     assert match is not None, (
         f"packages/mcp_server/.python-version holds {text!r}: write one exact release and a"
-        " newline, such as '3.12.15\\n' (ledger N18)"
+        " newline, such as '3.12.16\\n' (ledger N18)"
     )
     return match["version"]
 
@@ -43,19 +43,19 @@ def test_the_running_interpreter_is_the_pinned_release() -> None:
 
 
 def test_the_message_names_both_releases_and_the_fix() -> None:
-    assert interpreter_problem("3.12.15", "3.12.15") is None
-    assert interpreter_problem("3.12.3", "3.12.15") == (
+    assert interpreter_problem("3.12.16", "3.12.16") is None
+    assert interpreter_problem("3.12.3", "3.12.16") == (
         "Python 3.12.3 runs the MCP server's tests, but packages/mcp_server/.python-version pins"
-        " 3.12.15 (ledger N18): run `uv python install 3.12.15` and `uv sync`, or finish the bump"
+        " 3.12.16 (ledger N18): run `uv python install 3.12.16` and `uv sync`, or finish the bump"
         " (CLAUDE.md, Environment)"
     )
 
 
-@pytest.mark.parametrize("text", ["3.12\n", "3.12.15", " 3.12.15\n"])
+@pytest.mark.parametrize("text", ["3.12\n", "3.12.16", " 3.12.16\n"])
 def test_a_pin_that_is_not_one_release_is_refused(text: str) -> None:
     message = (
         f"packages/mcp_server/.python-version holds {text!r}: write one exact release and a"
-        " newline, such as '3.12.15\\n' (ledger N18)"
+        " newline, such as '3.12.16\\n' (ledger N18)"
     )
     with pytest.raises(AssertionError, match=re.escape(message)):
         parse_pin(text)

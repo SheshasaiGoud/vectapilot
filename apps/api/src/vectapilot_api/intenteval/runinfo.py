@@ -42,6 +42,7 @@ from vectapilot_api.gateway.types import OpaqueId, Slug, Usd
 from vectapilot_api.intenteval.rows import LanguageGroup
 from vectapilot_api.intents.policy import Priority, RouteKind
 from vectapilot_api.intents.taxonomy import Intent
+from vectapilot_api.interpreter import PythonVersion
 from vectapilot_api.llm_cli import DRY_RUN_REPORTS_DIR, REPORTS_DIR
 
 DATASET_NAME: Final = "intents"
@@ -165,6 +166,9 @@ class IntentRunInfo(_Closed):
     rows: int = Field(ge=0)
     commit: str
     uncommitted_changes: bool
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the run (ledger N18 (B), `interpreter.py`): never in the
+    fingerprint; absent in a run written before it."""
     started_at: datetime
     ended_at: datetime
     fingerprint: Fingerprint

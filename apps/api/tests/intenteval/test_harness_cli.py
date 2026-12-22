@@ -24,11 +24,18 @@ from tests.intenteval.harness_helpers import (
     dry_model,
     folders,
     frozen_copy,
+    hybrid_args,
     live_embed,
     make_io,
     real_model,
+    rewrite_run,
     run_args,
     texts,
+)
+from tests.interpreter_checks import (
+    OTHER_RELEASE,
+    assert_recorded,
+    assert_rescored_from_run_json,
 )
 from vectapilot_api.config import Settings
 from vectapilot_api.embeddings.base import Embedder, EmbeddingSpec
@@ -41,6 +48,7 @@ from vectapilot_api.intenteval.runinfo import (
     DRY_INTENT_REPORTS,
     DRY_LABEL,
     INTENT_REPORTS,
+    SUMMARY_MD,
     read_results,
     read_run,
 )
@@ -95,6 +103,39 @@ def test_the_dry_run_writes_every_folder_under_tmp_and_no_text(
     assert all(text not in written for text in texts(dataset))
     # H2's stand-in got every scored row: gold and decided per row, for each summary.
     assert metrics.matrices and all(len(g) == len(d) for g, d in metrics.matrices)
+
+
+def test_every_dry_folder_records_its_interpreter(world: tuple[FakeRepo, Path, Now]) -> None:
+    """Ledger N18 (B): each folder's run.json (the model's model.json) and summary state the
+    interpreter; `summarize` takes it from run.json; no fingerprint sees it."""
+    repo, dataset, now = world
+    io = make_io(repo, metrics=StandInMetrics(), now=now)
+    io = replace(io, build_embedder=no_paid_embedder, build_provider=no_paid_provider)
+    assert harness_main(["--dataset", str(dataset), "dry-run"], io) == 0
+
+    [model] = folders(repo.root, False, "-fake-model")
+    assert_recorded(model, (), record="model.json")
+    [embed] = folders(repo.root, False, "-fake-embed")
+    assert_recorded(embed, ())
+    for suffix in ("-fake-classifier-dev", "-fake-llm-dev", "-fake-hybrid-dev"):
+        [folder] = folders(repo.root, False, suffix)
+        assert_recorded(folder, (SUMMARY_MD,))
+        run = read_run(folder)
+        assert "python_version" not in run.fingerprint.model_dump_json()
+    [classifier] = folders(repo.root, False, "-fake-classifier-dev")
+    assert_rescored_from_run_json(
+        classifier,
+        (SUMMARY_MD,),
+        lambda: harness_main(["--dataset", str(dataset), "summarize", str(classifier)], io),
+    )
+    # The hybrid replay scores now: its own interpreter, never its inputs' (ledger N18 (B)).
+    [llm] = folders(repo.root, False, "-fake-llm-dev")
+    rewrite_run(classifier, python_version=OTHER_RELEASE)
+    rewrite_run(llm, python_version=OTHER_RELEASE)
+    before = set(folders(repo.root, False, "-fake-hybrid-dev"))
+    assert harness_main(hybrid_args(dataset, classifier, llm), io) == 0
+    [replayed] = set(folders(repo.root, False, "-fake-hybrid-dev")) - before
+    assert_recorded(replayed, (SUMMARY_MD,))
 
 
 def unwritten(*args: object, **kwargs: object) -> NoReturn:

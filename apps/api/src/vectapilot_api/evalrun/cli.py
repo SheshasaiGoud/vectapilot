@@ -197,6 +197,7 @@ from vectapilot_api.gateway.catalog import load_catalog
 from vectapilot_api.gateway.gateway import logger as gateway_logger
 from vectapilot_api.gateway.types import CallRecord
 from vectapilot_api.ingestion.types import ChunkingConfig
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import (
     _KEEP_OR_DELETE,
     DRY_RUN_REPORTS_DIR,
@@ -692,6 +693,7 @@ def run_command(args: argparse.Namespace, io: Io) -> int:
         "questions_selected": len(questions),
         "commit": git.commit,
         "uncommitted_changes": git.uncommitted_changes,
+        "python_version": running_python(),
         "embeddings_provider": settings.embeddings_provider,
         "embedding_model": spec.model,
         "llm_provider": settings.llm_provider,
@@ -1257,6 +1259,21 @@ def compare_command(args: argparse.Namespace, io: Io) -> int:
     return EXIT_OK
 
 
+def latency_provenance(io: Io, git: GitInfo) -> explain.Provenance:
+    """The latency report's provenance: when, which code and which interpreter (ledger N18 (B):
+    `platform.python_version()`, as every harness's run metadata), whether the two statements are
+    as committed, and the Docker VM's memory. Its own function so a test can pin each field
+    (zara's N1) without a database."""
+    return explain.Provenance(
+        measured_at=io.now(),
+        commit=git.commit,
+        uncommitted_changes=git.uncommitted_changes,
+        python_version=running_python(),
+        statements_at_commit=dataset_at_commit(git.root, explain.statement_sources(), io.head_file),
+        docker_mem_total_bytes=explain.docker_mem_total(),
+    )
+
+
 def latency_command(args: argparse.Namespace, io: Io) -> int:
     """Pilot-size search latency (M3 PR 8; `evalrun/explain.py`): fake embedder only, read-only,
     as the app role; writes the report pair under `evals/reports/latency/`."""
@@ -1295,13 +1312,7 @@ def latency_command(args: argparse.Namespace, io: Io) -> int:
         warmup=args.warmup,
     )
     measured = asyncio.run(explain.run_measurement(settings, request))
-    provenance = explain.Provenance(
-        measured_at=io.now(),
-        commit=git.commit,
-        uncommitted_changes=git.uncommitted_changes,
-        statements_at_commit=dataset_at_commit(git.root, explain.statement_sources(), io.head_file),
-        docker_mem_total_bytes=explain.docker_mem_total(),
-    )
+    provenance = latency_provenance(io, git)
     report = explain.build_report(
         measured,
         provenance,

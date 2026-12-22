@@ -12,6 +12,7 @@ import pytest
 
 from tests.conftest import TEST_SETTINGS_FIELDS
 from tests.intenteval.harness_helpers import PAID, FakeRepo, Now, Terminal
+from tests.interpreter_checks import assert_recorded
 from tests.tooleval.fakes import canned_metrics
 from tests.tooleval.helpers import PAWS, SUNRISE, frozen_on_split, letters, make_repo, scenario
 from tests.tooleval.runjson import tool_run_info, tool_run_json
@@ -307,6 +308,8 @@ def test_a_live_test_run_is_ledgered_before_its_first_scenario(
     assert len(ledger.read_text("utf-8").splitlines()) == 1
     info = read_run(folder)
     assert (info.split, info.dry_run, info.test_runs_before) == ("test", False, 0)
+    assert_recorded(folder, ())  # ledger N18 (B): the real writer records the interpreter
+    assert "python_version" not in info.fingerprint.model_dump_json()
 
 
 def test_a_run_needs_the_owners_url(tmp_path: Path, capsys: pytest.CaptureFixture[str]) -> None:

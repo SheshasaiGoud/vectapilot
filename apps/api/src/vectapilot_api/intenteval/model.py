@@ -25,6 +25,7 @@ from vectapilot_api.evalset.questions import DatasetError
 from vectapilot_api.gateway.types import OpaqueId
 from vectapilot_api.intents.calibration import Bound
 from vectapilot_api.intents.classifier import ClassifierArtifact, ClassifierError, load_artifact
+from vectapilot_api.interpreter import PythonVersion
 
 MODEL_FILE: Final = "model.json"
 RAW_ARTIFACT_FILE: Final = "artifact-raw.json"
@@ -57,6 +58,9 @@ class ModelInfo(_Closed):
     train_rows: int = Field(gt=0)
     commit: str
     uncommitted_changes: bool
+    python_version: PythonVersion = None
+    """`platform.python_version()` of the training run (ledger N18 (B), `interpreter.py`): never
+    in the artifact's hash; absent in a model written before it."""
     trained_at: datetime
 
 

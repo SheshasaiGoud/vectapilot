@@ -95,6 +95,7 @@ from vectapilot_api.gateway.catalog import Catalog, load_catalog
 from vectapilot_api.gateway.gateway import logger as gateway_logger
 from vectapilot_api.gateway.providers.base import Provider
 from vectapilot_api.gateway.types import CallRecord
+from vectapilot_api.interpreter import running_python
 from vectapilot_api.llm_cli import GitInfo, captured, confirmed
 
 EXIT_OK: Final = 0
@@ -590,6 +591,7 @@ def run_command(
         documents=len(documents),
         commit=git.commit,
         uncommitted_changes=git.uncommitted_changes,
+        python_version=running_python(),
         started_at=started,
         ended_at=io.now(),
         fingerprint=fingerprint,

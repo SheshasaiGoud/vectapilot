@@ -10,11 +10,14 @@
 # keeps serving compose's dev image, apps/api/Dockerfile, unchanged).
 #
 # Base images go by digest: a tag can be re-pointed, a digest cannot. Each is the multi-arch index
-# digest of the version tag beside it, read 2026-12-11 by sofia-frontend from two sources that
-# agree: `docker buildx imagetools inspect <tag>` and Docker Hub's tag API (python, node) or
-# GHCR's manifest endpoint (uv). Bump by hand, all stages of one image together;
+# digest of the version tag beside it, read by sofia-frontend from two sources that agree:
+# `docker buildx imagetools inspect <tag>` and Docker Hub's tag API (python, node) or GHCR's
+# manifest endpoint (uv). Node read 2026-12-11; python 3.12.16 (the tag as re-pointed 2026-12-19)
+# and uv 0.13.9 read 2026-12-22 (ledger N18 (B)), both the same tag and digest as the dev image's
+# apps/api/Dockerfile. Bump by hand, all stages of one image together;
 # apps/api/tests/deploy/test_dockerfile_deploy.py pins the rules (both Python stages identical,
-# Node's major equal to .nvmrc, uv equal to CI's setup-uv).
+# Node's major equal to .nvmrc, uv equal to CI's setup-uv and to the dev image's) and
+# apps/api/tests/test_python_pin.py the release (equal to .python-version).
 #
 # Runtime layout (the platform spec sets the matching settings, PR 14; the same paths as
 # infra/compose.yaml's mounts):
@@ -25,8 +28,8 @@
 # Health checks live in the platform spec, not here: Docker's HEALTHCHECK matters only for compose.
 
 # ── Build stage 1: the API and its dependencies in a virtualenv, with uv ──────────────────────
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS build
-COPY --from=ghcr.io/astral-sh/uv:0.12.24@sha256:3af4716e991d6956a41e573eab705d0ee08500cd829ed30293eb8472f372c65a /uv /bin/uv
+FROM python:3.12.16-slim-trixie@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS build
+COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /bin/uv
 
 ENV UV_COMPILE_BYTECODE=1 \
     UV_LINK_MODE=copy \
@@ -63,7 +66,7 @@ COPY apps/web ./
 RUN npm run build:ui
 
 # ── Runtime: no uv, no Node, no build tools; non-root; code and configuration read-only ───────
-FROM python:3.12.16-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016 AS runtime
+FROM python:3.12.16-slim-trixie@sha256:d348349087e79cfc52b4a3eda389c62ff9cee8f71f01cafb9e0f4e3e7eb70c14 AS runtime
 
 RUN groupadd --system app \
     && useradd --system --gid app --no-create-home --shell /usr/sbin/nologin app

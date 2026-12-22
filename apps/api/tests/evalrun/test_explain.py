@@ -8,6 +8,7 @@ JSON, the index question, the sample questions and the report's label.
 import json
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import Final
 
 import pytest
 
@@ -153,6 +154,30 @@ def test_the_report_names_its_label_and_never_claims_a_target() -> None:
     # p95 only at n >= 20 (M1's rule), which the report relies on.
     assert latency_summary([1.0] * 19).p95_ms is None
     assert latency_summary([1.0] * 20).p95_ms is not None
+
+
+COMMITTED_REPORT: Final = Path(__file__).parents[4] / "evals" / "reports" / "latency"
+
+
+def test_a_report_states_its_interpreter_and_an_older_one_renders_byte_for_byte() -> None:
+    """Ledger N18 (B): M3's latency report records `platform.python_version()` in its provenance.
+    The committed 2026-11-02 report has none: it still parses, dumps and renders to its own
+    committed bytes, with no Python line; given a release, the Setup names it."""
+    stored = (COMMITTED_REPORT / "2026-11-02-local.json").read_text("utf-8")
+    report = explain.LatencyReport.model_validate_json(stored)
+    assert report.provenance.python_version is None
+    assert report.model_dump_json(indent=2) + "\n" == stored
+    markdown = explain.render_markdown(report)
+    assert markdown == (COMMITTED_REPORT / "2026-11-02-local.md").read_text("utf-8")
+    assert "Python" not in markdown
+    recorded = report.model_copy(
+        update={"provenance": report.provenance.model_copy(update={"python_version": "3.12.16"})}
+    )
+    before = markdown.splitlines()
+    at = next(i for i, line in enumerate(before) if line.startswith("- Commit `")) + 1
+    lines = explain.render_markdown(recorded).splitlines()
+    assert lines == [*before[:at], "- Python 3.12.16.", *before[at:]]
+    assert '"python_version": "3.12.16"' in recorded.model_dump_json(indent=2)
 
 
 @pytest.mark.parametrize(
