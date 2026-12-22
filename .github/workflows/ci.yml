@@ -66,7 +66,8 @@ jobs:
 
       - run: uv sync --locked
       # Information only (ledger N18): the interpreter this job runs; never fails the step.
-      - run: echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
+      - run: |
+          echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run mypy
@@ -108,7 +109,8 @@ jobs:
 
       - run: uv sync --locked
       # Information only (ledger N18): the interpreter this job runs; never fails the step.
-      - run: echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
+      - run: |
+          echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
       # The thresholds file and the gate constants (coverage, parity, red-team, the canary list)
       # never loosen against the base without a dated decision entry added in this change (M10
       # PR 1, R9), and every dataset version's stage agrees with its freeze.json (M10 PR 2;
@@ -330,7 +332,8 @@ jobs:
 
       - run: uv sync --locked
       # Information only (ledger N18): the interpreter this job runs; never fails the step.
-      - run: echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
+      - run: |
+          echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
       - uses: actions/download-artifact@v8
         with:
           pattern: api-shard-*

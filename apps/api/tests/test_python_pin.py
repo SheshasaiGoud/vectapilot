@@ -33,6 +33,7 @@ from pathlib import Path
 from typing import Final
 
 import pytest
+import yaml  # type: ignore[import-untyped]  # via uvicorn[standard]; no stubs installed
 
 from tests.deploy.test_dockerfile_deploy import job
 
@@ -282,9 +283,27 @@ def test_every_setup_uv_project_has_a_pin() -> None:
 
 PYTHON_ECHO: Final = (
     "      # Information only (ledger N18): the interpreter this job runs; never fails the step.\n"
-    "      - run: echo \"python: $(uv run python -I -c 'import platform;"
+    "      - run: |\n"
+    "          echo \"python: $(uv run python -I -c 'import platform;"
     " print(platform.python_version())')\"\n"
 )
+
+
+def test_every_workflow_is_valid_yaml_with_string_run_steps() -> None:
+    """#140's first push: an unquoted `- run: echo "python: $(…)"` holds `: `, so YAML reads a
+    second mapping and GitHub rejects the whole file before any job runs ("workflow file issue"),
+    while the text checks above still passed. Every workflow parses, and every `run` is a string.
+    PyYAML comes with `uvicorn[standard]` (already locked); YAML 1.1, as GitHub's own parser
+    differs in corners, so this catches syntax errors, not every GitHub-only rule."""
+    workflows = sorted((REPO_ROOT / ".github" / "workflows").glob("*.yml"))
+    assert workflows
+    for path in workflows:
+        document = yaml.safe_load(path.read_text("utf-8"))
+        assert isinstance(document, dict), path.name
+        for job_name, job_body in document["jobs"].items():
+            for step in job_body.get("steps", []):
+                if "run" in step:
+                    assert isinstance(step["run"], str), (path.name, job_name, step)
 
 
 @pytest.mark.parametrize("name", ["api-lint", "eval-gate", "api"])
