@@ -17,6 +17,21 @@ on:
 permissions:
   contents: read
 
+# One Python patch release for the local run, CI and the images (ledger N18): #139 passed locally
+# on uv's managed CPython 3.12.15 and failed here on the runner's /usr/bin/python3.12 (3.12.3),
+# whose base64 decoding differs. `only-managed` makes every uv command in every job use a
+# python-build-standalone build of exactly its project's `.python-version` (apps/api,
+# packages/mcp_server), never a system interpreter; uv downloads it on each job, about 33 MiB per
+# job (from uv's metadata; measured on the PR's first run), checked against the SHA-256 built into
+# this uv version, from its default mirror releases.astral.sh (allowed by shesha 2026-12-22). No
+# setup-uv `cache-python`, so every copy is hash-checked. The version lives only in
+# `.python-version`: no setup-uv `python-version` input, no `UV_PYTHON` and no uv mirror or
+# managed-Python override here (apps/api/tests/test_python_pin.py pins all of them). One CPython
+# release, not one OpenSSL, SQLite or expat: here they are python-build-standalone's, in the
+# images Debian's.
+env:
+  UV_PYTHON_PREFERENCE: only-managed
+
 # A new push to the same branch cancels the now-outdated run, except on main: a quick second
 # merge must never cancel a main run whose green checks the deploy needs (M10 plan, PR A).
 concurrency:
@@ -50,6 +65,8 @@ jobs:
           enable-cache: true
 
       - run: uv sync --locked
+      # Information only (ledger N18): the interpreter this job runs; never fails the step.
+      - run: echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
       - run: uv run ruff format --check .
       - run: uv run ruff check .
       - run: uv run mypy
@@ -90,6 +107,8 @@ jobs:
           enable-cache: true
 
       - run: uv sync --locked
+      # Information only (ledger N18): the interpreter this job runs; never fails the step.
+      - run: echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
       # The thresholds file and the gate constants (coverage, parity, red-team, the canary list)
       # never loosen against the base without a dated decision entry added in this change (M10
       # PR 1, R9), and every dataset version's stage agrees with its freeze.json (M10 PR 2;
@@ -310,6 +329,8 @@ jobs:
           enable-cache: true
 
       - run: uv sync --locked
+      # Information only (ledger N18): the interpreter this job runs; never fails the step.
+      - run: echo "python: $(uv run python -I -c 'import platform; print(platform.python_version())')"
       - uses: actions/download-artifact@v8
         with:
           pattern: api-shard-*
@@ -463,7 +484,18 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       # Builds the same image `make up` uses, so a broken Dockerfile fails the PR, not a deploy.
-      - run: docker build --tag vectapilot-api:ci apps/api
+      - run: docker build --target runtime --tag vectapilot-api:ci apps/api
+      # Ledger N18 (zara's S2): the image's interpreter is exactly the release in the runtime
+      # stage's `FROM python:<release>-…` tag, which tests/test_python_pin.py compares with
+      # .python-version; so a digest that is not its tag's release fails here. The same `sed` as
+      # `deploy-image`; an empty TAG_VERSION fails `test -n`.
+      - name: The image's Python is its runtime stage's tag
+        run: |
+          TAG_VERSION="$(sed -n -E 's/^FROM (--platform=[^ ]+ )?python:([0-9]+[.][0-9]+[.][0-9]+)-[^ ]* AS runtime$/\2/p' apps/api/Dockerfile)"
+          IMAGE_VERSION="$(docker run --rm --network none --entrypoint python vectapilot-api:ci -I -c 'import platform; print(platform.python_version())')"
+          echo "runtime stage's tag: Python $TAG_VERSION; the image runs Python $IMAGE_VERSION"
+          test -n "$TAG_VERSION"
+          test "$IMAGE_VERSION" = "$TAG_VERSION"
       # `create_app` loads gateway/models.toml at startup, so this also proves the catalog ships
       # inside the image (the wheel installed by `uv sync --no-editable`).
       - name: Container starts (catalog loads) and /healthz answers
@@ -503,14 +535,15 @@ jobs:
       # BuildKit (Docker's default builder on the runner) reads the root .dockerignore. The labels
       # link a pushed package to this repository and name the commit; the event's values come in
       # through env, never `${{ }}` inside `run:`. The image ID is set on its own line, so a
-      # failing inspect stops the step (`bash -e`).
+      # failing inspect stops the step (`bash -e`). `--target runtime` names the stage whose tag
+      # the contents step reads (ledger N18, zara's N2), not only the last one by position.
       - name: Build the deploy image (repository root as the context)
         id: build
         env:
           SOURCE: ${{ github.server_url }}/${{ github.repository }}
           REVISION: ${{ github.sha }}
         run: |
-          docker build --file apps/api/Dockerfile.deploy --platform linux/amd64 \
+          docker build --file apps/api/Dockerfile.deploy --target runtime --platform linux/amd64 \
             --label "org.opencontainers.image.source=$SOURCE" \
             --label "org.opencontainers.image.revision=$REVISION" \
             --tag vectapilot-deploy:ci .
@@ -529,12 +562,17 @@ jobs:
       # no network: non-root, the product pages, the configuration folders, only manifests from
       # the corpus, no .env, node_modules, .git or key file, everything root-owned and not
       # writable, and `mcp`, `vectapilot_mcp` and classic `httpx` not importable (ADR 0016
-      # decision 8). Its output is printed before the verdict, so a refusal names its problems;
-      # the step passes only on the exact last line.
+      # decision 8), and the image's interpreter exactly the version in the runtime stage's
+      # `FROM python:<version>-…` tag (ledger N18; tests/test_python_pin.py compares that tag with
+      # .python-version, so a digest that is not the tag's version fails here). An empty
+      # TAG_VERSION is refused by the check. Its output is printed before the verdict, so a
+      # refusal names its problems; the step passes only on the exact last line.
       - name: Image contents (inside the image, as its user)
         run: |
+          TAG_VERSION="$(sed -n -E 's/^FROM (--platform=[^ ]+ )?python:([0-9]+[.][0-9]+[.][0-9]+)-[^ ]* AS runtime$/\2/p' apps/api/Dockerfile.deploy)"
+          echo "runtime stage's tag: Python $TAG_VERSION"
           STATUS=0
-          docker run --rm -i --network none vectapilot-deploy:ci python -I - < apps/api/scripts/deploy_image_check.py > "$RUNNER_TEMP/deploy-image-check.txt" || STATUS=$?
+          docker run --rm -i --network none vectapilot-deploy:ci python -I - --python-version "$TAG_VERSION" < apps/api/scripts/deploy_image_check.py > "$RUNNER_TEMP/deploy-image-check.txt" || STATUS=$?
           cat "$RUNNER_TEMP/deploy-image-check.txt"
           test "$STATUS" -eq 0
           tail -n 1 "$RUNNER_TEMP/deploy-image-check.txt" | grep -qx 'deploy image check: holds'

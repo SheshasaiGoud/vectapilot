@@ -115,3 +115,45 @@ def test_a_salt_and_rfc_7677s_iteration_floor_are_required(salt: bytes, iteratio
 def test_parse_refuses_anything_but_the_exact_shape(text: str) -> None:
     with pytest.raises(ValueError, match="not a SCRAM-SHA-256 verifier"):
         parse_verifier(text)
+
+
+CANONICAL_SALT: Final = "W22ZaJ0SNY7soEsUEjb6gQ=="
+"""RFC 7677's salt: 16 bytes, so 22 characters, the last with 4 unused bits, and `==`."""
+CANONICAL_KEY: Final = base64.b64encode(bytes(32)).decode("ascii")
+"""32 bytes: 43 characters, the last with 2 unused bits, and `=`."""
+
+
+def verifier_text(salt: str = CANONICAL_SALT, key: str = CANONICAL_KEY) -> str:
+    return f"SCRAM-SHA-256$4096:{salt}${key}:{key}"
+
+
+def test_the_canonical_spelling_is_read() -> None:
+    """The positive control for the two below: the same parts, spelled as `_b64` writes them."""
+    assert CANONICAL_KEY == "A" * 43 + "="
+    parts = parse_verifier(verifier_text())
+    assert parts.salt == RFC_SALT
+    assert parts.stored_key == parts.server_key == bytes(32)
+
+
+@pytest.mark.parametrize(
+    ("salt", "key"),
+    [
+        ("W22ZaJ0SNY7soEsUEjb6gR==", CANONICAL_KEY),  # the salt's unused bits set (Q -> R)
+        (CANONICAL_SALT, "A" * 42 + "B="),  # a key's unused bits set
+        ("W22ZaJ0SNY7soEsUEjb6gQ===", CANONICAL_KEY),  # excess padding on the salt
+        (CANONICAL_SALT, CANONICAL_KEY + "="),  # excess padding on a key
+    ],
+    ids=["salt-unused-bits", "key-unused-bits", "salt-excess-padding", "key-excess-padding"],
+)
+def test_only_canonical_base64_is_read_on_every_python_patch_release(salt: str, key: str) -> None:
+    """Ledger N18: `b64decode(validate=True)` accepts unused bits set on every 3.12 release and
+    excess `=` on CPython 3.12.3 (CI's runner until N18) but not 3.12.15; the round trip refuses
+    both on any release. Nothing is stubbed: these are whole verifiers, as Postgres would hold."""
+    with pytest.raises(ValueError, match="not a SCRAM-SHA-256 verifier"):
+        parse_verifier(verifier_text(salt, key))
+
+
+def test_unused_bits_pass_the_decoder_so_only_the_round_trip_refuses_them() -> None:
+    """Why the rule exists on this release too: the decoder alone reads these as the same bytes."""
+    assert base64.b64decode("W22ZaJ0SNY7soEsUEjb6gR==", validate=True) == RFC_SALT
+    assert base64.b64decode("A" * 42 + "B=", validate=True) == bytes(32)

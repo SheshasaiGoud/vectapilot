@@ -3,9 +3,14 @@
 Run INSIDE the built image, by its own Python and as its default user, so it sees exactly what
 ships (CI's `deploy image` job pipes this file in; nothing is mounted):
 
-    docker run --rm -i --network none --entrypoint python IMAGE -I - < scripts/deploy_image_check.py
+    docker run --rm -i --network none --entrypoint python IMAGE -I - --python-version X.Y.Z \
+        < scripts/deploy_image_check.py
 
 Standard library only: the image has no test tools. Fails on any of:
+- an interpreter whose `platform.python_version()` is not exactly `--python-version` (required;
+  ledger N18: CI passes the version in the runtime stage's `FROM python:<version>-…` tag, which
+  tests/test_python_pin.py compares with `.python-version`), or a `--python-version` that is not
+  one exact version;
 - running as root, or as a user other than `--user` (the image's `USER app`);
 - a missing product page (`ui/widget.html`, `ui/staff.html`), or no static assets under
   `ui/_next/static/`;
@@ -27,16 +32,21 @@ Standard library only: the image has no test tools. Fails on any of:
 - pip still installed in the base interpreter (`--base-prefix`, default `sys.base_prefix`): the
   virtualenv never sees the base's packages, so "not importable" alone would pass with it there.
 
-Output: relative paths and module names only, never a file's contents. The last line is exactly
-`deploy image check: holds` (exit 0) or `deploy image check: refused` (exit 1); CI requires the
-former. `--root`, `--user`, `--owner-uid` and `--base-prefix` exist for the unit tests' fake tree
-(tests/deploy/test_image_check.py); CI uses the defaults.
+Output: relative paths and module names only, never a file's contents. First, information lines
+(`info: `, never a problem; ledger N18): the interpreter's release and the OpenSSL, expat and SQLite
+it links. N18 pins one CPython release, not those libraries: locally and on CI they come from
+python-build-standalone, in the image from Debian, so these lines record what the image runs. The
+last line is exactly `deploy image check: holds` (exit 0) or `deploy image check: refused` (exit
+1); CI requires the former. `--root`, `--user`, `--owner-uid` and `--base-prefix` exist for the
+unit tests' fake tree (tests/deploy/test_image_check.py); CI uses the defaults.
 """
 
 import argparse
 import importlib.util
 import os
+import platform
 import pwd
+import re
 import stat
 import sys
 from collections.abc import Iterator, Sequence
@@ -78,6 +88,16 @@ KEY_PREFIX: Final = "id_"
 """SSH keys' names (`id_rsa`, `id_ed25519`, ...), as the root .dockerignore's `**/id_*` (N6)."""
 INTERPRETER_LINKS: Final = (".venv", "bin")
 """The virtualenv's `python*` links point at the base interpreter outside the root (N7)."""
+INFO: Final = "info: "
+"""Information lines: printed first, never a problem, never the last line."""
+LIBRARIES: Final = (
+    ("openssl", "ssl", "OPENSSL_VERSION"),
+    ("expat", "pyexpat", "EXPAT_VERSION"),
+    ("sqlite", "sqlite3", "sqlite_version"),
+)
+"""(label, module, attribute) of each linked library's version string."""
+EXACT_VERSION: Final = re.compile(r"[0-9]+\.[0-9]+\.[0-9]+")
+"""One release, as `platform.python_version()` prints it (`3.12.15`): no `3.12`, no range."""
 
 
 def walk(root: Path) -> Iterator[Path]:
@@ -86,6 +106,29 @@ def walk(root: Path) -> Iterator[Path]:
         dirs.sort()
         for name in [*dirs, *sorted(files)]:
             yield Path(folder) / name
+
+
+def library_lines() -> list[str]:
+    """What the interpreter runs with, as measurements (ledger N18): never a problem, so a module
+    the image lacks reads "not importable" here and the verdict is decided elsewhere."""
+    lines = [f"{INFO}python: {platform.python_version()}"]
+    for label, module, attribute in LIBRARIES:
+        try:
+            value = str(getattr(importlib.import_module(module), attribute))
+        except (ImportError, AttributeError):
+            value = "not importable"
+        lines.append(f"{INFO}{label}: {value}")
+    return lines
+
+
+def interpreter_problems(expected: str, running: str | None = None) -> list[str]:
+    """The image's interpreter is exactly `expected` (ledger N18). `running` is for the tests."""
+    actual = platform.python_version() if running is None else running
+    if not EXACT_VERSION.fullmatch(expected):
+        return [f"--python-version {expected!r}: not one exact version such as 3.12.15"]
+    if actual != expected:
+        return [f"Python {actual} runs in the image, not {expected} (ledger N18)"]
+    return []
 
 
 def user_problems(expected: str) -> list[str]:
@@ -197,10 +240,13 @@ def base_pip_problems(base_prefix: Path) -> list[str]:
     return problems
 
 
-def problems_of(root: Path, user: str, owner_uid: int, base_prefix: Path) -> list[str]:
+def problems_of(
+    root: Path, user: str, owner_uid: int, base_prefix: Path, python_version: str
+) -> list[str]:
     if not root.is_dir():
         return [f"{root}: not a folder"]
     return [
+        *interpreter_problems(python_version),
         *user_problems(user),
         *layout_problems(root),
         *hazard_problems(root),
@@ -217,8 +263,13 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--user", default="app")
     parser.add_argument("--owner-uid", type=int, default=0)
     parser.add_argument("--base-prefix", type=Path, default=Path(sys.base_prefix))
+    parser.add_argument("--python-version", required=True)
     args = parser.parse_args(argv)
-    problems = problems_of(args.root, args.user, args.owner_uid, args.base_prefix)
+    problems = problems_of(
+        args.root, args.user, args.owner_uid, args.base_prefix, args.python_version
+    )
+    for line in library_lines():
+        print(line)
     for problem in problems:
         print(f"- {problem}")
     print(REFUSED if problems else HOLDS)

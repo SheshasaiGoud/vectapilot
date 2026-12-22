@@ -9,14 +9,24 @@ a check that looked at nothing would pass the real image too.
 import getpass
 import importlib
 import os
+import platform
 import stat
 import sys
 from collections.abc import Iterator
 from pathlib import Path
+from typing import Final
 
 import pytest
 
-from scripts.deploy_image_check import HOLDS, KEPT_OUT_MODULES, REFUSED, main
+from scripts.deploy_image_check import (
+    HOLDS,
+    INFO,
+    KEPT_OUT_MODULES,
+    REFUSED,
+    interpreter_problems,
+    library_lines,
+    main,
+)
 
 pytestmark = pytest.mark.skipif(
     os.geteuid() == 0, reason="root may write anything: the read-only check cannot be shown"
@@ -82,16 +92,26 @@ def base_of(root: Path) -> Path:
     return root.parent / "base"
 
 
-def check(root: Path, capsys: pytest.CaptureFixture[str], user: str | None = None) -> list[str]:
+THIS_PYTHON: Final = platform.python_version()
+"""The interpreter running these tests, as the fake image's (the check reads the real one)."""
+
+
+def check(
+    root: Path,
+    capsys: pytest.CaptureFixture[str],
+    user: str | None = None,
+    python_version: str = THIS_PYTHON,
+) -> list[str]:
     code = main(
         [
             *("--root", str(root), "--user", user or getpass.getuser()),
             *("--owner-uid", str(os.getuid()), "--base-prefix", str(base_of(root))),
+            *("--python-version", python_version),
         ]
     )
     lines = capsys.readouterr().out.splitlines()
     assert code == (0 if lines[-1] == HOLDS else 1)
-    return lines
+    return [line for line in lines if not line.startswith(INFO)]  # tested on their own below
 
 
 def test_a_complete_read_only_tree_holds(tree: Path, capsys: pytest.CaptureFixture[str]) -> None:
@@ -171,7 +191,7 @@ def test_another_owner_is_refused(tree: Path, capsys: pytest.CaptureFixture[str]
     code = main(
         [
             *("--root", str(tree), "--user", getpass.getuser(), "--owner-uid", "0"),
-            *("--base-prefix", str(base_of(tree))),
+            *("--base-prefix", str(base_of(tree)), "--python-version", THIS_PYTHON),
         ]
     )
     lines = capsys.readouterr().out.splitlines()
@@ -221,8 +241,105 @@ def test_the_kept_out_list_covers_the_mcp_server_and_the_sdk() -> None:
 def test_a_root_that_is_not_a_folder_is_refused(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    assert main(["--root", str(tmp_path / "absent")]) == 1
+    assert main(["--root", str(tmp_path / "absent"), "--python-version", THIS_PYTHON]) == 1
     assert capsys.readouterr().out.splitlines()[-1] == REFUSED
+
+
+# ── The interpreter's version (ledger N18) ──────────────────────────────────────────────────
+
+
+def test_another_python_patch_is_refused(tree: Path, capsys: pytest.CaptureFixture[str]) -> None:
+    """A digest whose interpreter is not its tag's version (or a tag bumped without its digest)."""
+    read_only(tree)
+    lines = check(tree, capsys, python_version="3.12.3")
+    assert f"- Python {THIS_PYTHON} runs in the image, not 3.12.3 (ledger N18)" in lines
+    assert lines[-1] == REFUSED
+
+
+@pytest.mark.parametrize("expected", ["", "3.12", "3.12.15 ", ">=3.12", "3.12.15rc1", "v3.12.15"])
+def test_a_python_version_that_is_not_one_release_is_refused(expected: str) -> None:
+    """CI's `sed` finding no tag gives "": refused, never read as "any version"."""
+    assert interpreter_problems(expected, running="3.12.15") == [
+        f"--python-version {expected!r}: not one exact version such as 3.12.15"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("running", "expected", "problems"),
+    [
+        ("3.12.15", "3.12.15", []),
+        ("3.12.16", "3.12.15", ["Python 3.12.16 runs in the image, not 3.12.15 (ledger N18)"]),
+        ("3.12.15", "3.12.1", ["Python 3.12.15 runs in the image, not 3.12.1 (ledger N18)"]),
+        ("3.13.15", "3.12.15", ["Python 3.13.15 runs in the image, not 3.12.15 (ledger N18)"]),
+    ],
+)
+def test_the_interpreter_must_be_exactly_the_expected_release(
+    running: str, expected: str, problems: list[str]
+) -> None:
+    """Exact string equality: no prefix match (3.12.1 is not 3.12.15) and no minor-only match."""
+    assert interpreter_problems(expected, running=running) == problems
+
+
+def test_the_library_lines_come_first_and_the_verdict_stays_last(
+    tree: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """S3 (zara): information above everything, the exact verdict still the last line (CI greps
+    it), whether the check holds or refuses."""
+    read_only(tree)
+    for python_version, verdict in ((THIS_PYTHON, HOLDS), ("3.12.3", REFUSED)):
+        main(
+            [
+                *("--root", str(tree), "--user", getpass.getuser()),
+                *("--owner-uid", str(os.getuid()), "--base-prefix", str(base_of(tree))),
+                *("--python-version", python_version),
+            ]
+        )
+        lines = capsys.readouterr().out.splitlines()
+        infos = [line for line in lines if line.startswith(INFO)]
+
+        assert lines[: len(infos)] == infos == library_lines()
+        assert lines[-1] == verdict
+        assert [line for line in lines[len(infos) : -1] if not line.startswith("- ")] == []
+
+
+def test_the_library_lines_name_the_interpreter_and_three_libraries() -> None:
+    import pyexpat
+    import sqlite3
+    import ssl
+
+    assert library_lines() == [
+        f"info: python: {THIS_PYTHON}",
+        f"info: openssl: {ssl.OPENSSL_VERSION}",
+        f"info: expat: {pyexpat.EXPAT_VERSION}",
+        f"info: sqlite: {sqlite3.sqlite_version}",
+    ]
+
+
+def test_a_missing_library_is_information_not_a_problem(
+    tree: Path, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An image without `_sqlite3` still gets its verdict from the rules, not from this line."""
+    real = importlib.import_module
+
+    def without_sqlite(name: str, package: str | None = None) -> object:
+        if name == "sqlite3":
+            raise ImportError(name)
+        return real(name, package)
+
+    monkeypatch.setattr("scripts.deploy_image_check.importlib.import_module", without_sqlite)
+    read_only(tree)
+    assert "info: sqlite: not importable" in library_lines()
+    assert check(tree, capsys) == [HOLDS]
+
+
+def test_the_python_version_argument_is_required(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    """Left out, argparse stops with exit 2 and no verdict line: CI's step fails."""
+    with pytest.raises(SystemExit) as stopped:
+        main(["--root", str(tmp_path)])
+    assert stopped.value.code == 2
+    assert "--python-version" in capsys.readouterr().err
 
 
 def test_the_read_only_helper_really_removes_write_access(tree: Path) -> None:

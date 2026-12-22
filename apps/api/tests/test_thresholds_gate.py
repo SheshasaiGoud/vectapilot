@@ -1871,9 +1871,11 @@ RATCHET_STEP_LINE: Final = f"      - name: {RATCHET_STEP}\n"
             "      - run: uv run python scripts/eval_gate.py run --base x\n\n  # The eval gate",
         ),
         # the thresholds gate with --base straight from the eval gate's job, outside eval_gate.py
+        # (anchored on the job's interpreter line, ledger N18's N5, the step before the gate's)
         mutate(
-            "      - run: uv sync --locked\n      # The thresholds file and the gate constants",
-            "      - run: uv sync --locked\n"
+            "print(platform.python_version())')\"\n"
+            "      # The thresholds file and the gate constants",
+            "print(platform.python_version())')\"\n"
             "      - run: uv run python scripts/thresholds_gate.py --base HEAD^1\n"
             "      # The thresholds file and the gate constants",
         ),

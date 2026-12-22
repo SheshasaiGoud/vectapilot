@@ -107,9 +107,9 @@ def parse_verifier(verifier: str) -> Verifier:
     try:
         parts = Verifier(
             iterations=int(match["iterations"]),
-            salt=base64.b64decode(match["salt"], validate=True),
-            stored_key=base64.b64decode(match["stored"], validate=True),
-            server_key=base64.b64decode(match["server"], validate=True),
+            salt=_canonical_b64(match["salt"]),
+            stored_key=_canonical_b64(match["stored"]),
+            server_key=_canonical_b64(match["server"]),
         )
     except ValueError:
         raise ValueError("not a SCRAM-SHA-256 verifier") from None
@@ -120,3 +120,14 @@ def parse_verifier(verifier: str) -> Verifier:
 
 def _b64(data: bytes) -> str:
     return base64.b64encode(data).decode("ascii")
+
+
+def _canonical_b64(text: str) -> bytes:
+    """`text` decoded, or `ValueError` unless it is canonical base64: the spelling `_b64` writes.
+    How strict `b64decode(validate=True)` is about padding changed within Python 3.12's patch
+    releases (3.12.3 accepts excess `=`, ledger N18), and no release refuses unused bits set, so
+    the round trip decides on every release (as `transport._pem_certificates`, ledger N11)."""
+    data = base64.b64decode(text, validate=True)
+    if _b64(data) != text:
+        raise ValueError("not canonical base64")
+    return data
