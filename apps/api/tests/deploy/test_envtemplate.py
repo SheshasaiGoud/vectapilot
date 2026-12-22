@@ -19,6 +19,7 @@ from vectapilot_api.deploy.envtemplate import (
     SECRET_SUFFIXES,
     TemplateError,
     committed_template,
+    database_ca_pin,
     embedding_choice,
     parse_template,
     template_path,
@@ -50,11 +51,54 @@ def test_the_committed_staging_template_parses_and_resolves_the_fake() -> None:
     )
 
 
+CA_PIN_EMPTY: Final = (
+    "deploy/env/staging.env: VECTAPILOT_DATABASE_CA_SHA256 is empty [to verify on the day;"
+    " shesha]: every database connection on this environment is refused until it holds the"
+    " provider's CA fingerprint (M10 ledger N11)"
+)
+CA_PIN_MISSING: Final = (
+    "deploy/env/staging.env: VECTAPILOT_DATABASE_CA_SHA256 must be present, the provider's CA"
+    " fingerprint (M10 ledger N11)"
+)
+PIN: Final = "0123456789abcdef" * 4
+
+
+def test_the_committed_staging_template_names_the_pin_and_leaves_it_empty() -> None:
+    """Ledger N11: the provider's CA is known only once shesha creates the database, so the value
+    is never invented; the file still parses (the embedder and the windows are read from it)."""
+    data = (REPO_ROOT / str(template_path("staging"))).read_bytes()
+    template = parse_template(data, environment="staging")
+    assert template.values["VECTAPILOT_DATABASE_CA_SHA256"] == ""
+    assert "[to verify on the day; shesha]" in data.decode()
+    with pytest.raises(TemplateError) as refused:
+        database_ca_pin(template)
+    assert str(refused.value) == CA_PIN_EMPTY
+
+
+@pytest.mark.parametrize(
+    ("line", "result"),
+    [
+        (f"VECTAPILOT_DATABASE_CA_SHA256={PIN}\n", PIN),
+        ("VECTAPILOT_DATABASE_CA_SHA256=\n", CA_PIN_EMPTY),
+        ("", CA_PIN_MISSING),
+    ],
+    ids=["filled", "empty", "missing"],
+)
+def test_database_ca_pin_returns_a_filled_pin_and_refuses_otherwise(line: str, result: str) -> None:
+    template = parse_template(f"{BASE}{line}".encode(), environment="staging")
+    if result == PIN:
+        assert database_ca_pin(template) == PIN
+        return
+    with pytest.raises(TemplateError) as refused:
+        database_ca_pin(template)
+    assert str(refused.value) == result
+
+
 def test_staging_is_the_only_committed_template_until_pr_14() -> None:
     assert sorted(p.name for p in (REPO_ROOT / "deploy" / "env").iterdir()) == ["staging.env"]
 
 
-def test_the_allowed_names_are_the_environment_embeddings_staff_origin_and_windows() -> None:
+def test_the_allowed_names_are_the_environment_embeddings_staff_origin_windows_and_pin() -> None:
     assert {
         "VECTAPILOT_ENVIRONMENT",
         "VECTAPILOT_EMBEDDINGS_PROVIDER",
@@ -64,6 +108,8 @@ def test_the_allowed_names_are_the_environment_embeddings_staff_origin_and_windo
         # M10 PR 15 (zara S2): the deploy smoke's client window, from the committed template.
         "VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE",
         "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE",
+        # Ledger N11: the database CA's pin (not a secret: a CA certificate is public).
+        "VECTAPILOT_DATABASE_CA_SHA256",
     } == ALLOWED_NAMES
     assert not [name for name in ALLOWED_NAMES if name.endswith(SECRET_SUFFIXES)]
     assert parse(f"{BASE}VECTAPILOT_STAFF_PUBLIC_ORIGIN=https://staff.example\n")[
@@ -108,6 +154,13 @@ def test_comments_and_blank_lines_are_ignored() -> None:
             "is not a name a template may hold yet",
         ),
         ("VECTAPILOT_LOG_LEVEL=info", "is not a name a template may hold yet (PR 14 widens"),
+        # Ledger N11: the pin is 64 lowercase hex digits or empty, nothing else.
+        (f"VECTAPILOT_DATABASE_CA_SHA256={MARKER}", "must be 64 lowercase hex digits"),
+        ("VECTAPILOT_DATABASE_CA_SHA256=" + "AB" * 32, "must be 64 lowercase hex digits"),
+        ("VECTAPILOT_DATABASE_CA_SHA256=" + "a" * 63, "must be 64 lowercase hex digits"),
+        ("VECTAPILOT_DATABASE_CA_SHA256=" + "a" * 65, "must be 64 lowercase hex digits"),
+        ("VECTAPILOT_DATABASE_CA_SHA256=" + "ab:" * 31 + "ab", "must be 64 lowercase hex"),
+        ("VECTAPILOT_DATABASE_CA_SHA256=" + "g" * 64, "must be 64 lowercase hex digits"),
     ],
 )
 def test_lines_breaking_a_rule_are_refused_by_line_number_without_the_value(

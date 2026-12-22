@@ -14,9 +14,12 @@ they are required. What it checks: `checks.py`; what it refuses: `target.py`.
 
 **Exit codes** (as PR 4's release check): 0 passed · 1 failed (every check printed, PR 14 rolls
 back) · 2 refused or cannot run (bad arguments, a refused target, a live or paid flag, a provider
-key in the environment, the term file unreadable, the `--summary` file, any unexpected error: its
-type name only). Nothing is printed before every check and the `--summary` write have finished,
-so a printed verdict is a finished one; the last line of stdout is the verdict:
+key in the environment, on a deployed environment a template without the database CA pin (ledger
+N11) or a TLS variable that could fake a green smoke (`SSL_CERT_FILE`, `SSL_CERT_DIR`,
+`OPENSSL_CONF`; ledger N12, `target.tls_env_problem`), the term file unreadable, the
+`--summary` file, any unexpected error: its type name only). Nothing is printed before every
+check and the `--summary` write have finished, so a printed verdict is a finished one; the last
+line of stdout is the verdict:
 `deploy smoke: passed (<environment>)` or `deploy smoke: FAILED (<n> checks)`, or a
 `deploy smoke: refused: ...` / `deploy smoke: cannot run: ...` line for exit 2. Output: check
 names, route templates, statuses, closed codes and business ids, never a token, a body, a header
@@ -49,6 +52,7 @@ from vectapilot_api.smoke.target import (
     paid_flags,
     provider_keys,
     target,
+    tls_env_problem,
 )
 
 PREFIX = "deploy smoke"
@@ -61,6 +65,19 @@ def head_terms() -> bytes | None:
     except (GitError, OSError):
         return None
     return read_head_file(root, PLATFORM_TERMS)
+
+
+def smoke_client(transport: httpx2.BaseTransport | None) -> httpx2.Client:
+    """The smoke's one HTTP client: no redirect followed, no proxy or CA variable read by httpx2
+    itself (`trust_env=False`; on Linux truststore still reads OpenSSL's, hence ledger N12's
+    refusal, `target.tls_env_problem`), and a timeout on every request. `transport` is the
+    tests' seam (None: the network)."""
+    return httpx2.Client(
+        transport=transport,
+        follow_redirects=False,
+        trust_env=False,
+        timeout=REQUEST_TIMEOUT_S,
+    )
 
 
 def parser() -> argparse.ArgumentParser:
@@ -112,7 +129,8 @@ def main(
             f" flag ({', '.join(PAID_FLAGS)})"
         )
         return 2
-    keys = provider_keys(dict(os.environ if environ is None else environ))
+    process = dict(os.environ if environ is None else environ)
+    keys = provider_keys(process)
     if keys:
         print(
             f"{PREFIX}: refused: a provider key is in this process's environment"
@@ -133,6 +151,8 @@ def main(
             business_limit=args.session_business_limit,
             templates=templates,
         )
+        if problem := tls_env_problem(checked.environment, process):  # ledger N12
+            raise Refused(problem)
         message = red_flag_message(terms)
     except Refused as refused:
         print(f"{PREFIX}: refused: {refused}")
@@ -141,12 +161,7 @@ def main(
         print(f"{PREFIX}: cannot run: {unreadable}")
         return 2
     try:
-        with httpx2.Client(
-            transport=transport,
-            follow_redirects=False,
-            trust_env=False,
-            timeout=REQUEST_TIMEOUT_S,
-        ) as client:
+        with smoke_client(transport) as client:
             report = Smoke(checked, client, message, pending=screen_pending(message)).run()
         lines = report.lines()
     except Exception as error:  # never exit 1 ("failed") for a crash; type only, never text

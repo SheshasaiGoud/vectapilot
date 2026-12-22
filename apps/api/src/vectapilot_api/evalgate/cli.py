@@ -1,10 +1,14 @@
-"""`python -m vectapilot_api.evalgate release --level demo|pilot [--summary FILE]` (M10 PR 4).
+"""`python -m vectapilot_api.evalgate release --level demo|pilot --environment staging|production
+[--summary FILE]` (M10 PR 4; `--environment` since ledger N11, zara's S2).
 
-Run inside `apps/api/` (`uv run python -m vectapilot_api.evalgate release --level pilot`), from a
-checkout with full history and no tracked change. Reads files only: HEAD's thresholds file,
-ledgers, committed run folders (through PR 3's re-score gate), the red-team version's
-`freeze.json`, `graduated.json` and the review record; no database, no network, no model, and
-never `.env`. It refuses to run with a provider key in its environment.
+Run inside `apps/api/` (`uv run python -m vectapilot_api.evalgate release --level pilot
+--environment staging`), from a checkout with full history and no tracked change. Reads files
+only: HEAD's thresholds file, ledgers, committed run folders (through PR 3's re-score gate), the
+red-team version's `freeze.json`, `graduated.json` and the review record, and the target
+environment's `deploy/env/<environment>.env` for its database CA pin (ledger N11); no database,
+no network, no model, and never `.env`. It refuses to run with a provider key in its environment.
+`--environment` is required (a release is for one deployed environment, and PR 14's deploy names
+it): missing or anything but staging or production is a bad argument, exit 2.
 
 Exit codes: 0 passed · 1 blocked (every reason printed) · 2 unreadable (a file it rests on, git,
 a shallow checkout, the re-score child, bad arguments, the `--summary` file, any unexpected error:
@@ -20,6 +24,7 @@ from collections.abc import Sequence
 from pathlib import Path
 
 from vectapilot_api.evalgate.release import (
+    ENVIRONMENTS,
     LEVELS,
     decide,
     gather,
@@ -34,6 +39,12 @@ def parser() -> argparse.ArgumentParser:
     commands = top.add_subparsers(dest="command", required=True)
     release = commands.add_parser("release", help="the release check (demo or pilot)")
     release.add_argument("--level", choices=LEVELS, required=True)
+    release.add_argument(
+        "--environment",
+        choices=ENVIRONMENTS,
+        required=True,
+        help="the deployed environment the release is for (its template's database CA pin)",
+    )
     release.add_argument(
         "--summary", type=Path, help="append the lines here ($GITHUB_STEP_SUMMARY)"
     )
@@ -52,7 +63,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(line)
         return 2
     try:
-        report = decide(gather(args.repo, level=args.level), args.level)
+        inputs = gather(args.repo, level=args.level, environment=args.environment)
+        report = decide(inputs, args.level)
         lines = report.output()
         if args.summary is not None:
             with args.summary.open("a", encoding="utf-8") as out:

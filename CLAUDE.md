@@ -149,10 +149,12 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   (ADR 0013; runbook `docs/learning/m2-eval-run.md`). `run --split dev|test` is a dry run unless
   `--live --max-usd X` (≤ $1.00, typed again at a terminal): shesha's alone, agents never pass `--live`.
   Test is live-only, frozen dataset only, once per config (ledger). `ingest` is dry only
-- `uv run python -m vectapilot_api.evalgate release --level demo|pilot [--summary FILE]` — M10 PR 4
-  release check from HEAD's files only (full history, no tracked change, refuses if a provider key
-  is set); last line `release check: passed (<level>)` or `… BLOCKED at <level> (<n> reasons)`;
-  exit 0 passed · 1 blocked · 2 unreadable or refused. Not in CI; PR 14's deploy calls it
+- `uv run python -m vectapilot_api.evalgate release --level demo|pilot --environment
+  staging|production [--summary FILE]` — M10 PR 4 release check from HEAD's files only (full
+  history, no tracked change, refuses if a provider key is set; `--environment` required, its
+  template's database CA pin checked, ledger N11); last line `release check: passed (<level>)` or
+  `… BLOCKED at <level> (<n> reasons)`; exit 0 passed · 1 blocked · 2 unreadable, refused or bad
+  arguments. Not in CI; PR 14's deploy calls it
 - `uv run python -m vectapilot_api.owner business register --business <id> [--corpus-dir DIR]` —
   M10 PR 8: register a configured, `"synthetic": true` business as the owner, insert only and
   idempotent, one `owner_audit` row (`VECTAPILOT_OWNER_ACTOR` required on staging and production);
@@ -448,9 +450,11 @@ Planned: `scripts/`.
   (#131, `docs/runbooks/deploy.md`, drafted before PR 14), smoke allowlist (#132, ledger N9);
   2026-12-18: `SSLKEYLOGFILE` refused for database TLS (#133, N8), #134 row counts (N7), #135
   Redis TLS (N8); 2026-12-20: #136 `~/.postgresql/root.crl` refused (N13) and only local Redis
-  hosts in local, test and ci (N14); built on `m10/queue-grouping`: urgent-queue flood grouping,
-  the API (N5: fair order by network, migration 0019, head; #137); sofia's UI on
-  `m10/queue-grouping-ui` (group rows and Show all, the burst line, the arrival banner). Still to build:
+  hosts in local, test and ci (N14); urgent-queue flood grouping merged (N5): the API (#137, fair
+  order by network, migration 0019, head) and sofia's UI (#138: group rows and Show all, the
+  burst line, the arrival banner). Built on `m10/tls-pins` (2026-12-21, before PR 14): N11,
+  `PGSSLROOTCERT` required and pinned by `VECTAPILOT_DATABASE_CA_SHA256` (staging's value empty
+  until shesha fills it on the day), and N12, the deploy smoke's TLS variables. Still to build:
   PR 14 deploy workflow (waits on D35's deny rules).
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings

@@ -17,7 +17,15 @@ and how asyncpg connects (`host=`, `dsn=`, `direct_tls=`...). Outside the plain 
   `disable`) and says `verify-full`: the server's certificate chains to a trusted CA and names the
   host. Every deployed URL needs it, the API's own included (shesha, 2026-12-11, S3): asyncpg
   reads the provider's CA certificate (public, not a secret) from `PGSSLROOTCERT` or
-  `~/.postgresql/root.crt`, and without one refuses to connect, so the rule fails closed.
+  `~/.postgresql/root.crt`, and without one refuses to connect, so the rule fails closed;
+- the URL names a network host: not empty and not a path (zara's S1 on N11, 2026-12-21). Without a
+  host asyncpg 0.32.0 reads `PGHOST` (`connect_utils.py:562-565`) and else tries its socket
+  directories `/run/postgresql`, `/var/run/postgresql`, `/tmp` and `/private/tmp` before
+  `localhost` (567-574); a host starting with `/` is a socket too (644-648). A Unix socket never
+  starts TLS (`__connect_addr`, 1142-1144; no SSL retry for one, 1079-1080), so verify-full and
+  N11's pin would not apply and the password would go to whatever listens there. With a host
+  named, `PGHOST` is never read (`if not host:`, 562), so it is not refused. SQLAlchemy keeps a
+  percent-encoded `%2Ftmp` literal (a DNS name that resolves nowhere, not a socket).
 
 Outside the plain environments the process's environment must also not hold `SSLKEYLOGFILE`
 (ledger N8, zara's runbook review S6): asyncpg 0.32.0 copies it into its verify-full context's
@@ -45,6 +53,17 @@ N8's follow-up, 2026-12-18): asyncpg 0.32.0 then loads that file exactly as it l
 so its certificates become trusted CAs too (`postgres_root_crl_problem`: the path's existence
 only, never its contents). Inert in the image: its user has no home directory
 (`useradd --no-create-home`, `apps/api/Dockerfile:26`), so the rule binds an owner's machine.
+
+And the trust anchor itself is required and pinned (ledger N11, zara's review of N8's follow-up,
+built 2026-12-21; `postgres_root_cert_problem`): asyncpg 0.32.0 reads `PGSSLROOTCERT` only when
+the URL names no `sslrootcert` (`connect_utils.py:704-705`; the query allowlist keeps it out), and
+`if sslrootcert:` (706) treats an empty value as unset, falling back to `~/.postgresql/root.crt`
+(709-713). It passes the text to `load_verify_locations(cafile=...)` unchanged: no `~` expansion
+and no special value (libpq's `sslrootcert=system` is not asyncpg's: `system` is a relative file
+name there). So outside the plain environments `PGSSLROOTCERT` must be an absolute path to a
+regular file of PEM certificates, and every certificate in it must be the one whose DER's SHA-256
+is `VECTAPILOT_DATABASE_CA_SHA256` (`CA_PIN_VARIABLE`, committed in `deploy/env/<environment>.env`
+and rendered into the platform spec by PR 14; shesha exports it in section 3 of the runbook).
 
 In the plain environments (zara's N3): the URL's host is one of `LOCAL_POSTGRES_HOSTS` (or none:
 a local socket), and the query names no `host` or `dsn`, so a shell that says `local` never opens a
@@ -90,7 +109,14 @@ synthetic; a deployed URL never passes, since its host is none of these names. A
 a deployed server (`socat`, `ssh -L`, `stunnel`) passes every check: the runbook forbids it.
 """
 
+import base64
+import binascii
+import hashlib
+import hmac
 import os
+import re
+import ssl
+import stat
 from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from typing import Final
@@ -131,6 +157,11 @@ POSTGRES_QUERY_REFUSED: Final = (
     " could change where or how asyncpg connects"
 )
 POSTGRES_URL_UNREADABLE: Final = "the database URL could not be read (D15 (a')): refused"
+POSTGRES_HOST_REQUIRED: Final = (
+    "the database URL must name a network host on this environment (not empty, not a /path):"
+    " without one asyncpg connects over a Unix socket, which never starts TLS, so verify-full and"
+    " the CA pin would not apply (M10 ledger N11, zara's S1)"
+)
 POSTGRES_LOCAL_HOST_REFUSED: Final = (
     "on local, test and ci the database URL must name a host of this machine or the compose stack"
     " (127.0.0.1, ::1, localhost or postgres), with no host or dsn in its query: a remote database"
@@ -177,6 +208,56 @@ POSTGRES_ROOT_CRL_REFUSED: Final = (
     " ~/.postgresql"
 )
 """Fixed text: the path as `~`, never the expanded home (it can name a person)."""
+ROOT_CERT_VARIABLE: Final = "PGSSLROOTCERT"
+"""The trust anchor asyncpg loads for verify-full (N11): this exact name, as asyncpg reads it."""
+CA_PIN_VARIABLE: Final = "VECTAPILOT_DATABASE_CA_SHA256"
+"""The pin (N11): the SHA-256 of the provider's CA certificate's DER, 64 lowercase hex digits.
+Read from the process environment by this exact name, as `PGSSLROOTCERT` is, so every command
+reads the one value the API reads (a deployed `Settings` reads no `.env` either). Not a secret: a
+CA certificate is public, and so is its fingerprint."""
+CA_PIN: Final = re.compile(r"[0-9a-f]{64}")
+"""What a pin looks like (also `deploy.envtemplate`'s rule for the template's value)."""
+MAX_ROOT_CERT_BYTES: Final = 64 * 1024
+"""The most `PGSSLROOTCERT`'s file may hold [proposal]: a CA certificate is about 1.5 KB."""
+PEM_CERTIFICATE: Final = re.compile(
+    rb"-----BEGIN CERTIFICATE-----\r?\n((?:[A-Za-z0-9+/=]+\r?\n)+)-----END CERTIFICATE-----"
+    rb"(?:\r?\n|\Z)"
+)
+"""One PEM certificate block, as `openssl x509` writes it: nothing else may sit inside it or on
+its BEGIN or END line, and the END line ends the line or the file (zara's N1: no next block or
+text glued to it)."""
+PEM_WHITESPACE: Final = b" \t\r\n"
+POSTGRES_ROOT_CERT_REQUIRED: Final = (
+    "PGSSLROOTCERT must name the provider's CA file by an absolute path on this environment:"
+    " unset or empty, asyncpg falls back to ~/.postgresql/root.crt, and a relative path depends on"
+    " the working directory (M10 ledger N11)"
+)
+POSTGRES_CA_PIN_REQUIRED: Final = (
+    "VECTAPILOT_DATABASE_CA_SHA256 must be the SHA-256 fingerprint of the provider's CA"
+    " certificate on this environment, 64 lowercase hex digits, as in deploy/env/<environment>.env"
+    " (empty there until shesha fills it on the day) (M10 ledger N11)"
+)
+POSTGRES_ROOT_CERT_FILE_REFUSED: Final = (
+    "PGSSLROOTCERT must name a regular file this process can read, at most 65536 bytes, never a"
+    " symbolic link and writable by neither its group nor others: {reason} (M10 ledger N11)"
+)
+"""Fixed text with one of `ROOT_CERT_FILE_REASONS`, never the path (it can name a person)."""
+ROOT_CERT_FILE_REASONS: Final = {
+    "missing": "nothing is there",
+    "link": "it is a symbolic link",
+    "special": "it is not a regular file",
+    "unreadable": "it cannot be read",
+    "large": "it is larger than that",
+    "writable": "its group or others can write it",
+}
+POSTGRES_ROOT_CERT_NOT_PEM: Final = (
+    "PGSSLROOTCERT's file must hold PEM certificates and nothing else (BEGIN CERTIFICATE blocks"
+    " and whitespace, at least one) (M10 ledger N11)"
+)
+POSTGRES_ROOT_CERT_UNPINNED: Final = (
+    "every certificate in PGSSLROOTCERT's file must match VECTAPILOT_DATABASE_CA_SHA256 (the"
+    " SHA-256 of its DER): asyncpg trusts each one it loads (M10 ledger N11)"
+)
 REDIS_TLS_ENV_REFUSED: Final = (
     "{names} must not be set on this environment, empty included: they change redis-py's TLS"
     " context (they replace the trust store, write the TLS session keys or change OpenSSL's TLS"
@@ -210,15 +291,19 @@ REDIS_POOL_KEYS_REFUSED: Final = (
 
 
 def postgres_tls_problem(url: str) -> str | None:
-    """Why `url` is not a verified TLS connection with nothing else in its query, or None."""
+    """Why `url` is not a verified TLS connection to a network host with nothing else in its
+    query, or None (module docstring)."""
     try:
-        query = make_url(url).query
+        parsed = make_url(url)
     except (ArgumentError, ValueError):
         return POSTGRES_URL_UNREADABLE
+    query = parsed.query
     if set(query) - POSTGRES_QUERY_KEYS:
         return POSTGRES_QUERY_REFUSED
     if query.get("ssl") != POSTGRES_VERIFIED_MODE:  # a tuple (repeated key) never equals it
         return POSTGRES_VERIFY_FULL_REQUIRED
+    if not parsed.host or parsed.host.startswith("/"):  # zara's S1: a socket never starts TLS
+        return POSTGRES_HOST_REQUIRED
     return None
 
 
@@ -266,6 +351,130 @@ def postgres_root_crl_problem(
     if os.path.lexists(directory.joinpath(*ROOT_CRL)):
         return POSTGRES_ROOT_CRL_REFUSED
     return None
+
+
+def postgres_root_cert_problem(environ: Mapping[str, str]) -> str | None:
+    """Why asyncpg's verify-full context would not trust exactly the pinned CA, or None (N11).
+
+    In order: `PGSSLROOTCERT` set, non-empty and absolute (`ROOT_CERT_VARIABLE`: empty is unset
+    for asyncpg, which then reads `~/.postgresql/root.crt`; the home directory is never consulted
+    here, so `HOME` makes no difference); `VECTAPILOT_DATABASE_CA_SHA256` 64 lowercase hex digits
+    (`CA_PIN_VARIABLE`); the file read once (`_read_root_cert`: a regular file, never a symbolic
+    link, writable by neither its group nor others, at most `MAX_ROOT_CERT_BYTES`); PEM
+    certificate blocks and whitespace only, each block one certificate OpenSSL parses
+    (`_pem_certificates`); and **every** certificate's DER hashing
+    to the pin, compared with `hmac.compare_digest`. Every, not any: asyncpg's
+    `load_verify_locations` trusts each certificate of the file, so one extra CA beside the pinned
+    one would be trusted too. Copies of the pinned certificate pass (they add nothing).
+
+    **Why no symbolic link** (the last path component; the directories above it resolve as the
+    OS resolves them, macOS's `/tmp` is one): the check and asyncpg each open the path, and a link
+    adds a second thing, its target, that can change between the two without the file itself
+    being written. Neither an owner's downloaded CA file nor PR 14's mounted one needs a link.
+
+    **What it cannot see** (TOCTOU): asyncpg re-reads the file at every new connection, and this
+    check runs when an engine is built (`db.require_tls`) or when the API starts (`Settings`). A
+    file replaced after the check is outside it, as with N13's `root.crl` and every check made
+    before a connection; the file's permissions (read-only, never the app user's to write) are
+    the control there. Handing asyncpg the bytes checked here (`cadata`) would close the gap; a
+    proposal for PR 14, not built (it changes how every engine is built).
+
+    Fixed text: never the path, its contents or the pin."""
+    root = environ.get(ROOT_CERT_VARIABLE)
+    if not root or not os.path.isabs(root):
+        return POSTGRES_ROOT_CERT_REQUIRED
+    pin = environ.get(CA_PIN_VARIABLE)
+    if pin is None or not CA_PIN.fullmatch(pin):
+        return POSTGRES_CA_PIN_REQUIRED
+    data = _read_root_cert(root)
+    if isinstance(data, str):
+        return data
+    certificates = _pem_certificates(data)
+    if not certificates:
+        return POSTGRES_ROOT_CERT_NOT_PEM
+    if not all(hmac.compare_digest(hashlib.sha256(der).hexdigest(), pin) for der in certificates):
+        return POSTGRES_ROOT_CERT_UNPINNED
+    return None
+
+
+def _file_refused(reason: str) -> str:
+    return POSTGRES_ROOT_CERT_FILE_REFUSED.format(reason=ROOT_CERT_FILE_REASONS[reason])
+
+
+def _read_root_cert(path: str) -> bytes | str:
+    """`path`'s bytes, read once, or the refusal. `lstat` names a link or a special file;
+    `O_NOFOLLOW` and `fstat` on the opened descriptor make sure what is read is a regular file
+    that was no link when it was opened (`O_NONBLOCK`: opening a FIFO never waits), and that
+    neither its group nor others may write (zara's N5: the file is the trust anchor; the
+    directories above it are not checked)."""
+    try:
+        info = os.lstat(path)
+    except FileNotFoundError:
+        return _file_refused("missing")
+    except OSError:
+        return _file_refused("unreadable")
+    if stat.S_ISLNK(info.st_mode):
+        return _file_refused("link")
+    if not stat.S_ISREG(info.st_mode):
+        return _file_refused("special")
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)
+    except OSError:
+        return _file_refused("unreadable")
+    with os.fdopen(descriptor, "rb") as opened:
+        mode = os.fstat(opened.fileno()).st_mode
+        if not stat.S_ISREG(mode):
+            return _file_refused("special")
+        if mode & (stat.S_IWGRP | stat.S_IWOTH):  # zara's N5: anyone else could swap the CA in
+            return _file_refused("writable")
+        try:
+            data = opened.read(MAX_ROOT_CERT_BYTES + 1)
+        except OSError:
+            return _file_refused("unreadable")
+    if len(data) > MAX_ROOT_CERT_BYTES:
+        return _file_refused("large")
+    return data
+
+
+def _pem_certificates(data: bytes) -> list[bytes]:
+    """The DER of each certificate block in `data`, or [] when `data` is anything but one or more
+    `PEM_CERTIFICATE` blocks and whitespace, or a block's base64 is not canonical, or its DER is not
+    exactly one certificate OpenSSL parses. Stricter than OpenSSL's own PEM reader (which skips
+    text between blocks and reads CRLs and keys too), so both always see the same certificates."""
+    found: list[bytes] = []
+    position = 0
+    while True:
+        while position < len(data) and data[position] in PEM_WHITESPACE:
+            position += 1
+        if position == len(data):
+            return found
+        block = PEM_CERTIFICATE.match(data, position)
+        if block is None:
+            return []
+        text = block.group(1).replace(b"\r", b"").replace(b"\n", b"")
+        try:
+            der = base64.b64decode(text, validate=True)
+        except binascii.Error:
+            return []
+        # Canonical base64 only: how strict `validate=True` is about padding changed within
+        # Python 3.12's patch releases (3.12.3 accepts excess `=`), so the round trip decides.
+        if base64.b64encode(der) != text:
+            return []
+        if not _one_certificate(der):
+            return []
+        found.append(der)
+        position = block.end()
+
+
+def _one_certificate(der: bytes) -> bool:
+    """Whether `der` is exactly one X.509 certificate, as OpenSSL parses it (an empty store, so
+    nothing but `der` is counted)."""
+    probe = ssl.SSLContext(ssl.PROTOCOL_TLS_CLIENT)
+    try:
+        probe.load_verify_locations(cadata=der)
+    except (ssl.SSLError, ValueError):
+        return False
+    return probe.cert_store_stats()["x509"] == 1
 
 
 def redis_tls_env_problem(environ: Mapping[str, str]) -> str | None:

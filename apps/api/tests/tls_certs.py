@@ -1,0 +1,53 @@
+"""Public test certificates of two throwaway CAs (M10 ledger N8's follow-up, N11): their keys
+were never committed, and they are trusted nowhere. Written into files at test time only (the
+repository ignores `*.pem`). `PROVIDER_CA` stands in for the database provider's CA in
+`PGSSLROOTCERT`, and `PROVIDER_CA_SHA256` is its pin, written out (`tests/test_root_cert.py`
+recomputes it)."""
+
+from typing import Final
+
+TEST_CA: Final = """-----BEGIN CERTIFICATE-----
+MIIC5DCCAcygAwIBAgIJAPdGhvpIfW4sMA0GCSqGSIb3DQEBCwUAMB4xHDAaBgNV
+BAMME044IFRlc3QgQXR0YWNrZXIgQ0EwIBcNMjYxMjE4MDU1NjI2WhgPMjEyNjEx
+MjQwNTU2MjZaMB4xHDAaBgNVBAMME044IFRlc3QgQXR0YWNrZXIgQ0EwggEiMA0G
+CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQCW+tdfNc2OYUODLJE9pn2z3T8/AJf3
+mLX4EQbumYe5h+nocPJDX33anheNV1viO2v9Gsf8LOdeSGO45Wv2MHUqGHqt5NdM
+FeRMt6wG5b0pL248OMglIF5+1X6I9FwKyF/9cXzigiov/TJiG2g4dgWKmZernaqj
+ZP0f8JAv4O7TLOhtORuLzOyAWUkTXeuzn1be65b+BualUFS+DTz/7TygZv0gzbGJ
+/71u6i2Awhihb9B0fG7GD4wnfPkzDXAwDn/J2JIiKsrpcJ8aoYMd84UORTah6A8P
+LhHFvNIA8TVhzvdQie68akRKyKqY+e5S/p98cQgw3PZnXZjV1PBn5oVRAgMBAAGj
+IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEB
+CwUAA4IBAQAaId4o3eTyxJdofOKobB5atALRMj4fMbB1pbdf9wync9JiLQsAhUsL
+VM/ECjHudn/GZmNEYgv86ShvEGTxzc3Kd+tPjSXMUacN7Cb65rH0rW/r4N0nLLWS
+vK6MDwoGddojkXKYn0B/ObbKVynt4qf69FWh5UTBIA0jpJGtZc84fQY/rzkBKn5w
+hKAPThgkANBOmOsuvKeB7yu+KWz3Er4KnIGWpJXXkqt+sw+KYq82X9HLJ7HMtPFl
+Z5y/8OE03PDyYNYehs0rF8XJkNsqkJfxKZP90JRZh6JWV2A9tMFrfMLjI1QNJa0P
+h+XiBySGaP50wCu/YigDL6QpnQJtDHHB
+-----END CERTIFICATE-----
+"""
+"""A CA nobody should trust (CN "N8 Test Attacker CA", CA:TRUE, valid to 2126)."""
+PROVIDER_CA: Final = """-----BEGIN CERTIFICATE-----
+MIIC5DCCAcygAwIBAgIJALsSY8JzgU7DMA0GCSqGSIb3DQEBCwUAMB4xHDAaBgNV
+BAMME044IFRlc3QgUHJvdmlkZXIgQ0EwIBcNMjYxMjE4MDYwMDM5WhgPMjEyNjEx
+MjQwNjAwMzlaMB4xHDAaBgNVBAMME044IFRlc3QgUHJvdmlkZXIgQ0EwggEiMA0G
+CSqGSIb3DQEBAQUAA4IBDwAwggEKAoIBAQClhXbgbzmwtGEvtOccPS8m5EFr0YKS
+1IgixmHFCIFcdnCjehaxGejoO0KNXeV9Mx9Ip0xZ0cpchLM6eJzycFOF3dvcJR4e
+GH5C4tS1KogVuVYFXPBV6ySKBhL1GbFZEbVmZSfye+6adzi8Zc399XkVl5dRrcFD
+WLgVNT/BuLdENZ1nmflkXcb2Qus5KhSh8ajTZCue7+g83yZ8o1wsGTpJ6TNqS4BH
+0Nat9+c70W38TOOThTbCXvdhLPXLfcU3LW3cw6pKb7vlHjNqcVt0jT+XJiBqMDqH
+AljMXUb8iwjsEPduyoTrzrQD0jAVy22/hTcpwG8xyBPlNkYupIw9LhklAgMBAAGj
+IzAhMA8GA1UdEwEB/wQFMAMBAf8wDgYDVR0PAQH/BAQDAgEGMA0GCSqGSIb3DQEB
+CwUAA4IBAQBLLQE5fE/kj8MzcL1VJUBcrHGgAgpoEz8mbA05fHUygbxmbgU7Tlg1
+uURr+b0IN8ejM5A/lA20ufv2ltN7REay4cYHQtxMoLFsC7rqIyEIi2ZAMGk9lXWn
+yjFhwRzuGVExot54tDydM9JyTfwH3NwKngwYO8koEQy+Kqq1xXI2r+1Uq0s6mzdp
+f7SVSIC8/uPvOzAT7AZ/JnOOrGxWkuu+snBq8WBqtxzBXyx768GNECEFY/pbqe4c
+cnxxDZN2K4jYJ/mLZ7QuKR24c11DqdqoGQV5WpD67HsJh6hNqFW421nSguGTugWR
+a52d19QI3pg/ku1ot1Gsr78EhfZX/uxS
+-----END CERTIFICATE-----
+"""
+"""The stand-in for the database provider's CA in `PGSSLROOTCERT` (CN "N8 Test Provider CA")."""
+PROVIDER_CA_SHA256: Final = "8eae4b7b2d1db3cae9e11ba45cb8fd907cadb6d21c18fa6631caeaaa577181fd"
+"""SHA-256 of `PROVIDER_CA`'s DER: `openssl x509 -noout -fingerprint -sha256`, lower case, no
+colons (ledger N11's pin format)."""
+TEST_CA_SHA256: Final = "329b4888cc77b4de30b704862286c59416a1ba5873f123ac8e8ac80b7845a287"
+"""SHA-256 of `TEST_CA`'s DER."""

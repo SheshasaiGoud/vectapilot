@@ -14,7 +14,8 @@ ignored. No quotes, no spaces around `=`, no `export`, no variable expansion:
 
 - `NAME` is `VECTAPILOT_` and capitals, digits or `_`, each name once, and **one of
   `ALLOWED_NAMES`** (zara's PR 8 review, S1): the environment, the three embedding settings,
-  the staff surface's origin and (M10 PR 15) the two session-creation windows. PR 14's
+  the staff surface's origin, (M10 PR 15) the two session-creation windows and (ledger N11) the
+  database CA's pin. PR 14's
   `deploy-plan` widens the list on purpose, name by name; until then any other name is refused,
   so a credential under an unexpected name (`..._DSN`, `..._APIKEY`, a webhook with a secret
   path) cannot be committed here;
@@ -22,7 +23,13 @@ ignored. No quotes, no spaces around `=`, no `export`, no variable expansion:
   backslash or `@`, so no shell can expand it and no credential-shaped URL fits);
 - **non-secret settings only**, a second layer under the list: a name ending in `_URL`, `_KEY`,
   `_PASSWORD`, `_SECRET` or `_TOKEN` is refused even if a later list allows it;
-- `VECTAPILOT_ENVIRONMENT` is present and names the file's own environment.
+- `VECTAPILOT_ENVIRONMENT` is present and names the file's own environment;
+- `VECTAPILOT_DATABASE_CA_SHA256` (ledger N11), when present, is 64 lowercase hex digits or
+  **empty**: empty is how a template says "to verify on the day" (the provider's CA is known only
+  once shesha creates the database), so the file still parses for what else it holds, while
+  `database_ca_pin` refuses it for every reader that needs the pin. The deployed database check
+  (`transport.postgres_root_cert_problem`) reads the pin from the process environment, which PR
+  14 renders from this file; empty there, it refuses too.
 
 **Read from HEAD** (`committed_template`, `llm_cli.read_head_file`): the committed bytes, never the
 working copy's, so an uncommitted edit cannot change what a command embeds with or which origin a
@@ -45,6 +52,7 @@ from vectapilot_api.embeddings.catalog import (
     EmbeddingsProvider,
 )
 from vectapilot_api.llm_cli import GitError, GitInfo, read_git, read_head_file
+from vectapilot_api.transport import CA_PIN, CA_PIN_VARIABLE
 
 TEMPLATE_DIR: Final = PurePosixPath("deploy", "env")
 """Relative to the repository root."""
@@ -71,8 +79,12 @@ SESSION_LIMIT_NAMES: Final = (SESSION_LIMIT_CLIENT, SESSION_LIMIT_BUSINESS)
 per_minute`, `session_limit_business_per_minute`) the deploy smoke's client-window check reads, from
 the same committed file PR 14 renders the platform spec from, so the number the smoke probes is
 the number the stack runs (D18 requires both explicitly on a deployed environment)."""
+DATABASE_CA_SHA256: Final = CA_PIN_VARIABLE
+"""Ledger N11: the SHA-256 of the database provider's CA certificate's DER (64 lowercase hex), the
+pin every deployed database connection checks `PGSSLROOTCERT`'s file against. Not a secret (a CA
+certificate is public). Empty until shesha fills it on the day [to verify on the day; shesha]."""
 ALLOWED_NAMES: Final = frozenset(
-    {ENVIRONMENT, *EMBEDDING_NAMES, STAFF_PUBLIC_ORIGIN, *SESSION_LIMIT_NAMES}
+    {ENVIRONMENT, *EMBEDDING_NAMES, STAFF_PUBLIC_ORIGIN, *SESSION_LIMIT_NAMES, DATABASE_CA_SHA256}
 )
 """Every name a template may hold (module docstring). Widened by PR 14, on purpose."""
 
@@ -119,6 +131,11 @@ def parse_template(data: bytes, *, environment: str) -> EnvTemplate:
             )
         if not VALUE.fullmatch(value):
             raise TemplateError(f"{where}:{number}: {name}'s value is not plain text")
+        if name == DATABASE_CA_SHA256 and value and not CA_PIN.fullmatch(value):
+            raise TemplateError(
+                f"{where}:{number}: {name} must be 64 lowercase hex digits (a SHA-256"
+                " fingerprint), or empty until it is filled on the day"
+            )
         if name in values:
             raise TemplateError(f"{where}:{number}: {name} is set twice")
         values[name] = value
@@ -171,3 +188,24 @@ def embedding_choice(template: EnvTemplate, catalog: EmbeddingCatalog) -> Embedd
     except EmbeddingCatalogError as error:
         raise TemplateError(f"{where}: {error}") from None
     return EmbeddingChoice(provider, spec)
+
+
+CA_PIN_EMPTY: Final = (
+    "{where}: {name} is empty [to verify on the day; shesha]: every database connection on this"
+    " environment is refused until it holds the provider's CA fingerprint (M10 ledger N11)"
+)
+CA_PIN_MISSING: Final = (
+    "{where}: {name} must be present, the provider's CA fingerprint (M10 ledger N11)"
+)
+
+
+def database_ca_pin(template: EnvTemplate) -> str:
+    """The template's database CA pin (ledger N11), or `TemplateError` when the name is missing or
+    its value empty (`parse_template` already refused any other value)."""
+    where = str(template_path(template.environment))
+    value = template.values.get(DATABASE_CA_SHA256)
+    if value is None:
+        raise TemplateError(CA_PIN_MISSING.format(where=where, name=DATABASE_CA_SHA256))
+    if not value:
+        raise TemplateError(CA_PIN_EMPTY.format(where=where, name=DATABASE_CA_SHA256))
+    return value

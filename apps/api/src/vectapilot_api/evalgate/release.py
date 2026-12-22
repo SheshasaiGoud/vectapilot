@@ -9,7 +9,12 @@ committed file or plain arithmetic on one (a Wilson interval of a recorded count
 - the working tree has no tracked change (a verdict names a commit);
 - the thresholds file has Tier 0 entries, the canary's cross-business leak entry
   (`CANARY_LEAK_ENTRY`) among them, and each carries its CI baseline (`ci:<run>`);
-- PR 3's re-score gate holds on HEAD (every committed live run re-summarized byte for byte).
+- PR 3's re-score gate holds on HEAD (every committed live run re-summarized byte for byte);
+- the target environment's committed template (`--environment staging|production`, required;
+  zara's S2: only that one, so an unpinned `production.env` never blocks a staging release) holds
+  the database CA pin, `VECTAPILOT_DATABASE_CA_SHA256` (ledger N11,
+  `envtemplate.database_ca_pin`): PR 14 renders the stack's pin from it, and empty or missing,
+  every database connection of that stack is refused. No committed template blocks too.
 CI's required checks on this commit (the shards, the canary, red-team, parity, coverage and eval
 gates) are Tier 0 too: the deploy workflow verifies them for the deployed SHA (PR 14); this
 command does not re-run tests and says so.
@@ -45,7 +50,13 @@ from fractions import Fraction
 from pathlib import Path
 from typing import Final, Literal
 
-from vectapilot_api.config import PROCESS_ENV_ONLY, PROVIDER_KEY_ENV_VARS
+from vectapilot_api.config import DEPLOYED_ENVIRONMENTS, PROCESS_ENV_ONLY, PROVIDER_KEY_ENV_VARS
+from vectapilot_api.deploy.envtemplate import (
+    TemplateError,
+    database_ca_pin,
+    parse_template,
+    template_path,
+)
 from vectapilot_api.evalgate import handwrites, ledgers, measure, review
 from vectapilot_api.evalgate.repo import (
     Rescored,
@@ -201,6 +212,11 @@ class Inputs:
     hand_writes: Mapping[str, bool | None]
     """Hand-write → written (True), pending (False) or probe timed out (None); empty at `demo`,
     which does not probe."""
+    environment: str
+    """The deployed environment the release is for (`ENVIRONMENTS`, zara's S2)."""
+    database_ca_pin: str | None
+    """Why the target environment's committed template does not pin the database CA (it is not
+    committed, does not parse or holds no pin), or None when it does (ledger N11)."""
 
 
 @dataclass
@@ -218,6 +234,13 @@ class Report:
         out = [f"release check: {line}" for line in self.lines]
         out += [f"release check: blocked: {reason}" for reason in self.blocked]
         return [*out, self.verdict()]
+
+
+ENVIRONMENTS: Final[tuple[str, ...]] = tuple(sorted(DEPLOYED_ENVIRONMENTS))
+"""What `--environment` accepts (zara's S2): a release is for one deployed environment."""
+NO_TEMPLATE: Final = (
+    "no committed {where} at HEAD: nothing pins this environment's database CA (M10 ledger N11)"
+)
 
 
 def provider_keys_present(environ: Mapping[str, str] | None = None) -> list[str]:
@@ -244,12 +267,13 @@ def gather(
     repo: Path,
     *,
     level: Level = "pilot",
+    environment: str,
     rescore: Callable[[Path], Rescored] = run_rescore,
     probes: Callable[[], Mapping[str, bool | None]] = handwrites.probe_all,
 ) -> Inputs:
     """Everything `decide` needs, from HEAD's files and the re-score child; `Unreadable` when a
     file the verdict rests on cannot be read (exit 2). The hand-write probes run at `pilot`
-    only (`demo` does not need them)."""
+    only (`demo` does not need them). Only `environment`'s template is read (zara's S2)."""
     commit = head_commit(repo)
     require_full_history(repo)
     thresholds = load(repo)
@@ -315,7 +339,22 @@ def gather(
         ledger_lines=lines,
         redteam=redteam,
         hand_writes=probes() if level == "pilot" else {},
+        environment=environment,
+        database_ca_pin=pin_problem(repo, environment),
     )
+
+
+def pin_problem(repo: Path, environment: str) -> str | None:
+    """Why `environment`'s template at HEAD does not pin the database CA, or None (ledger N11)."""
+    where = str(template_path(environment))
+    data = head_blob(repo, where)
+    if data is None:
+        return NO_TEMPLATE.format(where=where)
+    try:
+        database_ca_pin(parse_template(data, environment=environment))
+    except TemplateError as error:
+        return str(error)
+    return None
 
 
 # ── decide: pure ────────────────────────────────────────────────────────────────────────────
@@ -445,7 +484,8 @@ def decide(inputs: Inputs, level: Level) -> Report:
     tier0 = [e for e in entries if e.tier == 0]
     tier1 = [e for e in entries if e.tier == 1]
     say(
-        f"level {level} at HEAD {inputs.commit}; {THRESHOLDS}: {len(entries)} entries"
+        f"level {level} for {inputs.environment} at HEAD {inputs.commit}; {THRESHOLDS}:"
+        f" {len(entries)} entries"
         f" (tier 0: {len(tier0)}, tier 1: {len(tier1)}); no provider key in the environment"
     )
     if inputs.tracked_changes:
@@ -482,6 +522,11 @@ def decide(inputs: Inputs, level: Level) -> Report:
             f"the re-score gate refused ({rescored.problems} problems: run"
             " `python scripts/rescore_gate.py --base HEAD` in apps/api for them)"
         )
+    where = template_path(inputs.environment)
+    pinned = "pinned" if inputs.database_ca_pin is None else "not pinned"
+    say(f"database CA pin (ledger N11): {where} {pinned}")
+    if inputs.database_ca_pin is not None:
+        block_all.append(inputs.database_ca_pin)
     for reason in block_all:
         block(reason)
     leaks = []

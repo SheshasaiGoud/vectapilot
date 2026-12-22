@@ -20,6 +20,7 @@ from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
 from vectapilot_api.transport import (
     DEFAULT_CONTEXT_ENV_VARS,
     postgres_key_log_problem,
+    postgres_root_cert_problem,
     postgres_root_crl_problem,
     postgres_tls_env_problem,
     postgres_tls_problem,
@@ -1257,9 +1258,11 @@ class Settings(VectaPilotSettings):
         - D15 (a'), M10 PR 6, outside `PLAIN_TRANSPORT_ENVIRONMENTS` (its own allowlist, so an
           environment added later needs TLS too): the database URL says `ssl=verify-full` and
           nothing else (S1; S3, decided by shesha 2026-12-11: the API's own URL too, PR 14
-          mounts the CA file), and the Redis URLs are `rediss://` with a password and no query
-          key but `db` (S2), so redis-py's certificate checks stay on (`transport`). Inside it
-          (ledger N14) each Redis URL is `redis://` to a host of this machine or the compose stack.
+          mounts the CA file, which ledger N11 requires and pins by
+          `VECTAPILOT_DATABASE_CA_SHA256`), and the Redis URLs are `rediss://` with a password
+          and no query key but `db` (S2), so redis-py's certificate checks stay on
+          (`transport`). Inside it (ledger N14) each Redis URL is `redis://` to a host of this
+          machine or the compose stack.
         - D7 (a), M10 PR 9, outside `BOTH_SURFACES_ENVIRONMENTS` (its own allowlist): `surface`
           names one surface (`SURFACE_REQUIRED`).
         - D19 (b), M10 PR 9 (zara's review): uvicorn's proxy trust is a decision, read from the
@@ -1326,7 +1329,9 @@ class Settings(VectaPilotSettings):
         clients built from these URLs in `create_app` (`tests/test_environments.py` pins where
         Redis clients are built). The database's environment rules (`db.require_tls`'s, which
         the engines apply again in the lifespan) are reported here too, so a deployed API names
-        every problem at once (zara's review nit), `~/.postgresql/root.crl` included (N13).
+        every problem at once (zara's review nit), `~/.postgresql/root.crl` included (N13), and
+        `PGSSLROOTCERT` required and pinned by `VECTAPILOT_DATABASE_CA_SHA256` (N11; both read
+        from the process environment, as `require_tls` reads them, never a Settings field).
         Fixed text, never a URL, a value or a path."""
         if self.environment in PLAIN_TRANSPORT_ENVIRONMENTS:
             return [
@@ -1344,6 +1349,7 @@ class Settings(VectaPilotSettings):
                 postgres_key_log_problem(os.environ),
                 postgres_tls_env_problem(os.environ),
                 postgres_root_crl_problem(os.environ),
+                postgres_root_cert_problem(os.environ),
             ),
         ):
             errors.append((PydanticCustomError("database_tls_env", problem), "database_url"))
