@@ -382,7 +382,13 @@ def check_deployment_on_connect(engine: AsyncEngine, environment: Environment) -
     event.listen(engine.sync_engine, "connect", check)
 
 
-def create_command_engine(url: str, *, environment: Environment) -> AsyncEngine:
+def create_command_engine(
+    url: str,
+    *,
+    environment: Environment,
+    connect_timeout_s: float | None = None,
+    command_timeout_s: float | None = None,
+) -> AsyncEngine:
     """A command's engine (M10 PR 5): the owner CLIs' and the guards scan's (which connects as the
     app role), hence not "owner" in the name. No pool (`NullPool`: one connection per use, closed
     after, so nothing carries over), `hide_parameters` as the API's, and the marker checked on
@@ -392,9 +398,22 @@ def create_command_engine(url: str, *, environment: Environment) -> AsyncEngine:
     (`require_tls`), so no connection is ever opened without it: `ssl=verify-full` outside
     `PLAIN_TRANSPORT_ENVIRONMENTS`, and inside them a host of this machine or the compose stack.
     The marker is what binds the environment to the database: a shell that says `local` reaches
-    only a local database, whose marker then refuses it if it is marked."""
+    only a local database, whose marker then refuses it if it is marked.
+
+    Ledger E5 (zara's S2, shesha 2026-12-23): `connect_timeout_s` and `command_timeout_s` bound
+    each connection attempt and each statement on the client (asyncpg's `timeout` and
+    `command_timeout`, the marker's read included). Only the global stop passes them; without
+    them the engine is built exactly as before (asyncpg's own defaults)."""
     require_tls(url, environment)
-    engine = create_async_engine(url, poolclass=NullPool, hide_parameters=True)
+    timeouts: dict[str, float] = {}
+    if connect_timeout_s is not None:
+        timeouts["timeout"] = connect_timeout_s
+    if command_timeout_s is not None:
+        timeouts["command_timeout"] = command_timeout_s
+    # Empty `connect_args` is SQLAlchemy's own default: the other commands' engines are unchanged.
+    engine = create_async_engine(
+        url, poolclass=NullPool, hide_parameters=True, connect_args=timeouts
+    )
     check_deployment_on_connect(engine, environment)
     return engine
 

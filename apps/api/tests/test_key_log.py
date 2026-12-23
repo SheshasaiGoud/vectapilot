@@ -39,6 +39,7 @@ from vectapilot_api.opsreport import cli as opsreport_cli
 from vectapilot_api.opsreport.rows import ReportWindow
 from vectapilot_api.owner import audit as owner_audit
 from vectapilot_api.owner import cli as owner_cli
+from vectapilot_api.owner import stop as owner_stop
 from vectapilot_api.retention import cli as retention_cli
 from vectapilot_api.staff import cli as staff_cli
 from vectapilot_api.tools import cli as tools_cli
@@ -229,6 +230,9 @@ ENTRIES: Final[dict[str, Entry]] = {
     ),
     "owner switch": lambda u, e: owner_cli.switch_with_owner(
         u, BUSINESS, e, actor=ACTOR, name="paid_calls", value="disabled"
+    ),
+    "owner global stop": lambda u, e: owner_stop.stop_with_owner(
+        u, (BUSINESS,), e, actor=ACTOR, name="paid_calls"
     ),
     "owner refusal audit": lambda u, e: owner_audit.record_refusal(
         u, e, business_id=BUSINESS, command="business-register", actor=ACTOR

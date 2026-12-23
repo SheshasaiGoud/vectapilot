@@ -292,3 +292,29 @@ in `docs/plans/m10-pr-checks.md`, which keeps the detail and the reviews).
   the purge and `status` report it and the runbook reviews holds past 30 days. The runbook's
   rollback check (§4.4) and PR 14's planned refusal to roll back across an open window stay
   until PR 17's drill has shown the database hold stopping an older image on staging.
+- **2026-12-23 · D4 (a) / D17 (a) / D11 (a) / ledger E5, shesha decided (Q-E5-1 to Q-E5-8, each
+  as recommended, and zara's review the same day, Q-B1, Q-S1 and Q-S2, each (a); section "E5 —
+  m10/global-stop").** The paid opt-in (`api_allow_paid_llm`) is a
+  **boot-time setting, not a switch**: decision 4's "the paid opt-in as a redeploy-level switch"
+  no longer holds. Production refuses the fake providers, so with the opt-in false production
+  does not start at all, and a failed rolling deploy may leave the paid instances serving; it is
+  never used to stop production. The switches are three: `paid_calls` and `tool_writes` per
+  business, and key deactivation. The **global stop** is those per-business switches set for
+  every configured business: `owner paid-calls|tool-writes disable --all-configured`, over the
+  corpus manifests (never the `businesses` table, which FORCE RLS hides from a deployed owner),
+  one owner transaction and one `owner_audit` row per business (D11 (a): owner-run, audited per
+  business, every environment), a failure reported and the loop continued, the verdict last.
+  No migration and no API change: the switch rows hold across a rollback (every image since PR
+  10 reads them); coverage is the manifests the stop was run with, so the runbook runs it from
+  `main` and, when the deployed SHA differs (always during or after a rollback), from a checkout
+  of that SHA too, the union being the list (zara's S1, Q-S1 (a)). Resume is per business only,
+  from the first run's printout; `enable --all-configured` is refused. A run in which no
+  configured business is registered stopped nothing: `NOTHING STOPPED`, exit 1 (zara's B1,
+  Q-B1 (a)). Each connection and statement of the stop is bounded, each business's transaction
+  sets a lock and a statement timeout, and each business's line is printed as it finishes
+  (zara's S2, Q-S2 (a); the values are proposals). The runbook forbids `business register` while stopped (a new
+  business starts enabled). The 30 s switch cache stays [proposal]: a paid call may start up to
+  about 90 s after the stop (30 s cache plus the 60 s turn bound: arithmetic, not measured). The
+  stop ladder is the global stop, then key deactivation, then the platform. A three-part drill:
+  the command on staging in PR 17, the API's half on staging once M7's H1 exists, and one check
+  at production's first paid boot (M11).

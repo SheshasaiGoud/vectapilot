@@ -540,7 +540,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | E3b | Hand-off text purge on deployed environments (zara S5 on PR 11, a release blocker) | `m10/handoff-purge` (migration 0018), built 2026-12-17; see PR 11's "E3b built" note | PR 11's purge role deletes, and a hand-off's purge is an UPDATE that NULLs its text columns, so `staff purge-handoffs` stays local, test and ci. zara's design, built: `vectapilot_purge` gets column-level UPDATE on the four columns the owner's purge NULLs and SELECT on the key and `expires_at`; a RESTRICTIVE `FOR UPDATE TO vectapilot_purge` policy (`USING` expired and still holding text [proposal: narrower than zara's `expires_at < now()`], `WITH CHECK` all four IS NULL) and a RESTRICTIVE `FOR SELECT` policy (expired only) [proposal]; the scheduled purge blanks expired hand-offs per business in the same transaction as its deletes. Cleared once its integration run is green on CI |
 | E3c | Erasure on a deployed stack: per request, and for a business removed from the corpus manifests (zara's runbook review, 2026-12-17; the runbook's §8.4 and §18; sofia's mismatches 3 and 5) | M11 (with Q4c) [proposal for shesha] | the scheduled purge never purges a business no manifest names, and the owner's `trace purge` and `staff purge-handoffs` stay local, test and ci, so a departed business's rows and an unexpired hand-off have no deployed path. An owner-run, audited erasure per request and per departed business, never the purge role. Until then the runbook's interim rule: keep a business's manifest until its longest retention has passed and a scheduled purge has run |
 | E4 | Customer verification (ADR 0019:138) | M11 (with Q4c) | no real customers in M10 |
-| E5 | A drilled global stop before production's first paid boot (zara's runbook review, 2026-12-17; the runbook's §7.3) | before M11's first paid boot [proposal for shesha] | `api_allow_paid_llm = false` stops production from booting (production refuses the fake providers), and a failed rolling deploy may leave the paid instances serving [to verify]. A stop that keeps production handing off, drilled once; smallest design `owner paid-calls disable --all-configured` (not built: the command takes one `--business`). PR 10's "three switches" wording then drops the redeploy switch |
+| E5 | A drilled global stop before production's first paid boot (zara's runbook review, 2026-12-17; the runbook's §7.3) | **decided 2026-12-23** (shesha, Q-E5-1–8 each as recommended; section "E5 — m10/global-stop", drafted by maya the same day): before PR 14 by shesha's choice (Q-E5-8 (a)), no longer at M11's first paid boot; **built 2026-12-23** (diego, `m10/global-stop`: `owner paid-calls\|tool-writes disable --all-configured`, no migration, no API change; runbook §6, §7, §10.4, §16.2, §18; ADR 0021 amended; its integration tests wait for the Mac's restart); **zara's review (2026-12-23) applied**: shesha decided Q-B1 (a) `NOTHING STOPPED`, exit 1, when no configured business is registered, Q-S2 (a) time limits and each line as it finishes, Q-S1 (a) a second run from the deployed SHA's checkout (runbook only), each as recommended; S3–S6 and N1–N8 applied (section §11) | `api_allow_paid_llm = false` stops production from booting (production refuses the fake providers), and a failed rolling deploy may leave the paid instances serving [to verify]. A stop that keeps production handing off, drilled once; smallest design `owner paid-calls disable --all-configured` (built 2026-12-23). PR 10's "three switches" wording drops the redeploy switch (done with the build). **Decided (as proposed):** `--all-configured` on `paid-calls\|tool-writes disable` only, over the corpus manifests, one owner transaction and `owner_audit` row per business, no migration and no API change (every image since PR 10 reads the switch, so a stop holds across a rollback); resume per business from the printed list, so a business off before the stop stays off; paid calls may start for about 90 s after it (30 s cache + 60 s turn bound, arithmetic, not measured); drilled in three parts (the command on staging in PR 17, the API's half on staging once M7 H1 exists, since the failing-closed screen hands off before the switch is read, and one check at production's first paid boot); `api_allow_paid_llm` renamed a boot-time setting, not a switch (Q-E5-7 (a)); an ADR 0021 amendment (written with the build) |
 | F1 | Owner CLIs "until M10" (staff CLI) | D11, PR 8 | — |
 | F2 | The purges in production | D13, PR 11 | — |
 | F3 | Other local-only allowlists (`HEADER_ENVIRONMENTS`, sandbox, `extracteval`, `convoeval`, `GUARD_OFF_ENVIRONMENTS`) | PR 5 | they stay refusing on `staging` and `production`; a table-driven test pins it |
@@ -1397,13 +1397,14 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   same budget (today they do not).
 - A per-business `paid_calls = enabled | disabled` switch set by an owner CLI and read under RLS
   (cached for a bounded time [proposal]); disabled means hand-off only, with the business's
-  guidance. The other two switches, in the runbook, shesha's: `api_allow_paid_llm = false` (a
-  redeploy: every paid provider refused at startup) and deactivating the key (Admin API
-  `status`, quote above; the global one). **[proposal for shesha, zara's runbook review
-  2026-12-17: drop `api_allow_paid_llm` from the switches.** Production refuses the fake
-  providers, so with the opt-in false production does not boot at all, and if the platform keeps
-  old instances when new ones fail their health check [to verify] the paid ones keep serving
-  (runbook §7.3). A drilled global stop replaces it: ledger E5.]
+  guidance. The other switch, in the runbook, shesha's: deactivating the key (Admin API
+  `status`, quote above). **Decided by shesha 2026-12-23 (ledger E5, Q-E5-7 (a), from zara's
+  runbook review 2026-12-17): `api_allow_paid_llm = false` is a boot-time setting, not a
+  switch.** Production refuses the fake providers, so with the opt-in false production does not
+  boot at all, and if the platform keeps old instances when new ones fail their health check [to
+  verify] the paid ones keep serving (runbook §7.3). The global stop replaces it: `paid_calls`
+  (and `tool_writes`) set for every configured business by `disable --all-configured` (ledger E5,
+  section "E5 — m10/global-stop").
 - **A per-business `tool_writes = enabled | disabled` switch** [D17] (leo M2): `paid_calls` and
   the key stop model calls only, but the confirm route calls no model, so an action proposed
   before the switch stays confirmable for up to `action_lifetime_seconds` (default 900). Read
@@ -2662,6 +2663,376 @@ the push, then the database back to 0005).
 8. The held business's failure line is asserted as `DBAPIError (SQLSTATE VP011)`: the class
    name was [to verify] and the first integration run (2026-12-23, on c3ccc75) confirmed it.
 
+## E5 — m10/global-stop: a drilled stop that keeps production handing off (diego; zara reviews)
+Drafted by maya, 2026-12-23, from `owner/` (cli, switches, audit), `guards/` (switches,
+paid_calls, limits, agent, answer, budget), `main.py`'s wiring, `surfaces.py`, `widget/messages.py`,
+`smoke/checks.py`, `config.py`, migrations 0002, 0015 and 0016, `deploy/env/staging.env`, runbook
+§1, §5–§7, §10.4, §16–§18 and ADR 0021 decision 4, at 5414f1b. **Decided by shesha 2026-12-23,
+as recommended** (each of §8's eight): Q-E5-1 (a) `--all-configured` over the corpus manifests,
+the existing per-business switches, one owner transaction and one `owner_audit` row per
+business, no migration and no API change; Q-E5-2 (a) the flag on both `paid-calls disable` and
+`tool-writes disable`, and the runbook's stop runs both; Q-E5-3 (a) resume per business only,
+from the list the stop prints, no `enable --all-configured` (refused); Q-E5-4 (a) the runbook
+rule: no `business register` while stopped, and re-run the stop after any registration; Q-E5-5
+(a) keep the 30 s cache [proposal: the 30 s], the ~90 s worst case documented as arithmetic, not
+measured; Q-E5-6 (a) the three-part drill (runbook and plan only); Q-E5-7 (a)
+`api_allow_paid_llm` is a boot-time setting, not a switch (PR 10's wording, runbook §7 and §7.3,
+an ADR 0021 amendment); Q-E5-8 (a) build it now, before PR 14. The design below is therefore
+decided, but for the items still marked [proposal]; §10 lists where the build differs.
+**zara's review of the build (2026-12-23): shesha decided Q-B1, Q-S1 and Q-S2 the same day,
+each (a) as recommended; §11 records them and what else was applied.** shesha
+chose E5's design as the next task on 2026-12-23 (after #142). No number in this section is
+measured (rule 3);
+each is marked. No new package, **no migration and no change to the API**. **Size:** S (a flag
+and a loop in the owner CLI, tests, runbook text). No ADR of its own: a mechanism under D17 (a)
+and D11 (a), so an **ADR 0021 amendment** once decided and built (§9).
+
+**1. The gap (zara's runbook review, 2026-12-17; runbook §7.3).** Production refuses a fake
+provider (`config.py:934`, `:1105`), so `api_allow_paid_llm = false` does not stop production: it
+stops it from booting at all (no widget, not even a guided hand-off), and if the platform keeps
+the old instances when new ones fail their health check [to verify, runbook §17] the paid
+instances keep serving and the "switch" never acts. Key deactivation (runbook §7.4) works from any
+browser, but what a customer sees after it has never been drilled. What is missing is a stop
+that (i) ends every paid call the API makes, (ii) keeps production up and handing off to staff
+with each business's guidance, (iii) acts within a known, measured time, and (iv) has been run
+once on a real stack before the first real customer depends on it.
+
+**2. What a stop must halt, and what must keep working.**
+- **Halt: every paid call the deployed API makes.** On a deployed widget app the only customer
+  route that reaches a model is `POST /v1/widget/messages` (the header routes, `/v1/answer` and
+  `/v1/kb/*` included, are mounted and refused there by `HEADER_ENVIRONMENTS`; `surfaces.py`). It
+  runs `AgentGuard`, whose step 5 asks the budget before the service (`guards/agent.py`), and
+  every model step, the router's embedding and fallback, the `rag` search's embedding and the
+  answer step reserve through the switched limiter (`main.py:544`, `SwitchedLimiter`). So the
+  per-business `paid_calls` switch already covers every paid call of the API: what is missing is
+  only a way to set it for every business at once. Extraction stays on the fake provider (E11),
+  and `kb ingest|reindex` is shesha's own command with her own key and `--max-usd` (runbook
+  §7.1): both outside a stop, as today. A later paid path must go through the budget (runbook
+  §16.2, N11), or it is outside the stop.
+- **Halt: tool writes, once tools exist in production.** The confirm route calls no model, so an
+  action proposed before the stop stays confirmable for up to `action_lifetime_seconds` (900 s
+  default). `tool_writes` closes that. Today it acts on nothing: production refuses an enabled
+  tool (D34 (a)) and staging's tools are unreachable (health businesses, router off).
+- **Keep working:** session creation (no paid call; refusing sessions would leave customers with
+  the widget's cached guidance only); every message answered with a `budget` hand-off decided by
+  `paid_calls_off`, with the business's guidance, queued for staff; the red-flag screen (step 3,
+  before the switch: still an urgent `safety` hand-off with the guidance); "talk to a person"
+  and feedback; the staff dashboard (no paid call on the staff surface); `/healthz` and
+  `/readyz` (they never read the switch); the scheduled purge.
+- **The cost (shesha's rule of 2026-12-16):** while the router is on, a health business's
+  `paid_calls_off` hand-off is **urgent** (`guards/agent.py:622`), so during a stop **every**
+  message of every health business lands in the urgent queue. The runbook's stop step tells
+  staff so; N5's grouping (runbook §7.5) is what keeps a real emergency findable. This design
+  does not change the rule.
+
+**3. The design [proposal].**
+- **One flag on the safe direction only** (Q-E5-1 (a), Q-E5-2 (a)): `python -m
+  vectapilot_api.owner paid-calls disable --all-configured` and `... tool-writes disable
+  --all-configured`, exactly one of `--business` and `--all-configured` (argparse, exit 2 for
+  both or neither). `enable` takes `--business` only: a stop that hits more than it should only
+  hands off; a resume that hits more than it should spends money (Q-E5-3 (a)).
+- **Which businesses:** the corpus manifests, as `rowcount` and the scheduled purge read them
+  (`deploy.preflight.manifest_businesses`, imported, never copied; `--corpus-dir`, else
+  `VECTAPILOT_CORPUS_DIR`, else the nearest `data/sample`). Never the database: `businesses` is
+  under FORCE RLS, so a deployed owner with no business set sees no row (migration 0002;
+  `rowcount/cli.py`'s docstring). **What it covers** (amended after zara's review, S1 and N8,
+  Q-S1 (a)): a session needs a registered business (0008's `sessions` foreign key), and the API
+  builds an agent only for a business whose manifest its image holds
+  (`agent.profiles.business_types` refuses to start otherwise), so a business that can make a
+  paid call is registered and named by the **deployed image's** manifests. The stop's coverage is
+  the manifests it was run with: the runbook runs it from a clean `main` and, when the deployed
+  SHA differs (always during or after a rollback), from a checkout of that SHA too, the union
+  being the list. §6's completeness test is a tripwire inside one checkout (a later change to how
+  the API picks its businesses fails it); it proves nothing about a deployed image. Known gap
+  (runbook §10.5's): a business registered in the database but named by neither checkout is not
+  stopped. The command prints how many businesses it read and from which folder.
+- **Per business, as today:** one owner transaction per business (`db.business_transaction`,
+  FORCE RLS binding a non-superuser owner), the existing `set_switch` upsert and one
+  `owner_audit` row each with the existing commands (`paid-calls-disable`, `tool-writes-disable`,
+  `{}`). No new audit command, count key or table, so **no migration**. One engine for the loop
+  [proposal; today each call builds its own], sorted business order.
+- **Output** (fixed text, never a URL or value): one line per business (`now disabled`,
+  `already disabled, nothing changed`, `not registered: it cannot serve, nothing to stop`, or
+  `failed: <type> (a re-run shows its state)`, §11's N4); the "when it acts" sentence once; the
+  database server's time read after the last commit [proposal: for the drill's timing]; a
+  **resume block** listing `paid-calls enable --business <id>` for exactly the businesses this
+  run changed (a business that was already off is named as "was off before the stop: leave it
+  off"); and a last line, the verdict: `global stop: paid_calls disabled for every configured
+  business (<n>: <k> changed, <m> already, <u> not registered)` or `global stop: INCOMPLETE:
+  <f> of <n> not stopped; deactivate the keys (runbook 7.4)`. Exit 0 stopped · 1 refused or any
+  business not stopped · 2 invalid arguments.
+- **Failures:** a business that fails is reported and the loop goes on (a stop should stop as
+  much as it can); re-running is idempotent. A `DeploymentMismatch` (another environment's
+  database, a missing marker, the wrong transport) ends the loop before any write, unaudited,
+  exit 1: it is the wrong database for every business. An unregistered configured business
+  writes its refused row (as today) and does not make the stop incomplete [proposal].
+- **Access:** unchanged from D11 (a): the owner's URL, from shesha's machine over the short-lived
+  trusted source, `VECTAPILOT_ENVIRONMENT` explicit, `VECTAPILOT_OWNER_ACTOR` required on staging
+  and production, every environment (`OWNER_COMMAND_ENVIRONMENTS`). Agents never hold the owner
+  URL and never run it outside local, test and ci (runbook §1). No confirmation prompt: the
+  direction it acts in is the safe one.
+- **No new state anywhere:** the stop is the 0016 rows set for every business, read by every
+  image since PR 10. So the switch rows **hold across a rollback** (production's first image is
+  newer than PR 10) and across deploys; coverage is the manifests the stop was run with (above);
+  a restore to a point before the stop brings the old values back (the runbook §10.4 line,
+  §9).
+
+**4. How fast it acts, and how we will measure it.**
+- **Arithmetic over today's defaults, not a measurement:** each API process may serve a cached
+  `enabled` for up to `paid_calls_cache_seconds` (30 s [proposal]) after the stop's commit
+  (`guards/paid_calls.py:92`), and a request reads the switch once (`BudgetTally`,
+  `guards/paid_calls.py:127`), so a turn that read `enabled` may go on making paid calls until
+  `widget_turn_bound_seconds` (60 s [arithmetic over the defaults]). A paid call can therefore
+  **start** up to about 90 s after the stop (30 + 60), and every call already sent is billed. A
+  red-flag message never reads the switch. A failed read never yields `enabled` (it is a
+  `guard_error` hand-off).
+- **Measured in the drill (§7):** from the server time the command prints to the last probe
+  answered without `paid_calls_off`, per business, with the widget app's instance count
+  recorded; the in-flight part cannot be measured on staging (fake turns are short) and is
+  checked once on production (§7, part 3).
+
+**5. Failure modes.**
+- **shesha cannot reach the database** (no trusted-source entry, a network failure): every
+  business fails, the verdict is `INCOMPLETE`, exit 1, and the runbook's next step is §7.4 (the
+  keys, from the providers' consoles). **The database itself down:** the API stops paid calls by
+  itself: the session lookup fails first (S14's typed 503, the widget's cached guidance), and the
+  switch read fails closed.
+- **Partial stop:** the verdict names the count; re-run, then runbook §7.4 for the rest.
+- **A business registered during a stop** starts enabled (no row means enabled): Q-E5-4.
+- **A restore** to a point before the stop: runbook §10.4's checklist re-applies it.
+- **A per-business `enable` during a stop** is allowed: that is a deliberate resume.
+- **A process that served `enabled` just before the stop:** §4's window.
+
+**6. Tests the builder writes** (integration ones under `RUN_INTEGRATION=1`, run locally before
+the push, then the database back to 0005).
+- **Unit, through the CLI's seams** (a stand-in `switch` callable, no database): the business
+  list from a corpus folder; sorted order; continue after a failure; stop at a
+  `DeploymentMismatch`; each verdict and exit code; the resume block lists only `changed`
+  businesses; `--business` with `--all-configured`, neither, and `enable --all-configured` are
+  exit 2; the refusals before any connection (environment, actor, owner URL, corpus folder, an
+  unreadable manifest, zero businesses).
+- **Integration:** two registered businesses, one already disabled, and one configured but
+  unregistered: the stop changes one, reports one as already and one as not registered, writes
+  two ok rows and one refused row, verdict complete; a repeat changes nothing; the app role then
+  reads `disabled` for both; `enable --business` of the changed one leaves the other disabled.
+- **Completeness:** for the same corpus folder, every business `create_app` builds an agent for
+  (`agent.profiles.business_types` over the tools folder) is in the stop's list (the API may
+  serve fewer, never more), so a later change to how the API picks its businesses fails this
+  test instead of leaving one outside the stop. A tripwire over the repository's folders only,
+  never evidence about a deployed image (zara's N8).
+- **End to end, $0** (fake provider, the matcher seam allowed in test): after a stop with
+  `paid_calls_cache_seconds = 0`, a non-red-flag message to each business is a `budget` hand-off
+  decided by `paid_calls_off` with the guidance and zero provider calls, and a red-flag message
+  is still `safety`.
+- A mutation pass (lean mode): the flag on `enable`, the continue, the resume block's filter, the
+  verdict.
+
+**7. The drill [proposal; Q-E5-6 (a)].** Every step on staging or production is shesha's.
+**On staging, while M7's H1 is a stub, no widget turn reads the switch:** the red-flag screen
+fails closed at step 3, before step 5's budget question (`smoke/checks.py`, R13), so every
+message is an urgent `guard_error` hand-off whatever the switch says. Hence two parts on staging
+and one check on production.
+1. **The command, in PR 17** (staging is up for the rollback drill). The first time a
+   non-superuser owner writes `business_switches` under FORCE RLS: locally and in CI the owner
+   is the bootstrap superuser, where RLS never applies. `rowcount count` (N7) before; `paid-calls
+   disable --business` for one business (its prior state); the stop (one changed, one already);
+   the stop again (both already); the smoke during the stop (it must pass: its red-flag turn
+   never reads the switch); `/readyz` 200 and one hand-off claimed and resolved on the dashboard;
+   the resume block's one line; `rowcount count` after (`owner_audit` up by the rows written);
+   the drill business's own switch put back.
+2. **The API's half, on staging once M7's H1 is written** (before M11's first paid boot; both
+   sample businesses are health businesses with the router off, so a turn that passes the screen
+   is `safety_floor_off` before the stop and `budget`/`paid_calls_off` after). A fixed,
+   synthetic, non-red-flag message every 5 s [proposal], alternating two sessions to stay under
+   the per-customer window (10 a minute, the default), from before the stop until 10 probes in a
+   row [proposal] say `budget`; the same for the resume. Recorded: the command's printed time,
+   the last old answer's time, the widget app's instance count, `paid_calls_cache_seconds`.
+3. **Production's first paid boot (M11; runbook §16.2 gains the line)**, with only a synthetic
+   business enabled and before any real one: a few paid messages, the stop, probes as above, and
+   `opsreport report --business <id> --since <stop + 90 s>` showing no paid call [proposal: the
+   90 s from §4], with the provider's usage page as a second view [to verify how fast it
+   updates]; then resume. Optional [proposal]: set the key `inactive` and back once, to see what
+   a customer gets (runbook §7.4's "not drilled").
+Each part's date, commit and platform go in the M10 note (parts 1–2) or the M11 note (part 3),
+labelled a plumbing check on one platform.
+
+**8. Decisions for shesha** (recommendation first; each stands alone). **Decided by shesha
+2026-12-23, as recommended: (a) for each of Q-E5-1 to Q-E5-8.**
+- **Q-E5-1 How "global" is built.** (a) `--all-configured` on the 0016 switches: a loop over the
+  corpus manifests, one transaction and one `owner_audit` row per business; (b) one platform-wide
+  row (a new table in migration 0021) that the API reads beside each business's row; (c) both.
+  (a) needs no migration and no API change, and binds every image since PR 10, so a rollback
+  during a stop keeps it; its gaps are a business registered during a stop (Q-E5-4) and a list
+  that comes from configuration. (b) covers later businesses and resumes by flipping one row,
+  but an image older than 0021 ignores the row, so a rollback during a stop silently resumes paid
+  calls (the gap N10 just closed for the hold), the audit has no home (`owner_audit` needs a
+  business) without a second migration, and the API's hot read changes in two places
+  (`guards/switches.py`, `actions/confirm.py`): M, not S. (c) costs both.
+- **Q-E5-2 What the stop covers.** (a) the flag on both `paid-calls disable` and `tool-writes
+  disable`, and the runbook's stop runs both; (b) paid calls only; (c) one new `owner stop`
+  command setting both in one transaction per business. (a) reuses one code path (no extra
+  design) and is ready when tools reach production; (b) leaves proposed actions confirmable for
+  up to 900 s once tools exist; (c) is one command under stress, but a new command group and two
+  outcomes per business to report and resume.
+- **Q-E5-3 How to resume.** (a) per business only, from the resume block the stop prints (no
+  `enable --all-configured`); (b) `enable --all-configured`; (c) the stop's set stored in the
+  database for an exact `resume` (a column, migration 0021). (a) keeps a business that was off
+  for its own reason off, by construction, at the price of one command per business (fine at
+  M11's 1–3 businesses; revisit past about 10 [proposal]); if the printout is lost, each
+  business's last `ok` `paid-calls-*` row in `owner_audit` before the stop gives its prior state
+  (none: enabled).
+  (b) is one command but silently turns on a business shesha had switched off on purpose. (c) is
+  exact and automatic, at a migration and more state.
+- **Q-E5-4 A business registered during a stop.** (a) the runbook: no `business register` while
+  stopped, and re-run the stop after any registration; (b) `business register` on staging and
+  production also writes both switches `disabled`, so every new business starts stopped and
+  shesha enables it on purpose; (c) nothing. (a) costs a sentence, and registration is a
+  deliberate owner step after a merged manifest; (b) closes the gap in code and gives M11 a
+  hand-off-only first day per business, but adds an enable step to every onboarding (and on
+  staging, once H1 exists, every non-red-flag turn is a `paid_calls_off` hand-off until then;
+  the smoke is unaffected, its red-flag turn never reads the switch); (c) leaves the gap
+  undocumented.
+- **Q-E5-5 How fast is fast enough.** (a) keep `paid_calls_cache_seconds` at 30 s [proposal]:
+  paid calls may start for about 90 s after the stop (arithmetic, §4); the drill measures the
+  cache half and the decision is revisited if it shows more; (b) 5 s in production's template
+  now: about 65 s, one more indexed read per business per process every 5 s under traffic
+  (negligible at M11's volume, not measured); (c) re-read the switch before every paid call
+  inside a turn: removes most of the 60 s, but adds a database read inside the turn's time bound,
+  which PR 10 avoided on purpose. At M11's traffic the money in the difference is small; it
+  matters most if the reason for a stop is the model misbehaving.
+- **Q-E5-6 The drill.** (a) §7: the command in PR 17 on staging, the API's half on staging once
+  M7's H1 exists, one check at production's first paid boot; (b) one full drill on staging after
+  H1, plus the production check; (c) the local stack only. (a) catches an RLS problem in the
+  non-superuser owner's write (never exercised locally or in CI) while staging is up anyway,
+  about 15 minutes in PR 17; (b) is one write-up but finds that problem later, closer to M11;
+  (c) proves the code and none of the platform (process count, TLS, the owner's RLS).
+- **Q-E5-7 `api_allow_paid_llm` and PR 10's "switches".** (a) it is a boot-time guard, not a
+  switch: PR 10's wording, runbook §7 ("Four switches" becomes three: `paid_calls` with its
+  global stop, `tool_writes`, key deactivation) and §7.3 ("never use it to stop production"), and
+  an ADR 0021 amendment for decision 4's "redeploy-level switch"; the stop ladder is the stop
+  command, then runbook §7.4, then the platform; (b) keep it listed as a last resort with today's
+  warning; (c) let production boot hand-off-only on fake providers, so a redeploy is a real stop.
+  (a) removes a switch that cannot work; (b) leaves a trap in the runbook for a stressful hour;
+  (c) risks canned fake answers reaching real customers if any route does not hand off, and a
+  redeploy takes minutes [to verify].
+- **Q-E5-8 When to build it.** (a) now, before PR 14: S, no migration, no API change; its
+  integration tests need the 5 GiB floor, so after the Mac's restart; (b) in M11, before the first
+  paid boot (the ledger's placement today). (a) lets PR 17 run §7's first part (Q-E5-6 (a) needs
+  it) and puts the stop in M10's note; (b) defers it, and Q-E5-6 (a)'s first part moves to M11.
+
+**9. What else changes, and what stays out.**
+- **Docs in the build's PR:** runbook §7 (a "Stop everything" procedure first: the two commands,
+  then tell staff that health messages are urgent, then §7.4 on `INCOMPLETE` or calls past the
+  window; resume per business from the printout; no `business register` while stopped), §7.3 per
+  Q-E5-7, §6's table line, §10.4 (after a restore, re-apply a stop that was in force), §16.2
+  (this section's §7, part 3), §18 item 1 marked decided; PR 10's wording here; CLAUDE.md's
+  owner command line; the **ADR 0021 amendment** (D4 (a): the paid opt-in is a boot-time
+  guard, the global stop is the per-business switches set for every configured business;
+  D17 (a), D11 (a): the flag, owner-run and audited per business).
+- **Out of scope:** stopping new sessions; cancelling turns in flight (Q-E5-5 (c) aside); a
+  read-only `paid-calls status` (the stop's own lines are the state; add one if the drill needs
+  it); a grouped audit row (impossible without a migration, and it would hide per-business
+  history); `kb ingest|reindex` (shesha's own key and cap); erasure (E3c); changing the urgent
+  rule of 2026-12-16.
+
+**10. Built (diego, `m10/global-stop`, 2026-12-23): where the build differs from the text above.**
+`owner/stop.py` (the loop on one engine, its results and its report) and `owner/cli.py` (the
+flag, the refusals, the seam); no migration, no API change, no new package. Unit tests
+`tests/owner/test_stop.py` (and the stop's engine in `tests/test_key_log.py`'s entry list) run
+at $0 with no database; the integration tests `tests/owner/test_stop_db.py` are written and **not
+yet run** (the Mac's disk is under the 5 GiB floor; they run after shesha's restart, then the
+database back to 0005).
+1. **The resume block's second list** says "already disabled before this run: leave them off,
+   unless an earlier run of the stop listed them to resume", not "was off before the stop": a
+   re-run after an `INCOMPLETE` stop reports the first run's businesses as already disabled, and
+   the first run's block decides (runbook §7, step 8).
+2. **The `INCOMPLETE` verdict names its switch and its next step:** `paid_calls` says "re-run
+   it, then deactivate the keys (runbook 7.4)"; `tool_writes` says "re-run it; until it passes,
+   their confirms can still write (runbook 7)", since a key's deactivation stops model calls
+   only and a confirm calls no model.
+3. **A refusal for the wrong database** (a `DeploymentMismatch` on a connection) prints its fixed
+   text, a `not attempted, nothing changed` line per business it did not reach, and the
+   `INCOMPLETE` verdict (exit 1). A transport refused before the engine exists (the URL's
+   `ssl=verify-full`, N8's variables) is a plain refusal with "nothing was stopped". Any other
+   error outside the loop prints its type only, with "what was stopped is not known: re-run it".
+4. **`enable --all-configured` is refused with its reason** (exit 2, through argparse's error, not
+   an unknown argument), and `--corpus-dir` is accepted only with `--all-configured` (exit 2).
+5. **The server's time** is `clock_timestamp()` on a connection of its own after the loop,
+   printed to the millisecond; a failed read prints `not read (<type>)` and changes no verdict.
+6. **Added to §6's tests:** the database out of reach, for real (a local port nothing listens
+   on: every business fails with `AuditUnwritten`, the loop goes on, exit 1), and the stop's body
+   under a deployed owner (a scratch role without SUPERUSER or BYPASSRLS, owning `businesses`,
+   `business_switches` and `owner_audit`, in one rolled-back transaction): each business's switch
+   and audit row are written inside that business only, and another business's row is refused
+   (42501). It runs the body as the loop does, business by business; the loop's own engine cannot
+   log in as that role, so §7's part 1 on staging is still the first real non-superuser run.
+7. **The $0 end-to-end test** reads the real switch rows through `PostgresPaidCalls` as the app
+   role, under fresh business ids that stand for the guard fixture's `fx-clinic` and `fx-shop`
+   (the fixture ids are never written to the shared database).
+8. **Mutation pass (lean mode):** nine mutants (the refusal on `enable`, the continue after a
+   failure, the resume block's filter, the verdict's refusal and count, the exit code, the end at
+   a mismatch, the default body's value, the sorted order). The first pass left one alive:
+   `complete()` without its `refused is None`, which no run of the loop tells apart (a refusal
+   always leaves its own business unattempted); a direct case now pins that a refused run is
+   never complete, and the second pass killed all nine.
+
+**11. zara's review of the build (2026-12-23, on 0f07019) and shesha's decisions the same day.**
+Applied in the same commit (amended), the integration tests still waiting on the restart.
+- **Q-B1 (a), decided by shesha 2026-12-23 (zara's blocker B1):** a stop run with the wrong
+  corpus folder (a fixture folder) or against the wrong database finds no registered business,
+  stopped nothing, and read as complete (exit 0) while real businesses kept spending. Now
+  `complete()` also needs at least one business `CHANGED` or `UNCHANGED`; otherwise the last line
+  is `global stop: NOTHING STOPPED: none of the <n> configured businesses is registered in this
+  database (wrong --corpus-dir or database?); runbook 7.4`, exit 1 (`runbook 7` for
+  `tool_writes`, as §10's item 2). On staging and production a complete verdict names its
+  unregistered businesses (`… <u> not registered: <id>, <id>)`).
+- **Q-S2 (a), decided by shesha 2026-12-23 (zara's S2):** with no limits, a database out of reach
+  cost about 2 minutes per business with nothing on screen. Now the stop's engine alone passes
+  asyncpg `timeout` 5 s and `command_timeout` 10 s (`db.create_command_engine`'s new optional
+  `connect_timeout_s`, `command_timeout_s`; every other command's engine is unchanged), and the
+  body's first statements are `SET LOCAL lock_timeout = '2s'` and `SET LOCAL statement_timeout =
+  '5s'` [all four proposals]. `audited` is not wrapped in a cancelling timeout (a cancel would
+  skip the failed row). Each business's line is printed and flushed as it finishes (a callback
+  from `stop_each`; a closed terminal does not end the loop). Runbook: if nothing appears after
+  the first line for 30 s, start §7.4 in parallel.
+- **Q-S1 (a), decided by shesha 2026-12-23 (zara's S1), runbook only:** the stop reads the
+  checkout it runs in, not the deployed image; after a rollback, a business whose manifest was
+  later removed from `main` could still be served. The runbook runs both commands from `main`
+  and, when the deployed SHA differs (always during or after a rollback), again with
+  `--corpus-dir <checkout at the deployed SHA>/data/sample`; the union is the list; §10.5's known
+  gap is stated there. §3 above and ADR 0021's amendment now say "the switch rows hold across a
+  rollback; coverage is the manifests the stop was run with".
+- **Applied without a decision:** S3 (runbook §10.4 step 2 re-applies the per-business disables
+  first, then the stop, and resume follows the *first* run's printout; §7's step 8 generalised: a
+  business the first printout lists as already disabled stays off whatever a later run says); S4
+  (a) (runbook: start from a clean `main`, `git status --short data/sample` empty; on an
+  unreadable-manifest refusal, `--business <folder>` for each folder, then §7.4; the code
+  fallback (b) not built); S5 (a stop-only sentence: "Paid calls may still start until
+  paid_calls_cache_seconds + widget_turn_bound_seconds after the time below (about 90 s with the
+  defaults; arithmetic, not measured); calls already sent are billed."; the single-business
+  sentence unchanged; a test pins the defaults' sum); S6 (runbook: resume `tool_writes` last, no
+  sooner than the printed time + 90 s + `action_lifetime_seconds`, about 17 minutes with the
+  defaults, once tools reach production, D34); N1 (the folder printed relative to its checkout's
+  root with the checkout's folder name, never an absolute home path); N2 (a refused run's next
+  step: "fix what the refusal names, then re-run; else …"); N3 (the runbook's "wrote nothing"
+  now "unless a `now disabled` line is above it"); N4 (a failed line says `failed: <type> (a
+  re-run shows its state)`, never "nothing changed": a commit in flight may have landed); N5 (the
+  audit fallback names `tool-writes-*` rows too, reading them needs `psql` as the owner and a yes
+  first, and "if unsure, leave it off"); N6 (the 30 s and 60 s are defaults, and the deployed
+  template sets neither); N7 (no `kb ingest|reindex` while stopped); N8 (§3 and §6 no longer
+  cite the completeness test as proof about a deployed image).
+- **Tests added:** `NOTHING STOPPED` for both switches (unit) and on Postgres; the verdict naming
+  unregistered businesses on staging and production, and not locally; the limits as the first
+  statements of every business transaction; the stop's engine built with both client limits,
+  and `create_command_engine` handing them to asyncpg (and nothing for other commands); each
+  line printed before the next business starts; a closed terminal does not end the loop; the
+  folder label; the stop's sentence and the defaults' sum; on Postgres, a switch row locked by
+  another session fails its business with SQLSTATE 55P03 within the lock timeout while the next
+  business is stopped. Mutation pass: 17 mutants (§10's nine on the new code, eight for this
+  review: the at-least-one rule, the `NOTHING STOPPED` branch, naming only when deployed, the
+  limits, the engine's limits, the terminal guard, the refusal's next step, the command
+  timeout's key), all killed.
+
 ## Human-only (shesha), never an agent
 - Creating cloud accounts, teams, projects, billing, budgets and alerts; buying a domain; DNS;
   trusted-source entries on managed databases; making a registry package public.
@@ -2970,7 +3341,11 @@ the push, then the database back to 0005).
 
   **Recommendation: (a)**, all built off in M10.
 
-  **Decided 2026-12-09 (shesha): (a), all built off in M10.**
+  **Decided 2026-12-09 (shesha): (a), all built off in M10.** **Amended 2026-12-23 (shesha,
+  ledger E5, Q-E5-7 (a)):** `api_allow_paid_llm` is a boot-time setting, not a switch (with it
+  false, production does not boot); the global stop is the per-business switches set for every
+  configured business (`disable --all-configured`), owner-run and audited per business (D11 (a));
+  ADR 0021's amendment of that date.
 - **D18 — Deployed boots with stubs and placeholders.**
   - (a) **Production refuses to start while the guard self-test says `MATCHER_UNAVAILABLE`;
     staging warns. Both refuse a log-masking stub and limits or a budget left at their

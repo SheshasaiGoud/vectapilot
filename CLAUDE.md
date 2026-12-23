@@ -162,7 +162,9 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
 - `uv run python -m vectapilot_api.owner paid-calls|tool-writes enable|disable --business <id>` —
   M10 PR 10: one business's spend switches (migration 0016) as the owner, one `owner_audit` row
   each; `paid_calls` acts within `paid_calls_cache_seconds` per process, `tool_writes` at the next
-  confirm (one already past its read may still commit within 5 s)
+  confirm (one already past its read may still commit within 5 s). Since ledger E5, `disable
+  --all-configured` (never on `enable`) is the global stop: every business of the corpus
+  manifests, a row each, a per-business resume list (runbook §7)
 - `uv run python -m vectapilot_api.owner m11-hold open|close|status --business <id>` — ledger
   N10: the M11 hold in the database (migration 0020) as the owner, every environment; an
   `owner_audit` row for open and close; `close` refused while HEAD's retention file says open;
