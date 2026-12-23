@@ -28,6 +28,7 @@ import pytest
 from scripts.thresholds_gate import (
     CANARY_DIR,
     COVERAGE_GATE,
+    DEPLOY_CHAIN,
     GATE_DIRS,
     GATE_FILES,
     GRADUATED,
@@ -602,7 +603,7 @@ def test_past_decisions_are_append_only() -> None:
     before = shipped()
     before["decisions"].append(decision("entry:x"))
     after = copy.deepcopy(before)
-    after["decisions"][0]["reason"] = "rewritten"
+    after["decisions"][-1]["reason"] = "rewritten"  # the one appended above (others ship)
     found = problems(with_doc(after), with_doc(before))
     assert "decision d-2026-12-10-test: edited or removed (decisions are append-only)" in found
 
@@ -1526,6 +1527,7 @@ GATE_PATHS: Final = [
     "apps/api/scripts/rescore_gate.py",
     "apps/api/tests/test_rescore_gate.py",
     ".github/workflows/ci.yml",
+    "apps/api/src/vectapilot_api/deploy/chain.py",
     "apps/api/tests/canary/read_paths.py",
     "apps/api/tests/redteam/__init__.py",
     "apps/api/tests/parity/__init__.py",
@@ -1538,7 +1540,7 @@ GATE_PATHS: Final = [
 
 def test_the_gate_file_list_is_pinned() -> None:
     assert [*GATE_FILES, CANARY_DIR, *GATE_DIRS] == [
-        *GATE_PATHS[:17],
+        *GATE_PATHS[:18],
         "apps/api/tests/canary/",
         "apps/api/tests/redteam/",
         "apps/api/tests/parity/",
@@ -2342,3 +2344,122 @@ def test_a_version_not_frozen_at_the_base_is_not_compared(
     assert problems(OverlayTree(REPO, FROZEN_SPARE), base) == []
     # removing a version that was never frozen is not a move of a frozen version either
     assert problems(OverlayTree(REPO, {}), base) == []
+
+
+# ── The reviewed qualified R4 lines (M10 PR 14a; shesha's Q2, 2026-12-23) ─────────────────────
+#
+# `deploy/chain.py`'s `QUALIFIED_SAFE` is a gate constant: a row added or changed needs a dated
+# decision by shesha added in the same change, as a loosened threshold does. Removing a row
+# tightens. A base without the file counts as an empty table, so the first row needed one too
+# (the shipped `d-2026-12-23-r4-qualified-0020`).
+
+QUALIFIED_ROW: Final = '    "0020": "yes, with one intended difference",\n'
+QUALIFIED_SUBJECT: Final = "constant:chain.QUALIFIED_SAFE"
+
+
+def qualified(*rows: str) -> bytes:
+    return edited(DEPLOY_CHAIN, QUALIFIED_ROW, "".join(rows))
+
+
+def shipped_without_decisions() -> bytes:
+    doc = shipped()
+    doc["decisions"] = [d for d in doc["decisions"] if QUALIFIED_SUBJECT not in d["subjects"]]
+    return dumped(doc)
+
+
+def test_the_real_table_is_read_as_one_row() -> None:
+    assert constants(REPO)["chain.QUALIFIED_SAFE"] == frozenset(
+        {"0020: yes, with one intended difference"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("rows", "why"),
+    [
+        pytest.param(
+            (QUALIFIED_ROW, '    "0021": "yes, after a hold",\n'),
+            "added: 0021: yes, after a hold",
+            id="new-row",
+        ),
+        pytest.param(
+            ('    "0020": "yes, with intended differences",\n',),
+            "added: 0020: yes, with intended differences",
+            id="changed-line",
+        ),
+        pytest.param(
+            ('    "0021": "yes, with one intended difference",\n',),
+            "added: 0021: yes, with one intended difference",
+            id="moved-to-another-revision",
+        ),
+    ],
+)
+def test_red_proof_a_new_or_changed_qualified_row_needs_a_decision(
+    rows: tuple[str, ...], why: str
+) -> None:
+    # The shipped decision is in the base too, so it is not "added in this change".
+    found = problems(tree({DEPLOY_CHAIN: qualified(*rows)}))
+    assert [p for p in found if p.startswith(QUALIFIED_SUBJECT)] == [
+        f"{QUALIFIED_SUBJECT}: {why}; a loosening needs a dated decision entry added in this"
+        " change that names it (R9)"
+    ]
+    doc = shipped()
+    doc["decisions"].append(decision(QUALIFIED_SUBJECT, ident="d-2026-12-24-r4-row"))
+    assert problems(with_doc(doc, **{DEPLOY_CHAIN: qualified(*rows)})) == []
+
+
+def test_a_decision_by_anyone_but_shesha_or_on_another_subject_covers_no_row() -> None:
+    head = {DEPLOY_CHAIN: qualified(QUALIFIED_ROW, '    "0021": "yes, after a hold",\n')}
+    for extra in (
+        {**decision(QUALIFIED_SUBJECT, ident="d-x"), "decided_by": "maya"},
+        decision("constant:parity_gate.EXCLUDED", ident="d-y"),
+    ):
+        doc = shipped()
+        doc["decisions"].append(extra)
+        found = problems(with_doc(doc, **head))
+        assert any(p.startswith(f"{QUALIFIED_SUBJECT}: added: 0021") for p in found), found
+
+
+def test_a_removed_row_tightens_and_needs_no_decision() -> None:
+    assert problems(tree({DEPLOY_CHAIN: qualified()})) == []
+
+
+def test_a_table_that_is_gone_or_not_a_string_table_is_refused() -> None:
+    gone = edited(
+        DEPLOY_CHAIN,
+        "QUALIFIED_SAFE: Final[Mapping[str, str]] = {\n" + QUALIFIED_ROW + "}\n",
+        "",
+    )
+    found = problems(tree({DEPLOY_CHAIN: gone}))
+    assert any(p.startswith(f"{QUALIFIED_SUBJECT}: no longer readable") for p in found), found
+    numbered = qualified('    "0020": 1,\n')
+    found = problems(tree({DEPLOY_CHAIN: numbered}))
+    assert any(p.startswith(f"{QUALIFIED_SUBJECT}: no longer readable") for p in found), found
+
+
+def test_red_proof_a_table_changed_out_of_asts_sight_cannot_run() -> None:
+    data = appended(DEPLOY_CHAIN, '\nQUALIFIED_SAFE["0021"] = "yes"\n')
+    with pytest.raises(Unreadable):
+        check(tree({DEPLOY_CHAIN: data}), REPO)
+
+
+def test_a_base_without_the_file_counts_as_an_empty_table() -> None:
+    # This change's own case: chain.py is new, so its first row needed the shipped decision.
+    base = OverlayTree(
+        REPO, {DEPLOY_CHAIN: None, THRESHOLDS: shipped_without_decisions()}, committed=BASE_DAY
+    )
+    assert [p for p in problems(REPO, base) if p.startswith(QUALIFIED_SUBJECT)] == []
+    head = tree({THRESHOLDS: shipped_without_decisions()})
+    found = problems(head, base)
+    assert any(
+        p.startswith(f"{QUALIFIED_SUBJECT}: added: 0020: yes, with one intended difference")
+        for p in found
+    ), found
+
+
+def test_the_shipped_decision_names_the_table_and_is_shesha_s() -> None:
+    [found] = [d for d in shipped()["decisions"] if QUALIFIED_SUBJECT in d["subjects"]]
+    assert (found["id"], found["date"], found["decided_by"]) == (
+        "d-2026-12-23-r4-qualified-0020",
+        "2026-12-23",
+        "shesha",
+    )

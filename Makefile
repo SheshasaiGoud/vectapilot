@@ -12,7 +12,7 @@ LOCAL_OWNER_URL := postgresql+asyncpg://vectapilot:$${POSTGRES_PASSWORD:-vectapi
 LOCAL_REDIS_URL := redis://127.0.0.1:6379/0
 
 .DEFAULT_GOAL := help
-.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check thresholds-check mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
+.PHONY: help up down logs ps migrate reset-db lint format typecheck test coverage test-integration check thresholds-check plan-deploy mcp-check mcp-test-integration mcp-lock llm-demo eval-check eval-dry-run intent-check intent-dry-run tool-check tool-dry-run extract-check extract-dry-run redteam-check redteam-gate redteam-dry-run convo-check convo-dry-run
 
 help: ## List the available commands
 	@grep -E '^[a-z-]+:.*## ' $(MAKEFILE_LIST) | awk 'BEGIN {FS = ":.*## "}; {printf "  make %-17s %s\n", $$1, $$2}'
@@ -84,6 +84,23 @@ check: lint typecheck thresholds-check coverage ## Everything CI checks, locally
 THRESHOLDS_BASE ?= main
 thresholds-check: ## The eval gate: validate evals/thresholds.json, refuse a loosening against THRESHOLDS_BASE (main), check dataset stages, re-score committed live runs
 	$(API) uv run python -I scripts/eval_gate.py run --base $(THRESHOLDS_BASE) --verdict $(CURDIR)/evals/reports/tmp/eval-gate/verdict.json
+
+# ── Deploy (M10 PR 14a) ─────────────────────────────────────────────────────────────────────
+# The deploy's repository-only dry run (apps/api/src/vectapilot_api/deploy/plan.py): HEAD's
+# migration chain and R4 lines, the environment's committed template, the API's startup rules
+# against it with placeholder secrets (a clean child process), and the refusal table on fixtures.
+# No network, credentials, database or image build, so agents may run it. Named plan-deploy, never
+# deploy-…: D35's deny rule `make deploy*` would match that (shesha 2026-12-23, D-a (a)).
+# The module exits 0 passed · 1 refused (every reason printed) · 2 cannot run; make turns any
+# failure into its own exit 2.
+# ENV is checked by make before any shell runs (zara's S2): `$(value ENV)` reads it without
+# expanding it (a command-line or environment `ENV=$(shell …)` would otherwise run in make
+# itself), it must be one word, staging or production, and only that checked word reaches the
+# recipe, so backticks, `$(…)` or a broken quote never reach a shell.
+PLAN_DEPLOY_ENV = $(if $(filter 1,$(words $(value ENV))),$(filter staging production,$(value ENV)))
+plan-deploy: ## The deploy's repository-only dry run: make plan-deploy ENV=staging|production
+	$(if $(PLAN_DEPLOY_ENV),,$(error usage: make plan-deploy ENV=staging|production))
+	$(API) uv run python -m vectapilot_api.deploy plan --environment $(PLAN_DEPLOY_ENV)
 
 # ── MCP server (M5, packages/mcp_server: its own uv project and lock, ADR 0016 decision 8) ──
 mcp-check: ## MCP server: format check, lint, strict types and the tests that need no services

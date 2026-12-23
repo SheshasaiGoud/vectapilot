@@ -1,7 +1,17 @@
 {
   "format": 1,
   "about": "M10 PR 1 (ADR 0021, D21-D23, R9): every threshold the CI gate and the release check know. Values are exact fractions 'k/n' (rates) or whole numbers (counts), never percentages. An entry without a baseline_run reads no_baseline and never passes; tier 0 blocks merges, tier 1 (shesha's live runs) blocks only the pilot release level. A loosening needs a dated decision entry added in the same change (apps/api/scripts/thresholds_gate.py). path_map: per dataset, the code and data its runs measure (PR 3 reads it; derived from each entry module's import closure, checked by the gate). A proposal source is a value nobody has decided yet (decided_by and decided_on null, 'shesha to confirm' in its ref); min_n_source says where a min_n came from. A planned suite has no gate yet: its entries are tier 1 and read no_baseline.",
-  "decisions": [],
+  "decisions": [
+    {
+      "id": "d-2026-12-23-r4-qualified-0020",
+      "date": "2026-12-23",
+      "decided_by": "shesha",
+      "subjects": [
+        "constant:chain.QUALIFIED_SAFE"
+      ],
+      "reason": "M10 PR 14, D-f (a): a rollback may cross plain 'yes' R4 lines and 0020's exact qualified line 'yes, with one intended difference' (ledger N10, the M11 hold), for 0020 only; the reviewed table deploy/chain.py QUALIFIED_SAFE is added with PR 14a, and Q2 makes every row a dated decision."
+    }
+  ],
   "suites": {
     "canary": {
       "gate": "apps/api/scripts/canary_gate.py",

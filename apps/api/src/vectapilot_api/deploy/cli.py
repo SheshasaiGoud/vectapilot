@@ -1,5 +1,7 @@
 """`python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` (M10
-PR 7; ADR 0021 D9 (a), D10 (a)).
+PR 7; ADR 0021 D9 (a), D10 (a)) and `python -m vectapilot_api.deploy plan --environment
+staging|production` (M10 PR 14a: the repository-only dry run, `plan.py`; no settings, database,
+network or credential, so it reads neither `.env` nor any URL).
 
 The owner's read-only check of a target database, run by the release task before it migrates
 (PR 14) and in D20's restore drill (PR 16). It reads both URLs as provisioning does
@@ -26,7 +28,7 @@ import asyncio
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TextIO, cast
+from typing import Final, NoReturn, TextIO, cast
 
 from pydantic import Field, ValidationError
 from sqlalchemy.exc import SQLAlchemyError
@@ -35,12 +37,16 @@ from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSett
 from vectapilot_api.db import InvalidBusinessId
 from vectapilot_api.db_provision import ProvisionError, app_password, require_transport
 from vectapilot_api.deploy.checks import Finding, Mode, Status
+from vectapilot_api.deploy.plan import cannot_run, environment_problem, key_refusal, make_plan
 from vectapilot_api.deploy.preflight import PreflightError, Target, gather_findings
+from vectapilot_api.deploy.settingsprobe import ProbeError, Runner, run_probe
 from vectapilot_api.embeddings.catalog import (
     EmbeddingCatalogError,
     EmbeddingsProvider,
     load_embedding_catalog,
 )
+from vectapilot_api.evalgate.release import provider_keys_present
+from vectapilot_api.evalgate.repo import DEFAULT_REPO, Unreadable
 from vectapilot_api.evalset.corpus import CorpusError
 from vectapilot_api.gateway.types import OpaqueId
 
@@ -94,7 +100,57 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="the second run, after the upgrade and provisioning: nothing may be pending",
     )
+    plan = commands.add_parser(
+        "plan", help="the deploy's repository-only dry run (no network, credentials or database)"
+    )
+    plan_arguments(plan)
     return parser
+
+
+def plan_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
+    parser.add_argument("--environment", required=True, help="staging or production")
+    parser.add_argument("--repo", type=Path, default=DEFAULT_REPO, help=argparse.SUPPRESS)
+    return parser
+
+
+class PlanArgumentError(Exception):
+    """argparse's complaint about `plan`'s arguments, raised instead of its exit (zara's N1)."""
+
+
+class PlanParser(argparse.ArgumentParser):
+    """`plan`'s own parser: a bad argument becomes `deploy plan: cannot run: …` on stdout with
+    exit 2, so the one-line contract holds for it too (argparse would print usage to stderr).
+    `--help` still prints help and exits 0: it runs no check."""
+
+    def error(self, message: str) -> NoReturn:
+        raise PlanArgumentError(message)
+
+
+MAX_ARGUMENT_TEXT: Final = 200
+
+
+def plan_main(environment: str, repo: Path, probe: Runner, out: TextIO) -> int:
+    """`deploy plan` (`plan.py`'s docstring): exit 0 passed, 1 refused, 2 cannot run."""
+    if problem := environment_problem(environment):
+        print(cannot_run(problem), file=out)
+        return 2
+    if keys := provider_keys_present():
+        print(key_refusal(keys), file=out)
+        return 2
+    try:
+        plan = make_plan(repo, environment, probe)
+    except (Unreadable, ProbeError, OSError) as error:
+        print(
+            cannot_run(str(error) if not isinstance(error, OSError) else type(error).__name__),
+            file=out,
+        )
+        return 2
+    except Exception as error:  # never "refused" for a crash; its type only, never its text
+        print(cannot_run(f"unexpected {type(error).__name__}"), file=out)
+        return 2
+    for line in plan.output():  # only now: every step has finished
+        print(line, file=out)
+    return 1 if plan.reasons else 0
 
 
 def report(findings: Sequence[Finding], environment: str, mode: str, after: bool) -> str:
@@ -119,12 +175,23 @@ def main(
     settings: Callable[[], PreflightSettings] = PreflightSettings,
     urls: Callable[[], Urls | None] = database_urls,
     run: Run = run_preflight,
+    probe: Runner = run_probe,
     out: TextIO | None = None,
     err: TextIO | None = None,
 ) -> int:
     stdout = out or sys.stdout
     stderr = err or sys.stderr
-    arguments = build_parser().parse_args(argv)
+    given_argv = list(sys.argv[1:] if argv is None else argv)
+    if given_argv[:1] == ["plan"]:
+        parser = plan_arguments(PlanParser(prog="python -m vectapilot_api.deploy plan"))
+        try:
+            parsed = parser.parse_args(given_argv[1:])
+        except PlanArgumentError as error:
+            why = " ".join(str(error).split())[:MAX_ARGUMENT_TEXT]
+            print(cannot_run(f"bad arguments: {why}"), file=stdout)
+            return 2
+        return plan_main(parsed.environment, parsed.repo, probe, stdout)
+    arguments = build_parser().parse_args(given_argv)
 
     def refuse(message: str) -> int:
         print(f"preflight refused: {message}", file=stderr)
