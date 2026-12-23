@@ -2299,6 +2299,9 @@ async def test_red_proof_a_purge_role_that_skips_rls_is_refused_and_would_be_cau
     # Break the role (BYPASSRLS, inside a rolled-back transaction: role changes are
     # transactional): the purge's own role check refuses it before any DELETE, and the bare
     # statement it would otherwise allow reaches b's expired rows, which the comparison sees.
+    # Since migration 0020 a second layer refuses that statement too (its AFTER DELETE check
+    # sees a row of another business): proven first, then switched off for this one table,
+    # still inside the rolled-back transaction, so the comparison's own red proof stays.
     a, b = planted
     await plant_expired_everywhere(owner_engine, planted)
     async with rolled_back(owner_engine) as connection:
@@ -2311,6 +2314,15 @@ async def test_red_proof_a_purge_role_that_skips_rls_is_refused_and_would_be_cau
         await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
         with pytest.raises(retention_purge.PurgeRoleRefused):
             await retention_purge.purge_business(connection, a.business_id, timeouts=False)
+        savepoint = await connection.begin_nested()
+        with pytest.raises(DBAPIError, match="migration 0020"):
+            await connection.execute(text("DELETE FROM extractions WHERE expires_at < now()"))
+        await savepoint.rollback()
+        await connection.exec_driver_sql("RESET ROLE")
+        await connection.exec_driver_sql(
+            "ALTER TABLE extractions DISABLE TRIGGER m11_hold_checks_deleted"
+        )
+        await connection.exec_driver_sql(f"SET LOCAL ROLE {PURGE_ROLE}")
         await connection.execute(text("DELETE FROM extractions WHERE expires_at < now()"))
         await connection.exec_driver_sql("RESET ROLE")
         after = await rows_as_the_owner(connection, b)

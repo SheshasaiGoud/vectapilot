@@ -90,7 +90,7 @@ def test_migration_0019_upgrade_and_downgrade_run_their_statements(
 
     assert recorder.executed == [*module.UPGRADE, *module.DOWNGRADE]
     assert (module.revision, module.down_revision) == ("0019", "0018")
-    assert SCHEMA_HISTORY[-2:] == ("0018", "0019")  # in the image, in order, the head
+    assert SCHEMA_HISTORY[SCHEMA_HISTORY.index("0019") - 1] == "0018"  # in the image, in order
     assert MIGRATION_0019.name == "0019_handoff_client_group.py"
     dialect = postgresql.asyncpg.dialect()  # type: ignore[no-untyped-call]
     for statement in (*module.UPGRADE, *module.DOWNGRADE):

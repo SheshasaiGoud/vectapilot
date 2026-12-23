@@ -62,9 +62,12 @@ AuditCommand = Literal[
     "paid-calls-disable",
     "tool-writes-enable",
     "tool-writes-disable",
+    "m11-hold-open",
+    "m11-hold-close",
 ]
 """Migration 0015's `command` CHECK, with migration 0016's four switch commands appended (M10 PR
-10), in its order (a test compares each migration's list)."""
+10) and migration 0020's two hold commands (ledger N10), in its order (a test compares each
+migration's list)."""
 AuditOutcome = Literal["ok", "refused", "failed"]
 """Migration 0015's `outcome` CHECK, in its order."""
 CountKey = Literal[

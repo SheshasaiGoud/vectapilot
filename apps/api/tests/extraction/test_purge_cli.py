@@ -13,8 +13,11 @@ from typing import Any, Final
 import pytest
 from sqlalchemy.exc import DBAPIError
 
+from tests.retention.helpers import corpus_copy, retention_copy, retention_file
 from vectapilot_api.extraction.cli import ExtractionCliSettings, main
 from vectapilot_api.extraction.purge import PURGE_REFUSED, PurgeRefused
+from vectapilot_api.retention.config import HELD, INCOMPLETE
+from vectapilot_api.retention.hold import HELD_IN_DATABASE, HeldInDatabase
 
 OWNER: Final = "postgresql+asyncpg://owner:not-a-real-secret@127.0.0.1:1/db"
 CANARY: Final = "zq6purge-canary"
@@ -168,3 +171,58 @@ def test_an_os_error_prints_its_type_only() -> None:
     code, _, err, _ = run("--business", "paws-and-co", purge=Recorder(error=OSError(CANARY)))
 
     assert (code, err) == (1, "extraction purge failed, nothing changed: OSError\n")
+
+
+# ── Ledger N10 (zara S2 on N10): the M11 hold, the file's and the database's ────────────────
+
+
+def run_with_folder(
+    folder: Path | None, corpus: Path | None, purge: Recorder | None = None
+) -> tuple[int, str, str, Recorder]:
+    recorder = purge or Recorder()
+    out, err = io.StringIO(), io.StringIO()
+    values = {"environment": "local", "retention_config_dir": folder, "corpus_dir": corpus}
+    code = main(
+        ["purge", "--business", "paws-and-co"],
+        settings=lambda: ExtractionCliSettings.model_validate(values),
+        url=lambda: OWNER,
+        purge=recorder,
+        out=out,
+        err=err,
+    )
+    return code, out.getvalue(), err.getvalue(), recorder
+
+
+def test_a_business_held_by_its_retention_file_is_refused_before_any_connection(
+    tmp_path: Path,
+) -> None:
+    corpus = corpus_copy(tmp_path / "corpus")
+    held = retention_copy(
+        tmp_path / "held",
+        {
+            "paws-and-co": retention_file("paws-and-co", m11_window_open=True),
+            "sunrise-clinic": retention_file("sunrise-clinic"),
+        },
+    )
+    incomplete = retention_copy(tmp_path / "part", {"paws-and-co": retention_file("paws-and-co")})
+
+    code, out, err, recorder = run_with_folder(held, corpus)
+    part_code, _, part_err, part_recorder = run_with_folder(incomplete, corpus)
+    open_code, _, _, open_recorder = run_with_folder(retention_copy(tmp_path / "open"), corpus)
+    bare_code, _, _, bare_recorder = run_with_folder(None, None)  # no folder: as in M6
+
+    assert (code, out, recorder.calls) == (1, "", [])
+    assert err == f"extraction purge refused: {HELD}\n"
+    assert (part_code, part_recorder.calls) == (1, [])
+    assert part_err == f"extraction purge refused: {INCOMPLETE.format(count=1)}\n"
+    assert (open_code, len(open_recorder.calls)) == (0, 1)
+    assert (bare_code, len(bare_recorder.calls)) == (0, 1)
+
+
+def test_an_open_database_hold_is_refused_with_exit_1_and_its_fixed_text() -> None:
+    code, out, err, recorder = run(
+        "--business", "paws-and-co", purge=Recorder(error=HeldInDatabase(HELD_IN_DATABASE))
+    )
+
+    assert (code, out, len(recorder.calls)) == (1, "", 1)
+    assert err == f"extraction purge refused: {HELD_IN_DATABASE}\n"

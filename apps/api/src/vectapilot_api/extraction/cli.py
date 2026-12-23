@@ -2,8 +2,15 @@
 
 Deletes one business's expired extractions and their fields, as the owner
 (`VECTAPILOT_MIGRATION_DATABASE_URL`, as Alembic), in one transaction (`purge.purge_expired`): on
-any error nothing changes. It reads no configuration folder: a business whose extraction file was
-removed still has rows that must expire and go.
+any error nothing changes. Without a retention folder it reads no configuration folder: a business
+whose extraction file was removed still has rows that must expire and go.
+
+**The M11 hold** (ledger N10, zara S2 on N10): as `trace purge`. With
+`VECTAPILOT_RETENTION_CONFIG_DIR` set, the folder is read as the scheduled purge reads it
+(`retention.config.hold_refusal`) and a business in an open M11 window is refused before any
+connection; and the business's database hold (migration 0020) is read inside its transaction
+before any statement (`retention.hold.refuse_open_hold`): open, it is refused (exit 1) and nothing
+changes. The owner is not bound by 0020's triggers, so it asks.
 
 **Refused** (exit 1, before any connection): an environment outside `local`, `test` and `ci`, or
 none (`VECTAPILOT_ENVIRONMENT` has no default here, unlike the API's `local`: this command holds
@@ -21,6 +28,7 @@ import argparse
 import asyncio
 import sys
 from collections.abc import Callable, Sequence
+from pathlib import Path
 from typing import TextIO
 
 from pydantic import ValidationError
@@ -40,12 +48,17 @@ from vectapilot_api.extraction.purge import (
     PurgeRefused,
     purge_expired,
 )
+from vectapilot_api.retention.config import hold_refusal
+from vectapilot_api.retention.hold import HeldInDatabase, refuse_open_hold
 
 
 class ExtractionCliSettings(VectaPilotSettings):
-    """What the command reads besides the owner URL: the environment, required."""
+    """What the command reads besides the owner URL: the environment, required, and the folders
+    that say whether the retention file holds the business (ledger N10)."""
 
     environment: Environment
+    retention_config_dir: Path | None = None
+    corpus_dir: Path | None = None
 
 
 def owner_url() -> str | None:
@@ -61,6 +74,7 @@ async def purge_with_owner(url: str, business_id: str, environment: Environment)
     engine = create_command_engine(url, environment=environment)
     try:
         async with business_transaction(engine, business_id) as connection:
+            await refuse_open_hold(connection, business_id)  # ledger N10, before any statement
             return await purge_expired(connection, business_id)
     finally:
         await engine.dispose()
@@ -113,6 +127,9 @@ def main(
         business_id = parse_business_id(arguments.business)
     except InvalidBusinessId:
         return refuse("--business is not a valid business id")
+    held = hold_refusal(cli_settings.retention_config_dir, cli_settings.corpus_dir, business_id)
+    if held is not None:
+        return refuse(held)
     owner = url()
     if owner is None:
         return refuse("VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set")
@@ -120,6 +137,8 @@ def main(
         purged = purge(owner, business_id, cli_settings.environment)
     except PurgeRefused:
         return refuse(PURGE_REFUSED)
+    except HeldInDatabase as held_here:
+        return refuse(str(held_here))
     except DeploymentMismatch as mismatch:
         return refuse(str(mismatch))
     except (SQLAlchemyError, OSError) as failure:

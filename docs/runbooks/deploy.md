@@ -336,8 +336,20 @@ target SHA from before N11 has no pin at all and so cannot connect to a deployed
 roll forward instead.
 
 **Before a rollback, or a deploy of an older SHA, while any M11 window is open** (zara B3): the
-hold lives in the image (section 8.3), so an older image can close a window by accident. The
-next scheduled purge would then delete a held business's expired rows.
+retention file's hold lives in the image (section 8.3), so an older image can close a window by
+accident. Since ledger N10 (migration 0020) the binding hold lives in the database too, and an
+older image's purge fails for a held business there (`SQLSTATE VP011`) instead of deleting its
+rows. **Keep the steps below anyway** until PR 17's rollback drill has shown the database hold
+stopping an older image on staging (shesha 2026-12-22, Q-N10-6 (a)); then they become a warning.
+0. Every open window must be open in the database too. For each configured business:
+
+   ```sh
+   uv run python -m vectapilot_api.owner m11-hold status --business <id>
+   ```
+
+   It prints `database hold open since <date> (<n> days)` or `closed`, then the retention file at
+   HEAD. A line `held by the retention file only` means the database hold was never opened: run
+   `owner m11-hold open --business <id>` (section 6) **before** the rollback.
 1. For each business, compare the target SHA's retention file with the deployed one:
 
    ```sh
@@ -351,11 +363,16 @@ next scheduled purge would then delete a held business's expired rows.
    a deploy with the window open is live again.
 
 > After PR 14: how to suspend and resume the purge schedule; the plan adds "a rollback that closes
-> an open window" to PR 14's refusal table [proposal].
+> an open window" to PR 14's refusal table [proposal]. That refusal stays until PR 17's drill has
+> proved the database hold on staging (Q-N10-6 (a)), then it becomes a warning.
 
 **The rollback drill** (PR 17, D20): deploy N+1 with an expand-only migration, then roll back to
 N, on staging. Time it and record the date, commit and platform in the M10 note. It is a plumbing
-measurement on one platform, and is labelled so.
+measurement on one platform, and is labelled so. It also proves the database hold (ledger N10)
+[proposal]: with N+1 carrying 0020, `owner m11-hold open` for one synthetic business, roll back
+to N, run the purge job once by hand as the purge role: the held business must read
+`failed, rolled back: ... (SQLSTATE VP011)`, the other `purged`, the held business's row counts
+unchanged (section 10.5); then roll forward and `owner m11-hold close`.
 
 ### 4.5 Migrations and locks at M11's size
 
@@ -381,6 +398,15 @@ measurement on one platform, and is labelled so.
   M10 changes nothing. Before M11's real data: review each new migration for a table rewrite or
   an index build, and decide then how long a write block is acceptable [proposal: an M11
   decision].
+- 0020 (ledger N10) waits at most 2 s for **every** lock it takes (`SET LOCAL lock_timeout =
+  '2s'` for the whole upgrade, zara S1): first its three triggers on each of the purge's eight
+  tables (each CREATE TRIGGER locks its table against writes), then `owner_audit`'s CHECK, and
+  last the two columns on `business_switches` (a constant default: no rewrite) with two CHECKs
+  that scan its rows (one per business) under its ACCESS EXCLUSIVE lock. Taking that lock last
+  keeps the confirm's and the budget's reads of `business_switches` blocked only from there to
+  the commit. Every lock is held until the commit. A timeout rolls the whole run back: run it
+  again when the tables are quiet. The triggers' locks are another reason never to migrate
+  during a purge.
 - **Never migrate while the scheduled purge runs** (8.2; zara's re-review N5). The purge writes
   `handoffs` in one transaction per business, holding its table lock until that commits; a
   migration's ACCESS EXCLUSIVE lock waits behind it (0019 fails after 2 s), and while it waits
@@ -430,6 +456,7 @@ failed · 2 invalid arguments. A refusal names settings, never values (R7).
 |---|---|---|---|---|
 | `owner business register` | yes | yes | yes | owner |
 | `owner paid-calls\|tool-writes enable\|disable` | yes | yes | yes | owner |
+| `owner m11-hold open\|close` (`close` refused, before any connection and with no `owner_audit` row, while HEAD's retention file says open or is missing); `status` (read-only, no row, no actor needed) | yes | yes | yes | owner (section 8.3) |
 | `staff add`, `staff disable` | yes | yes | yes | owner |
 | `staff issue-link` | yes | refused until PR 14 commits the staff origin | refused (no template yet) | owner |
 | `kb ingest`, `kb reindex` | yes (fake embedder) | yes (the template's fake embedder) | refused until PR 14 commits a template; then paid, shesha's alone | app role |
@@ -446,6 +473,11 @@ The command lines (each checked against its argument parser):
 ```sh
 # Register a configured business (its manifest must say "synthetic": true). Insert only.
 uv run python -m vectapilot_api.owner business register --business <id> [--corpus-dir DIR]
+
+# The M11 hold in the database (ledger N10; section 8.3)
+uv run python -m vectapilot_api.owner m11-hold open --business <id>
+uv run python -m vectapilot_api.owner m11-hold close --business <id>
+uv run python -m vectapilot_api.owner m11-hold status --business <id>
 
 # Staff (display names are synthetic while Q4c is open)
 uv run python -m vectapilot_api.staff add --business <id> --name "<synthetic name>" --role reviewer|admin
@@ -698,7 +730,7 @@ planted red-flag flood, or every health message while H1 is a stub or paid calls
 | hand-offs' text | `handoff_retention_days` (30 [placeholder]) | `data/widget/businesses/<id>.json` |
 | extractions (fields and review decisions go with them) | `retention_days` (30 [placeholder]) | `data/extraction/businesses/<id>.json` |
 | turns and ratings | 90-day column default (open question) | the database |
-| `tool_audit`, `owner_audit`, `business_switches` | never purged | — |
+| `tool_audit`, `owner_audit`, `business_switches` (the switches and the M11 hold) | never purged | — |
 | pending actions and sandbox bookings and tickets | not purged, unmasked (ledger E3, M11 with Q4c) | — |
 
 Rows are hidden from the app at expiry; a purge then removes them. A changed day count applies
@@ -726,9 +758,18 @@ uv run python -m vectapilot_api.retention purge [--dry-run]
   purge reports the same key-only rows again on every run** (it reaches them and changes nothing
   it knows of; zara N4): expected, not a fault, until the roll-forward.
 - **It never touches** `tool_audit`, `owner_audit`, `business_switches`, any unexpired row, or any
-  table off its closed list.
-- Exit 0 every business purged, held or dry-run · 1 refused, or a business failed · 2 invalid
-  arguments. Output is counts and fixed text only.
+  table off its closed list. It reads three columns of its own business's `business_switches`
+  row (the M11 hold, migration 0020) and writes none.
+- **A held business** (section 8.3) sends nothing and reads
+  `<id>: held, an M11 window is open (<source>): nothing sent`, where the source is
+  `retention file`, `database hold, <n> days` or `database hold, <n> days, and retention file`;
+  past 30 days the line adds `open longer than 30 days: review it (runbook 8.3)`. On staging and
+  production a hold by the **retention file only** reads
+  `<id>: held by the retention file only: not rollback-safe; run owner m11-hold open --business <id>: nothing sent`
+  and makes the run exit 1 until the database hold is opened (shesha 2026-12-22, Q-N10-3 (a)).
+- Exit 0 every business purged, held or dry-run · 1 refused, a business failed, or (staging,
+  production) a business held by its retention file only · 2 invalid arguments. Output is counts
+  and fixed text only.
 - On a deployed environment it refuses to run if its environment also holds the owner's or the
   app's URL (any letter case).
 - **Alert on exit 1** (zara N5 on E3b). A business whose hand-off blank keeps failing rolls back
@@ -753,9 +794,51 @@ uv run python -m vectapilot_api.retention purge [--dry-run]
   retention files baked into the deployed image (`/app/data/retention`). So a window opens only
   once the deploy carrying `m11_window_open: true` is live, and closes only once the deploy
   carrying `false` is live. Merging the change does nothing on its own.
-- **The hold travels with the image, so a rollback can close it** (zara B3). Before a rollback or
-  an older-SHA deploy while a window is open, run section 4.4's check. A hold state that does
-  not travel with the image is an M11 ledger row in the plan [proposal].
+- **The binding hold lives in the database** (ledger N10, migration 0020; shesha 2026-12-22).
+  `business_switches` carries `m11_hold` (`open` or `closed`) and `m11_hold_since`, set only by
+  `owner m11-hold open|close` (section 6, an `owner_audit` row each). Three triggers on each of
+  the purge's eight tables refuse any change by the purge role in a business whose database
+  hold is open (`SQLSTATE VP011`), whatever image sends it: one before each statement, and two
+  after it (zara B1, shesha 2026-12-23) that also refuse a statement whose rows belong to
+  another business than the one set when it ends, so switching the business inside one SQL
+  statement (someone holding the purge role's password; our purges never do) cannot reach a
+  held business either. An older image's purge reports that business
+  `failed, rolled back: ... (SQLSTATE VP011)`, purges the others and exits 1. The owner and the
+  app role are not bound (a fence against mistakes, as `owner_audit`'s); the purge role can read
+  whether any business is held, and since when, nothing more (zara N3, accepted).
+- **A business is held if its retention file or its database hold says so**, and the report
+  names which (section 8.2). The file still travels with the image (zara B3), so section 4.4's
+  check stays until PR 17's drill proves the database hold on staging.
+- **Opening a window: the database first**, then the file's PR and deploy:
+  `owner m11-hold open --business <id>`, check with `owner m11-hold status`, then merge and
+  deploy `"m11_window_open": true`. Until that deploy, a deployed purge reports
+  `database hold, <n> days` and exits 0. **Then confirm the next scheduled run reports the
+  business `held`** (its log line, section 8.2) before relying on the hold (zara N4).
+- **Closing a window: the file first**, then the database: merge and deploy
+  `"m11_window_open": false`, then `owner m11-hold close --business <id>` from a checkout of
+  that merged HEAD. The command refuses while HEAD's retention file still says `true` (or is
+  missing or unreadable), before any connection, and writes no `owner_audit` row. Between the
+  deploy and the close the purge still holds the business (database hold).
+- **A business with no retention file at HEAD** (removed from the manifests, section 8.4) can
+  never be closed by the command (zara N5). The way out is by hand, as the owner, through 10.5's
+  manual fallback (`psql`, which needs shesha's yes to install), one transaction that closes the
+  hold and writes the audit row the command would have [proposal, not tested]:
+
+  ```sql
+  BEGIN;
+  SELECT set_config('app.business_id', '<business id>', true);
+  UPDATE business_switches SET m11_hold = 'closed', m11_hold_since = NULL, updated_at = now()
+   WHERE business_id = '<business id>' AND m11_hold = 'open';
+  INSERT INTO owner_audit (business_id, actor, command, outcome)
+   VALUES ('<business id>', '<your actor name>', 'm11-hold-close', 'ok');
+  COMMIT;
+  ```
+
+  The UPDATE must report `UPDATE 1`; otherwise `ROLLBACK` (the hold was not open).
+- **Review any hold older than 30 days** [proposal: the 30] (shesha 2026-12-22, Q-N10-5 (a)): no
+  hold lapses by itself. The purge's line and `owner m11-hold status` show its age and say
+  `review it` past 30 days; shesha decides then whether the window still needs the extra
+  retention.
 - The hold fails closed: the job needs a retention file for every configured business, so a
   missing file can never hide an open window.
 - If a long hold builds a backlog, the first purge after it may hit the role's 60 s statement
@@ -797,7 +880,7 @@ trust them:
    and rolls each transaction back.
 3. Run it from a checkout of the deployed commit, so the retention files match the image's.
 4. The same command **without** `--dry-run` is the by-hand purge to run right after a restore
-   is serving (section 10.4, step 6).
+   is serving (section 10.4, step 7).
 
 ## 9. Rotation: "rotate first"
 
@@ -877,7 +960,7 @@ for how long daily backups are kept: [to verify].
   the backup retention" (up to 7 more days of point-in-time recovery, plus the daily backups'
   retention [to verify]).
 - After a restore, the returned rows are already past their expiry. The app does not show them.
-  Run one purge by hand right away (10.4, step 6) rather than waiting for the schedule: it
+  Run one purge by hand right away (10.4, step 7) rather than waiting for the schedule: it
   deletes them again and **blanks the hand-offs' text again**.
 - **The new cluster's backups now hold the reappeared text too**, for another backup retention
   period, even after that purge.
@@ -907,7 +990,7 @@ Once on staging in M10, timed and recorded (date, commit, platform) in the M10 n
    comment is [to verify], section 17): then compare after 10.4's step 5 provisioning, and read
    `owner_audit`'s difference knowing that step 2's re-applied commands added rows.
 5. Follow 10.4 on the restored node.
-6. **After 10.4's step 6 purge**, if it runs, count the restored node alone (10.5, one node):
+6. **After 10.4's step 7 purge**, if it runs, count the restored node alone (10.5, one node):
    `handoffs: expired, text held` must read 0 for every business (the re-blank). If it does not,
    run the purge by hand again, then count again: it must then read 0.
 7. Record the duration from the start of the restore to a passing preflight, and the command's
@@ -947,7 +1030,12 @@ A restore to time T silently undoes every change made after T. Before you discar
 
    Then check the text-search probe: if it changed, or `datcollversion` differs from
    `pg_database_collation_actual_version()`, rebuild `tsv` before serving (section 13).
-6. **Once the restored node is serving, run one purge by hand, not a dry run** (section 8.5's
+6. **Check the M11 holds before any purge** (ledger N10): a restore to a point before a hold was
+   opened brings it back `closed`. For each configured business, run
+   `owner m11-hold status --business <id>` (section 6) and compare with the old node's
+   `owner_audit` rows after T (step 1): re-open every hold opened after T
+   (`owner m11-hold open`) before step 7. The deploy preflight's INFO line counts open holds.
+7. **Once the restored node is serving, run one purge by hand, not a dry run** (section 8.5's
    terminal, without `--dry-run`). It deletes the reappeared expired rows and blanks the
    hand-offs' text again.
 

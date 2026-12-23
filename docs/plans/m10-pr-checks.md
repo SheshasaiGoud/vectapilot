@@ -575,7 +575,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N7 | A per-business row-count command (sofia's draft; zara's runbook review, 2026-12-17) | **built 2026-12-18** (diego, `m10/rowcount`; shesha chose to build it now) | PR 17's restore drill, D20 and a dump and restore compare row counts per business, and no command did it (the preflight counts only chunks). A small read-only owner command, business ids from configuration, counts only, to zara's requirements from that review: read-only, as the owner; business ids from the corpus manifests; one `READ ONLY` transaction per business; the canary's table list imported, never copied; counts only, plus "expired hand-offs still holding text" (so a restore's re-blank can be checked); run on both nodes and print the difference; no psql install. Built: `python -m vectapilot_api.rowcount count [--corpus-dir DIR] [--summary FILE]` (runbook §10.5): one node (`VECTAPILOT_MIGRATION_DATABASE_URL`) prints the counts; two (also `VECTAPILOT_RESTORED_DATABASE_URL`, both the owner's, both `db.require_tls` and both this environment's marker) print `restored - source` per cell; every environment (`OWNER_COMMAND_ENVIRONMENTS`). The tables are the shared catalog query the canary and the preflight run (`deploy.catalog`: imported, and compared with the canary's `all_business_tables` on a real database); one `REPEATABLE READ READ ONLY` snapshot per business (`db.business_transaction(..., snapshot=True)`), checked from inside before any count, on an engine with the preflight's session read-only and statement timeout; each count also carries its own `business_id` clause (the local owner skips RLS); expiry as of the source server's `now()` for both nodes. zara's review of it (2026-12-18) applied: the same database twice is refused by its spelling (host case, a trailing dot, a missing database name) and, once connected, by identity (`current_database()` and the postmaster's start time; never `system_identifier`, which a point-in-time restore keeps), never printed (B1); a business not registered on a node is named, and on a deployed environment the verdict is `UNREGISTERED`, exit 1 (S4) [proposal for shesha]; `VECTAPILOT_RESTORED_DATABASE_URL` refused in a deployed API's and the purge job's environment (S2); runbook §10.3 and §10.4 compare before the re-applied commands and any purge (S1, S3) and §10.5 states the manifests' known gap (S5). Verdict `row counts: equal|counted|DIFFER|INCOMPLETE|UNREGISTERED`, exit 0 · 1 · 2. 38 mutants killed by the unit tests (scope, read-only, set_config, the difference logic, the spellings and the identity, registration, the instant, the summary, the refusals) |
 | N8 | `SSLKEYLOGFILE` refused outside the plain environments (zara S6 on the runbook draft, 2026-12-17) | **database part built 2026-12-17** (diego, `m10/sslkeylog`); **Redis part, the remaining Postgres variables and `OPENSSL_CONF` built 2026-12-18** (diego, `m10/redis-tls`; shesha chose to build them now, following #133's two recommendations; zara's review applied); N11-N12, what stayed open, built 2026-12-21 (N13 and N14 built 2026-12-18) | a TLS key log would let a capture of an owner session be decrypted (asyncpg 0.32.0 copies the variable into its TLS context's `keylog_filename`, `connect_utils.py:795-799`, measured in `tests/test_key_log.py`). Built 2026-12-17: `db.require_tls` refuses a set `SSLKEYLOGFILE` (exact name, an empty value included; fixed text, never the value) outside `PLAIN_TRANSPORT_ENVIRONMENTS`, after the URL rule, so the API, every owner command, `kb`, the purge job, `deploy preflight`, `vectapilot-db-provision`, `alembic` and evalrun's entry check inherit it before any engine exists. `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused for the database: asyncpg loads only `PGSSLROOTCERT` (or `~/.postgresql/root.crt`), never the default verify paths. Built 2026-12-18, **Redis**: redis-py 8.1.0 builds its TLS context with `ssl.create_default_context()` (`redis/asyncio/connection.py:1661`), which reads `SSLKEYLOGFILE` and, through `load_default_certs`, OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR` (a CA planted in either is trusted; measured with an in-memory handshake, pinned in `tests/test_tls_env.py`). Outside the plain environments `Settings._transport_errors` (the API's `create_app`, before any client: the limiter, the session idle window, `/readyz` and the cache store all use clients built there from `redis_url` and `cache_redis_url`) and `cache purge` refuse them and `OPENSSL_CONF` (`transport.redis_tls_env_problem`; `transport.DEFAULT_CONTEXT_ENV_VARS` is the one tuple `config.TLS_ENV_VARS` now is, and `transport.variables_set` the one helper for every such rule). `tests/test_environments.py` pins where Redis clients are built (`main.py`, `cache/config.py`, and the red-team limiter's two, whose URL comes from an app `create_app` built): a new call site fails it (zara's S3). The smoke opens no Redis. **Postgres**: `require_tls` also refuses `PGSSLCRL` (asyncpg loads its file with `load_verify_locations`, so its certificates become trusted CAs: a file holding another CA and a CRL that CA signed made verify-full accept that CA's certificate, measured), `PGSSLMINPROTOCOLVERSION` (replaces asyncpg's TLS 1.2 floor; OpenSSL 3.5.9's security level 2 still refuses TLS 1.0 and 1.1, measured and pinned), `PGSSLMAXPROTOCOLVERSION` (`TLSv1.2` switches TLS 1.3 off) and `OPENSSL_CONF`, after the key log, with fixed text naming the variables. **Both** (zara's S1, measured by her and again here): OpenSSL reads `OPENSSL_CONF` once, at process start, and its `system_default` section reaches every context: `MaxProtocol = TLSv1.2` gave both clients `maximum_version` 771 instead of -1 (pinned in a `python -I` subprocess); her `VerifyCAFile` attempt planted no CA, so today it is a version and cipher change. A deployed API's Settings also report the database's environment rules, so `create_app` names every problem at once; `require_tls` stays the one path for the commands. Not refused, checked: `PGSSLMODE` (asyncpg reads it only without an `ssl` argument, and our URL always passes `ssl=verify-full`), `PGSSLNEGOTIATION` (`direct` keeps verify-full), `PGSERVICE`/`PGSERVICEFILE` (read only with a `dsn`, which SQLAlchemy never passes and the query allowlist refuses), `PGSSLCERT`/`PGSSLKEY` (a client certificate, no change to server verification). Not measured [proposal]: `OPENSSL_MODULES` and `OPENSSL_ENGINES` (where OpenSSL loads providers and engines from) may deserve the same refusal; nothing here shows what they change. The runbook's §3 `unset` names all seven variables and stays as defence in depth |
 | N9 | An explicit environment allowlist for the deploy smoke (zara S7 on the runbook draft, 2026-12-17) | **built 2026-12-17** (sofia, `m10/smoke-allowlist`, shesha's choice to build it before PR 14) | `config.SMOKE_ENVIRONMENTS` = local, test, ci, staging, written out: production is refused first (exit 2, fixed text naming this row), before any origin check, template read or request, with or without a `deploy/env/production.env`; tests cover no template, a valid production template in a temporary repository, and a mutant that adds production (killed). Production stays refused until this row changes; PR 14's refusal table still names it |
-| N10 | An M11 hold that does not travel with the image (zara B3 on the runbook draft, 2026-12-17) | M11 [proposal for shesha] | the scheduled purge reads `m11_window_open` from the deployed image, so a rollback to an older SHA can close an open window and the next purge deletes held rows. Until then the runbook's §4.4 check and PR 14's refusal |
+| N10 | An M11 hold that does not travel with the image (zara B3 on the runbook draft, 2026-12-17) | **decided 2026-12-22** (shesha, Q-N10-1–6 each as recommended; section "N10 — m10/m11-hold", drafted by maya): before PR 14 by shesha's choice of next task; **built 2026-12-23** (diego, `m10/m11-hold`: migration 0020, expand-only, head; `owner m11-hold open\|close\|status`; the purge's file-or-database hold; runbook §4.4, §4.5, §6, §8, §10.4; ADR 0021 amended), zara reviews | the scheduled purge reads `m11_window_open` from the deployed image, so a rollback to an older SHA can close an open window and the next purge deletes held rows. The proposal moves the binding hold into the database (a hold on `business_switches`, a statement trigger that refuses the purge role's writes for a held business, so an older image's purge fails loudly for it and purges nothing there) with an audited `owner m11-hold` command. The runbook's §4.4 check and PR 14's planned refusal stay until PR 17's rollback drill has shown the database hold stopping an older image on staging (Q-N10-6 (a)). zara's review (2026-12-23): B1 closed in 0020 by AFTER statement triggers, Q2 HEAD only (both shesha, as recommended; section §8). **For PR 14:** its rollback check must accept exactly 0020's qualified "safe with the previous release: yes, with one intended difference" (zara N7) |
 | N11 | `PGSSLROOTCERT` required and pinned (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-21** (diego, `m10/tls-pins`; shesha chose to build them before PR 14): `transport.postgres_root_cert_problem`, last in `db.require_tls` (after N13) and in a deployed API's Settings: outside local, test and ci `PGSSLROOTCERT` must be an absolute path (asyncpg 0.32.0 has no special value: `system` and `~/…` are relative file names there) to a regular file, never a symbolic link (`lstat`, then `O_NOFOLLOW` and `fstat`; at most 64 KiB, read once), of strict PEM certificate blocks only, and **every** certificate's DER must hash to `VECTAPILOT_DATABASE_CA_SHA256` (`hmac.compare_digest`; any-match would let a second CA ride along, since asyncpg trusts each one); the pin is in `deploy/env/staging.env`, **empty** `[to verify on the day; shesha]`, so the deployed check, `evalgate release --environment <env>` (both levels, that environment's template only) and the deploy smoke (exit 2) refuse until it is filled; TOCTOU noted (asyncpg re-reads the file per connection; N17's `cadata` closes it). zara's review, applied 2026-12-21 in the same commit: a deployed database URL must name a network host (`postgres_tls_problem`, S1: hostless, asyncpg reads `PGHOST` or tries Unix sockets, `connect_utils.py:562-574`, `644-648`, which never start TLS, `1079-1080`, `1142-1144`; with a host named `PGHOST` is never read, so it is not refused), `evalgate release` takes a required `--environment` (S2), the END line ends its line or the file (N1), one case per surviving mutant and the FIFO test under a join timeout (N2), and a group- or world-writable CA file is refused (N5); `tests/test_root_cert.py`, `tests/test_transport.py`; mutation: 65 of 68 killed (S1 6, S2 10, N1 3, N5 5, zara's Z1-Z9 6 of 9 and the 35 before), the 3 left equivalent: Z3 (a space in a base64 line still fails strict decoding), Z8 (the pin is lowercase before the compare) and Z9 (`x509_ca <= 1` differs only for a block of two non-CA certificates, refused by the pin instead; no non-CA test certificate without a key) | outside local, test and ci, require `PGSSLROOTCERT` set and non-empty: otherwise asyncpg falls back to `~/.postgresql/root.crt` (`connect_utils.py:704-713`), and an empty value counts as unset there. Pin the CA by its SHA-256 fingerprint in the `deploy/env/` template, not only by its path, since the variable is the trust anchor itself and the environment chooses it |
 | N12 | The deploy smoke's TLS environment (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-21** (diego, `m10/tls-pins`; shesha chose to build them before PR 14): `smoke.target.tls_env_problem` refuses `SSL_CERT_FILE`, `SSL_CERT_DIR` and `OPENSSL_CONF` (an empty value included; `transport.variables_set`) on any `--environment` but local, test and ci, once the target is checked and before any request: exit 2, `deploy smoke: refused: …`; `SSLKEYLOGFILE` is not refused, since only `ssl.create_default_context()` copies it and the smoke's client (`cli.smoke_client`, a `truststore.SSLContext`) never does (measured in `tests/smoke/test_tls_env.py`), and a key log could expose the smoke's synthetic traffic but never make it pass; this OpenSSL 3.5.9 build (Python 3.12.15) has no built-in `SSLKEYLOGFILE` support (a plain `SSLContext` with the variable set writes nothing), and `SSL_CERT_URI` and `SSL_CERT_PATH` (OpenSSL 3.2+ names) plant nothing here, measured 2026-12-21 against a positive control (`SSL_CERT_FILE`, `SSL_CERT_DIR` trusted the planted CA in the same probe; zara's N3): PR 14 re-checks the four if its runner's Python or OpenSSL differs, and runs the smoke as `python -I -m vectapilot_api.smoke …` [proposal] so no `PYTHON*` variable or the working directory can change what is imported; mutation: 9 of 9 killed | the smoke's client passes `trust_env=False` and never writes a key log, but on Linux (PR 14's runner) truststore loads OpenSSL's default CA paths (`truststore/_openssl.py:36-38`), which honour `SSL_CERT_FILE` and `SSL_CERT_DIR`, and OpenSSL applies `OPENSSL_CONF`. On non-local targets refuse those three: the risk is a faked green smoke |
 | N13 | `~/.postgresql/root.crl` (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-18** (diego, `m10/redis-local`; shesha asked to build it next): `db.require_tls` refuses the path's existence (never its contents; asyncpg's `Path.home()`) last, after the URL and the variables, and a deployed API's Settings report it (`transport.postgres_root_crl_problem`, `tests/test_root_crl.py`; with `HOME` unset both read the password database's home, zara's S1); zara's review applied; mutation: 18 of 18 killed (diego's 17, zara's Z1); PR 14 must never set `HOME` to a writable directory (runbook §17) | with `PGSSLCRL` unset asyncpg loads this file like `PGSSLCRL`, so its certificates become trusted CAs. Inert in the image (`useradd --no-create-home`, `Dockerfile:26`); on an owner's machine, outside local, test and ci, refuse when `PGSSLCRL` is unset and the file exists (cheap) |
@@ -2408,6 +2408,259 @@ API never sends it).
   without Tailwind (its loader is Turbopack's), so `web e2e` fails axe's `target-size` on an
   unstyled page, M8's specs included; the runs above used Turbopack on an APFS clone of
   `node_modules`, CI's build.
+
+## N10 — m10/m11-hold: an M11 hold that binds an older image (diego; zara reviews)
+Drafted by maya, 2026-12-22, from `retention/` (config, purge, cli), `owner/` (switches, audit,
+cli), `deploy/` (preflight, checks, schema), migrations 0015–0019 and their tests, runbook §4.4,
+§8.3 and §10, at 8638bc1. **Decided by shesha 2026-12-22, as recommended** (each of §5's six):
+Q-N10-1 (a) two columns on `business_switches` (migration 0020, expand-only); Q-N10-2 (a) a
+statement trigger that raises `VP011` for the purge role on a held business; Q-N10-3 (a) held if
+the file or the database says so, and a file-only hold on a deployed environment exits 1 until
+the database hold is opened; Q-N10-4 (a) `owner m11-hold open|close|status`, every environment,
+audited, `close` refused while HEAD's file says open; Q-N10-5 (a) no cap, the purge reports the
+hold's age and the runbook reviews holds older than 30 days [proposal: the 30]; Q-N10-6 (a) §4.4's
+check and PR 14's planned refusal stay until PR 17's drill proves the database hold on staging,
+and §4.4 gains a `m11-hold status` step. The design below is therefore decided, but for the
+items still marked [proposal]. zara's B1 and Q2 were decided by shesha on 2026-12-23, as
+recommended (§8).
+shesha chose N10 as the next task on 2026-12-22 (after #141), so it is placed before PR 14 and
+0020 would be one more expand-only migration for PR 17's rollback drill. No number in this
+section is measured (rule 3); each is marked. No new package. **Size:** S–M (one migration, one
+owner command, the purge's report, tests, runbook text). No ADR of its own: it is a mechanism
+under D13 (a) and D11 (a), so an **ADR 0021 amendment** once decided and built (§7).
+
+**1. The gap (zara B3, ledger N10).** The scheduled purge decides "held" from
+`data/retention/businesses/<id>.json`, baked into the image it runs from. A rollback (or a deploy
+of an older SHA) whose file says `false`, or whose code predates the hold, closes an open M11
+window, and the next daily run deletes the business's expired spans, calls, drops, turns,
+ratings and extractions and blanks its expired hand-offs' text: rows M11 needs, gone for good
+(a restore brings them back only with every business rolled back, runbook §10.2). Today's
+fences are human: runbook §4.4's `git show` comparison and PR 14's planned refusal, both of
+which a rollback from the platform's console skips.
+
+**The requirement:** the hold must bind purge code that does not know about it. Code cannot do
+that for an older image, so the hold has to live where every image's purge must pass: the
+database, under the `vectapilot_purge` role (0017, 0018), which is the only identity a deployed
+purge can use (its CLI refuses every other URL, zara S2).
+
+**2. The design [proposal].**
+- **State: one more owner-set switch** (Q-N10-1 (a)). `business_switches` (0016: one row per
+  business, the owner's alone to write, FORCE RLS with `business_isolation`) gains
+  `m11_hold text NOT NULL DEFAULT 'closed' CHECK (m11_hold IN ('open', 'closed'))` and
+  `m11_hold_since timestamptz` (set when opened, NULL when closed; a CHECK ties the two). No row,
+  or `closed`, means not held: the same "no row means as before" rule as the kill switches.
+- **Enforcement: a statement trigger** (Q-N10-2 (a)). One function, `m11_hold_refuses_purge()`,
+  `SECURITY INVOKER`, `search_path` pinned to `pg_catalog, public`, attached `BEFORE DELETE OR
+  UPDATE ... FOR EACH STATEMENT` to every table the purge role may change (0017's seven, plus
+  `handoffs`), each `ENABLE ALWAYS` (as 0015's audit trigger, so `session_replication_role` does
+  not skip it). Its body: if `current_user` is not `vectapilot_purge`, return at once (the app
+  role's claims and resolves on `handoffs`, and the owner, are untouched: a nested `IF`, never an
+  `AND`, so no other role runs the read); else, if the current business's row
+  (`nullif(current_setting('app.business_id', true), '')`) says `open`, `RAISE` a fixed text with
+  a SQLSTATE of our own [proposal: `VP011`; the builder checks no Postgres class starts `VP`].
+  A BEFORE STATEMENT trigger fires once per statement, even one that would touch 0 rows, before
+  any row or cascade: so `extractions`' fields and review decisions are never reached either.
+  The purge role gets `SELECT (business_id, m11_hold, m11_hold_since)` on `business_switches`
+  (the trigger runs as the invoker, and the new code reports the age), never INSERT, UPDATE,
+  DELETE or another column; `business_switches` stays on `NEVER_PURGED`. Under FORCE RLS the role
+  sees only its current business's row. **No SECURITY DEFINER** [proposal]: a definer function is
+  an escalation surface (its owner's rights, its search path) for a read a column grant gives.
+- **What an older image's purge then does** (the honest part). For a held business, its first
+  DELETE raises: the business's transaction rolls back (nothing deleted, nothing blanked), it is
+  reported `failed, rolled back: <error class> (SQLSTATE VP011)` (`failure_detail` prints class
+  and SQLSTATE only; the class name is [to verify] in the builder's test), the other businesses
+  purge as usual, and the run exits 1, which PR 14's purge alert already catches. Never a silent
+  0, never "success". Every business without an open hold: exactly as at 0019 (R4).
+- **The new code reads both** (Q-N10-3 (a)). Inside each business's transaction, before any
+  statement, `purge_business` reads the row; the business is **held if either the file or the
+  database says so** (only tightens). Held: `Outcome.HELD`, nothing sent, the trigger never
+  fires. Report lines (fixed text): `held, an M11 window is open (database hold, N days)`,
+  `(retention file)`, or `(database hold, N days, and retention file)`. **A file-only hold on a
+  deployed environment** is still held, and reported `held by the retention file only: not
+  rollback-safe; run owner m11-hold open` with exit 1, so the alert fires until the database
+  hold is opened. A dry run reads and reports the same way. The owner's `trace purge` and
+  `staff purge-handoffs` (local, test and ci) read the database hold too, through
+  `hold_refusal`'s caller [proposal, small]; the trigger does not bind them (the owner).
+- **The owner command** (Q-N10-4 (a)): `python -m vectapilot_api.owner m11-hold
+  open|close|status --business <id>`, on every environment (`OWNER_COMMAND_ENVIRONMENTS`, as
+  `paid-calls`), as `owner.switches`' upsert (changes the row only when it differs, says
+  `unchanged` otherwise), inside `business_transaction`, an unregistered business refused.
+  `open` and `close` write one `owner_audit` row each (new commands `m11-hold-open`,
+  `m11-hold-close`; 0020 widens 0015's CHECK as 0016 did); `status` is read-only and writes
+  none (as `deploy preflight` and `rowcount`) [proposal]. **`close` is refused while HEAD's
+  `data/retention/businesses/<id>.json` says `m11_window_open: true`**: the two must be closed in
+  order, file first (a merged PR), database second; it is a fence against a mistyped business, not
+  against the owner, who can always change the row by SQL.
+- **The deploy preflight** (PR 7) adds one INFO line in both modes: how many configured
+  businesses have an open database hold (a count, never which) [proposal]. An **older** image's
+  preflight in rollback mode sees only "ahead of this image's head 0019: rollback mode" (OK, R4)
+  and nothing about holds; that is now fine, since the hold no longer depends on the image.
+
+**3. Migration 0020 (outline; frozen once merged).** One transaction, `SET LOCAL lock_timeout =
+'2s'` [proposal, 0019's bound] around the `ALTER TABLE`, then back to the default.
+1. `ALTER TABLE business_switches ADD COLUMN m11_hold ... DEFAULT 'closed' CHECK (...)`, `ADD
+   COLUMN m11_hold_since timestamptz`, a named CHECK `(m11_hold = 'open') = (m11_hold_since IS
+   NOT NULL)`. A constant default is a catalog-only change on Postgres 11+, no rewrite; the CHECKs
+   scan a table of one row per business, under a brief ACCESS EXCLUSIVE lock that the confirm's
+   and the budget's reads of `business_switches` wait behind (runbook §4.5 gains the line).
+2. The trigger function, then the trigger on each of the 8 tables, `ENABLE ALWAYS` each.
+3. Grants, per role: **owner** none new (owns everything); **app** none new (its table-level
+   SELECT on `business_switches` already covers the new columns, and the canary reads every
+   business table in full as the app role; the API never reads the hold); **purge** `SELECT
+   (business_id, m11_hold, m11_hold_since) ON business_switches` only.
+4. `owner_audit`'s command CHECK dropped and re-added with `m11-hold-open`, `m11-hold-close`
+   appended (`owner.audit.AuditCommand`'s order; a test compares).
+- **Safe with the previous release: yes, with one intended difference** (R4). The previous
+  release names neither column (its two reads of `business_switches` select named columns:
+  `guards/switches.py`, `actions/confirm.py`), writes no new command, and its purge runs exactly
+  as before for every business without an open hold. While a database hold is open, its purge
+  fails for that business (§2): the point of N10, stated in the migration's R4 line so PR 14's
+  "rollback across a migration not marked safe" check reads it as safe.
+- **Expand-only:** a column, a function, triggers, grants, a widened CHECK; nothing dropped or
+  narrowed. PR 17's drill can roll back across it (§6).
+- **Downgrade** (local, test and ci only, `migration_guard`): the triggers, the function, the
+  purge role's column grant, the audit rows of the two commands (trigger disabled for that one
+  statement and re-enabled `ALWAYS`, as 0016), 0016's CHECK restored, the two columns dropped.
+
+**4. Tests the builder writes** (integration ones under `RUN_INTEGRATION=1`, run locally before
+the push, then the database back to 0005).
+- **Old code under the new database** (the key test, `tests/test_migration_0020.py`): the
+  0019-era purge statements written out (`PREVIOUS_RELEASE_STATEMENTS`: `trace.purge`'s, the
+  extractions DELETE and `staff.purge.PURGE_ROLE_HANDOFFS` as at 8638bc1, the precedent being
+  0019's `PREVIOUS_RELEASE_BLANK`), sent as the purge role in a held business's transaction:
+  each refused with `VP011`; the owner's row counts before and after equal. Then the same
+  through 8638bc1's real loop shape: `purge_businesses` with a stand-in `purge_business` that
+  sends those statements without the new read, over a held and an unheld business: held
+  `FAILED` with `VP011`, the other `PURGED`, and `main` exits 1.
+- **Completeness, so a later grant cannot forget the trigger:** every table on which the purge
+  role holds an effective DELETE or UPDATE privilege (read from the catalog as 0017's sweep does)
+  carries an enabled-ALWAYS `m11_hold_refuses_purge` trigger, and the trigger is on no other
+  table. Red proof: a throwaway grant without the trigger fails it.
+- **Red proof of the fence:** with the trigger disabled (owner, rolled back) the previous
+  statements delete a held business's rows; re-enabled, they do not.
+- **Only the purge role, only its business:** with A held, the app role's claim and resolve on
+  A's hand-offs succeed; the owner's statements succeed; the purge role in B's transaction purges
+  B; in A's transaction it cannot read B's row. Hold closed: the previous statements run exactly
+  as at 0019 (R4).
+- **The new code:** each report line (database, file, both, file-only on a deployed environment
+  with exit 1, file-only on local held with exit 0), a dry run, a missing column (a database at
+  0019) fails closed as `FAILED`, never purged.
+- **The owner command:** open, close, status; `unchanged` on a repeat; an audit row per change
+  and none for status; unregistered refused with a refused row; close refused while HEAD's file
+  says open; another business's transaction refused (`SwitchRefused`'s rule).
+- **0020 itself:** values equal the code's (role name, tables = `ROLE_STATEMENTS`' tables,
+  commands = `AuditCommand`); upgrade and downgrade to the same catalog; the downgrade restores
+  0016's CHECK. `tests/test_migration_0017.py`'s probe that the purge role cannot SELECT
+  `business_switches` changes on purpose (it may read three columns of its own business's row,
+  never write) and its red proof stays.
+- **Preflight:** the INFO count; `SCHEMA_HISTORY` gains 0020 (`tests/deploy/test_schema.py`).
+
+**5. Decisions for shesha** (recommendation first; each stands alone). **Decided by shesha
+2026-12-22, as recommended: (a) for each of Q-N10-1 to Q-N10-6.**
+- **Q-N10-1 Where the binding hold lives.** (a) two columns on `business_switches`; (b) a table
+  of its own (`m11_holds`, a row while open); (c) nowhere: keep §4.4's check and PR 14's refusal.
+  (a) reuses 0016's row, RLS, upsert and owner command, and the app role can read the state
+  (harmless); (b) is cleaner to read but adds a table, its RLS, its canary entry and its own
+  command code; (c) costs nothing and leaves the gap open to a console rollback or a tired day.
+- **Q-N10-2 How the database refuses an older purge.** (a) a statement trigger that raises for
+  the purge role on a held business; (b) a restrictive RLS policy that hides the held business's
+  rows from the purge role; (c) both. (a) is loud: the older purge reports that business failed
+  and exits 1, so the alert fires daily during such a rollback (noise, but no data lost and
+  nobody misled); (b) is quiet: the older purge prints "deleted 0" and exits 0, safe but
+  misleading; (c) is the strongest and doubles the tests.
+- **Q-N10-3 The file flag and the database hold together.** (a) held if either says so, and a
+  file-only hold on a deployed environment exits 1 until the database hold is opened; (b) held if
+  either, a file-only hold a warning line with exit 0; (c) the database alone (new code ignores
+  the file). (a) makes the unsafe state impossible to miss, at one alert a day until one command
+  is run; (b) is quieter but lets N10's gap persist unnoticed; (c) is simplest but drops the
+  reviewed record in git and needs `RetentionFile` changed.
+- **Q-N10-4 The owner command.** (a) `owner m11-hold open|close|status`, every environment,
+  audited, `close` refused while HEAD's file still says open; (b) the same without the `close`
+  check; (c) no command: open and close by SQL from the runbook. (a) forces "file first,
+  database second" when closing, at the price of a merged PR before a close; (b) is one check
+  less and lets a typo close the wrong business's hold; (c) is the least code but has no audit
+  row and no registry check.
+- **Q-N10-5 A long hold.** (a) no cap; the purge reports the hold's age and the runbook reviews
+  any hold older than 30 days [proposal]; (b) `open --days N` and the hold lapses by itself;
+  (c) the release check blocks `pilot` while a hold is older than N days. (a) keeps M11's data
+  safe but relies on a human to end the extra retention; (b) bounds retention but can close a
+  window silently, the exact failure N10 removes; (c) adds a release rule for a rare case.
+- **Q-N10-6 Runbook §4.4 and PR 14's planned refusal.** (a) keep the refusal until PR 17's drill
+  has shown the database hold stopping an older image on staging, then make it a warning; §4.4
+  becomes "`owner m11-hold status` shows every open window"; (b) keep both as they are, for good;
+  (c) drop both when 0020 merges. (a) keeps a second fence until the first is proven on the real
+  platform; (b) keeps a manual, stressful step forever; (c) trusts tests that only ran locally.
+
+**6. How we will know it worked.**
+- The old-code test (§4) green and its red proof red on CI, with the commit in the PR.
+- **PR 17's rollback drill** [proposal]: deploy N+1 (with 0020) on staging, `owner m11-hold open`
+  for one synthetic business, roll back to N (0019), run the purge job once by hand as the purge
+  role: the held business `failed ... (SQLSTATE VP011)`, the other purged, the owner's row counts
+  for the held one unchanged (`rowcount count`, ledger N7); roll forward; close the hold. Date,
+  commit and platform in the M10 note, labelled a plumbing check on one platform.
+- zara's review: the trigger's scope (only the purge role, every write path), the column grant,
+  the SQLSTATE's text (fixed, no value), R4's stated difference.
+
+**7. What else changes, and what stays out.**
+- **Docs in the same PR:** runbook §4.4 (per Q-N10-6), §8.2 (the report lines and exit 1),
+  §8.3 (opening a window: the database hold first, then the file's PR and deploy; closing: the
+  file first, then the database), §4.5 (0020's lock), §6 (the command), §10.4 (**after a
+  restore, check `m11-hold status` before the by-hand purge**: a restore to a point before the
+  hold opened brings back `closed`); CLAUDE.md's command list; ADR 0021 amendment (D13 (a): the
+  purge role is bound by the hold in the database; D11 (a): two audited commands).
+- **Out of scope:** binding the owner (it owns the tables and can disable a trigger: a fence
+  against mistakes, as `owner_audit`'s); a hold for `tool_audit` or `owner_audit` (never purged);
+  E3c's erasure of a held business; batching a backlog after a long hold (§8.3's 60 s statement
+  timeout note stands); what M11 reads from held rows (unchanged: still hidden from the app role);
+  N15's contract step (separate); retiring the file flag (Q-N10-3 (c) only).
+
+**8. Decided after zara's review (shesha, 2026-12-23, each as recommended).**
+- **B1 — a business switched inside one statement: close it in 0020 now (a).** The BEFORE
+  STATEMENT trigger reads `app.business_id` once; row-level security re-reads it for every row,
+  so a statement calling `set_config` in a `USING`/`FROM` subquery or in `RETURNING` could pass
+  the check as an unheld business and reach a held one's rows (only someone holding the purge
+  role's password; our purges, old and new, never do). Each of the eight tables also gets
+  `AFTER DELETE` and `AFTER UPDATE` triggers `REFERENCING OLD TABLE AS gone FOR EACH STATEMENT`,
+  `ENABLE ALWAYS`, on one more `SECURITY INVOKER` function: for the purge role, `VP011` if any
+  row in `gone` has a `business_id` other than the business set at the statement's end, or that
+  business is held. Tests (run locally 2026-12-23): four attacks (DELETE switched in `USING`
+  and in `RETURNING`, a DELETE toggling the business on every returned row so it ends in the
+  unheld one, an UPDATE of `handoffs` switched in `RETURNING`), each refused with `VP011` and
+  rows unchanged, and each shown to reach the held business with the AFTER triggers disabled
+  (red); an UPDATE of `handoffs` joined to a `FROM` subquery never runs for the purge role
+  (42501, its grants there are column grants only, with or without the AFTER triggers), so it is
+  pinned as a privilege refusal;
+  the completeness test checks all three triggers per table, that the AFTER ones fire alone,
+  that the purge role holds no TRUNCATE (no trigger fires on it) and may execute no
+  SECURITY DEFINER function.
+- **Q2 — `close` checks the retention file at the checkout's HEAD only (a)**, never
+  `origin/main` (HEAD could be an unmerged local commit: accepted; the runbook says to close
+  from a checkout of the merged change).
+- Applied from the same review: S1 (the 2 s lock bound for the whole upgrade, `business_switches`
+  altered last), S2 (`extraction purge` refuses an open database hold and, with
+  `VECTAPILOT_RETENTION_CONFIG_DIR` set, the file's hold), S3 (the docs' claims), N1–N8.
+- **For PR 14 (zara N7):** the rollback check that reads each migration's "safe with the previous
+  release" line must accept exactly 0020's qualified line ("yes, with one intended difference")
+  as safe, and nothing looser.
+
+**9. Built (diego, `m10/m11-hold`, 2026-12-23): where the build differs from the text above.**
+1. Past 30 days the purge's held line and `status` add a "review it (runbook 8.3)" hint, so
+   Q-N10-5's review has a visible trigger (the 30 stays a proposal).
+2. `close` is refused before any database connection, so a refused close writes no
+   `owner_audit` row; it is also refused when HEAD's retention file is missing or unreadable
+   (fails closed; the runbook's §8.3 names the owner-SQL way out, zara N5).
+3. `status` is read-only: no `VECTAPILOT_OWNER_ACTOR` needed and no audit row.
+4. A business held by its file alone now opens its transaction to read the database hold for
+   the report; it still sends no purge statement.
+5. The owner's `trace purge`, `extraction purge` (S2) and `staff purge-handoffs` refuse an open
+   database hold inside their transaction (the triggers do not bind the owner); the staff one
+   writes a refused audit row.
+6. The "only its business" test checks that the purge role in B's transaction cannot see A's
+   row, the mirror of §4's wording.
+7. The fence's red proof shows the previous statements purge a held business with the BEFORE
+   trigger disabled; the re-enabled side is the old-code test itself.
+8. The held business's failure line is asserted as `DBAPIError (SQLSTATE VP011)`: the class
+   name was [to verify] and the first integration run (2026-12-23, on c3ccc75) confirmed it.
 
 ## Human-only (shesha), never an agent
 - Creating cloud accounts, teams, projects, billing, budgets and alerts; buying a domain; DNS;

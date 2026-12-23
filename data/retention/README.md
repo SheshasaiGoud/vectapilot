@@ -23,6 +23,17 @@ data/retention/
 | `call_retention_days` | days an LLM call, an embedding call or a stored drop is kept (`llm_calls`, `embedding_calls`, `trace_drops`), 1–90 |
 | `m11_window_open` | `true` while an M11 measurement window is open for the business: the scheduled purge then skips it (nobody purges across an open M11 window, M9 open question 10) |
 
+**The database hold** (ledger N10, migration 0020). This file travels with the deployed image, so a
+rollback to an older image could close a window by accident. The binding hold therefore also lives
+in the database (`business_switches.m11_hold`, set only by
+`python -m vectapilot_api.owner m11-hold open|close|status --business <id>`, audited), and
+triggers refuse the purge role's writes for a held business whatever image runs the purge, even
+a statement that switches the business mid-way. A
+business is held if this file **or** the database says so; on staging and production a hold by
+this file alone makes the purge exit 1 until the database hold is opened. Open a window in the
+database first, then here; close it here first (merged and deployed), then in the database:
+`close` refuses while this file at HEAD still says `true` (runbook §8.3).
+
 **What a change does.** The API stamps each new row with its business's days at write time; the
 database derives the row's expiry from them. A changed file therefore applies to rows written after
 the API restarts, never to rows already stored. The staff metrics page's `retention` window reads

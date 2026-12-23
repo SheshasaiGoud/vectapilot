@@ -32,7 +32,8 @@ transaction each (`staff.owner`, `staff.export`, `staff.purge`), each audited in
 - **`purge-handoffs`** (PR 3b, S11) NULLs the text columns of the business's expired hand-offs and
   keeps their metadata and labels (`staff.purge`). With `VECTAPILOT_RETENTION_CONFIG_DIR` set, a
   business in an open M11 window is refused before any connection (M10 PR 11, zara Q4;
-  `retention.config.hold_refusal`).
+  `retention.config.hold_refusal`); since ledger N10 a business whose database hold is open
+  (migration 0020) is refused inside its transaction, before the statement, with a refused row.
 
 **Where** (M10 PR 8, D11 (a)): `add`, `issue-link` and `disable` run on every environment of
 `OWNER_COMMAND_ENVIRONMENTS`, staging and production included, from shesha's machine with
@@ -118,6 +119,7 @@ from vectapilot_api.owner.audit import (
     transactions,
 )
 from vectapilot_api.retention.config import hold_refusal
+from vectapilot_api.retention.hold import HeldInDatabase, refuse_open_hold
 from vectapilot_api.staff.export import (
     DATASET_DIR,
     Candidates,
@@ -248,6 +250,7 @@ async def run_command(
         found = await read_candidates(connection, business_id)
         return Done(found, {"handoffs": len(found.handoffs), "decisions": len(found.decisions)})
     if isinstance(command, PurgeHandoffs):
+        await refuse_open_hold(connection, business_id)  # ledger N10: before the statement
         purged = await purge_expired_handoffs(connection, business_id)
         return Done(purged, {"handoffs": purged})
     disabled = await disable_member(connection, business_id, command.staff_id)
@@ -272,7 +275,7 @@ async def run_with_owner(
             command=audit_command(command),
             actor=actor,
             body=body,
-            refusals=(PurgeRefused,),  # its own guard: audited as refused
+            refusals=(PurgeRefused, HeldInDatabase),  # its own guards: audited as refused
         )
     finally:
         await engine.dispose()
@@ -420,6 +423,8 @@ def main(
         outcome = run(owner, command, environment, actor)
     except PurgeRefused:
         return refuse("the purge ran outside its business's transaction")
+    except HeldInDatabase as held_here:
+        return refuse(f"{held_here} (owner_audit row written)")
     except DeploymentMismatch as mismatch:
         return refuse(str(mismatch))
     except AuditUnwritten as unwritten:

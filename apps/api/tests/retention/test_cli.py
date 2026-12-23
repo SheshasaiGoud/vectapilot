@@ -21,6 +21,7 @@ from vectapilot_api.retention.purge import (
     PURGE_ROLE_TABLES,
     ROLE_REFUSED,
     BusinessResult,
+    Hold,
     Outcome,
     PurgeRoleRefused,
     PurgeTarget,
@@ -52,7 +53,7 @@ class Recorded:
             raise self.results
         if self.results is None:
             return tuple(
-                BusinessResult(t.business_id, Outcome.HELD)
+                BusinessResult(t.business_id, Outcome.HELD, hold=Hold(None, file=True))
                 if t.held
                 else BusinessResult(
                     t.business_id,
@@ -116,8 +117,8 @@ def test_a_dry_run_says_so(tmp_path: Path) -> None:
     assert out.splitlines()[-1] == "dry run: rolled back, nothing changed"
 
 
-def test_a_held_business_is_reported_and_exit_stays_0(tmp_path: Path) -> None:
-    folder = retention_copy(
+def file_held_folder(tmp_path: Path) -> Path:
+    return retention_copy(
         tmp_path / "held",
         {
             "paws-and-co": retention_file("paws-and-co", m11_window_open=True),
@@ -125,11 +126,94 @@ def test_a_held_business_is_reported_and_exit_stays_0(tmp_path: Path) -> None:
         },
     )
 
-    code, out, _, recorded = run(tmp_path, retention_config_dir=folder)
+
+@pytest.mark.parametrize("environment", ["local", "test", "ci"])
+def test_a_file_held_business_is_reported_and_exit_stays_0_locally(
+    tmp_path: Path, environment: str
+) -> None:
+    code, out, _, recorded = run(
+        tmp_path, retention_config_dir=file_held_folder(tmp_path), environment=environment
+    )
 
     assert code == 0
     assert recorded.calls[0][1][0] == PurgeTarget("paws-and-co", held=True)
     assert "paws-and-co: held, an M11 window is open (retention file): nothing sent" in out
+
+
+@pytest.mark.parametrize("environment", ["staging", "production"])
+def test_a_deployed_business_held_by_its_file_only_exits_1_until_the_database_holds_it(
+    tmp_path: Path, environment: str
+) -> None:
+    # Ledger N10, Q-N10-3 (a), a deliberate change from PR 11 (which exited 0 here): the file's
+    # hold does not bind an older image's purge, so the alert fires until the owner opens the
+    # database hold. Still held: nothing is sent.
+    code, out, err, _ = run(
+        tmp_path, retention_config_dir=file_held_folder(tmp_path), environment=environment
+    )
+
+    assert (code, err) == (1, "")
+    assert (
+        "paws-and-co: held by the retention file only: not rollback-safe; run owner m11-hold"
+        " open --business paws-and-co: nothing sent"
+    ) in out.splitlines()
+    assert "sunrise-clinic: expired rows deleted: " in out  # the other business still purged
+
+
+@pytest.mark.parametrize(
+    ("hold", "line"),
+    [
+        (Hold(3, file=False), "held, an M11 window is open (database hold, 3 days): nothing sent"),
+        (Hold(1, file=False), "held, an M11 window is open (database hold, 1 day): nothing sent"),
+        (
+            Hold(0, file=True),
+            "held, an M11 window is open (database hold, 0 days, and retention file): nothing sent",
+        ),
+        (
+            Hold(30, file=False),
+            "held, an M11 window is open (database hold, 30 days): nothing sent",
+        ),
+        (
+            Hold(31, file=True),
+            "held, an M11 window is open (database hold, 31 days, and retention file): nothing"
+            " sent; open longer than 30 days: review it (runbook 8.3)",
+        ),
+    ],
+    ids=["database", "one-day", "both", "at-30", "past-30"],
+)
+@pytest.mark.parametrize("environment", ["local", "staging", "production"])
+def test_a_database_hold_names_its_source_and_age_and_exits_0(
+    tmp_path: Path, hold: Hold, line: str, environment: str
+) -> None:
+    results = (
+        BusinessResult("paws-and-co", Outcome.HELD, hold=hold),
+        BusinessResult("sunrise-clinic", Outcome.PURGED, dict.fromkeys(COUNTED_TABLES, 0)),
+    )
+
+    code, out, _, _ = run(tmp_path, recorded=Recorded(results), environment=environment)
+
+    assert code == 0  # Q-N10-5 (a): no cap; the age is reported, never a failure
+    assert f"paws-and-co: {line}" in out.splitlines()
+
+
+def test_a_held_result_without_its_source_fails_closed_when_deployed(tmp_path: Path) -> None:
+    held = (BusinessResult("paws-and-co", Outcome.HELD),)
+
+    deployed, out, _, _ = run(tmp_path / "deployed", recorded=Recorded(held))
+    local, local_out, _, _ = run(tmp_path / "local", recorded=Recorded(held), environment="local")
+
+    assert (deployed, local) == (1, 0)
+    assert "held by the retention file only" in out
+    assert "(retention file): nothing sent" in local_out
+
+
+def test_a_dry_run_reports_a_hold_the_same_way(tmp_path: Path) -> None:
+    results = (BusinessResult("paws-and-co", Outcome.HELD, hold=Hold(2, file=False)),)
+
+    code, out, _, _ = run(tmp_path, ("purge", "--dry-run"), recorded=Recorded(results))
+
+    assert code == 0
+    assert "paws-and-co: held, an M11 window is open (database hold, 2 days): nothing sent" in out
+    assert out.splitlines()[-1] == "dry run: rolled back, nothing changed"
 
 
 def test_a_failed_business_is_reported_with_its_class_and_exits_1(tmp_path: Path) -> None:

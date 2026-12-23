@@ -27,13 +27,22 @@ connection as `business register` but the manifest (the registry decides: an unr
 business is a refused row, nothing written). Exit codes: 0 set or already set · 1 refused or
 failed · 2 invalid arguments. `tool_writes` acts on the next confirm; `paid_calls` within the
 API's `paid_calls_cache_seconds`.
+
+**`m11-hold open|close|status --business <id>`** (ledger N10, Q-N10-4 (a); `owner.m11hold`,
+migration 0020): one business's database M11 hold, on every environment, as the owner. `open` and
+`close` write one `owner_audit` row each (`m11-hold-open`, `m11-hold-close`) and need the actor as
+the switches do; `status` is read-only, writes no row and needs no actor. **`close` is refused
+before any connection** while HEAD's `data/retention/businesses/<id>.json` says
+`m11_window_open: true`, or cannot be read (file first, database second). Exit codes: 0 set,
+already set or read · 1 refused or failed (an unregistered business included) · 2 invalid
+arguments.
 """
 
 import argparse
 import asyncio
 import sys
 from collections.abc import Callable, Sequence
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Final, TextIO
 
 from pydantic import ValidationError
@@ -44,12 +53,14 @@ from vectapilot_api.config import OWNER_COMMAND_ENVIRONMENTS, Environment, Migra
 from vectapilot_api.db import (
     DeploymentMismatch,
     InvalidBusinessId,
+    business_transaction,
     create_command_engine,
     parse_business_id,
 )
 from vectapilot_api.evalset.corpus import CorpusError
 from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.guards.switches import SwitchName, SwitchValue
+from vectapilot_api.llm_cli import GitError, read_git, read_head_file
 from vectapilot_api.owner.audit import (
     ACTOR_INVALID,
     ACTOR_REQUIRED,
@@ -64,7 +75,17 @@ from vectapilot_api.owner.audit import (
 )
 from vectapilot_api.owner.business import RegisterRefused, register_business
 from vectapilot_api.owner.corpus import find_corpus_dir, read_manifest
+from vectapilot_api.owner.m11hold import COMMANDS as HOLD_COMMANDS
+from vectapilot_api.owner.m11hold import (
+    HoldAction,
+    close_refusal,
+    file_at_head,
+    head_file_path,
+    read_status,
+    set_hold,
+)
 from vectapilot_api.owner.switches import COMMANDS, SwitchRefused, SwitchSet, set_switch
+from vectapilot_api.retention.hold import REVIEW_AFTER_DAYS, DatabaseHold, day_count
 
 ENVIRONMENT_REFUSED: Final = "set VECTAPILOT_ENVIRONMENT to local, test, ci, staging or production"
 
@@ -182,6 +203,82 @@ def run_switch(
     )
 
 
+HOLD_GROUP: Final = "m11-hold"
+HOLD_ACTIONS: Final[tuple[HoldAction, ...]] = ("open", "close")
+HOLD_TAKES_EFFECT: Final[dict[HoldAction, str]] = {
+    "open": (
+        "The scheduled purge holds this business from its next run, whatever image runs it"
+        " (migration 0020); open the retention file's window in a PR too."
+    ),
+    "close": "The scheduled purge purges this business's expired rows from its next run.",
+}
+"""One fixed sentence after a success line: when the change acts."""
+
+
+async def hold_with_owner(
+    url: str, business_id: BusinessId, environment: Environment, *, actor: str, action: HoldAction
+) -> SwitchSet:
+    """`set_hold` in one owner transaction of its business, audited (an unregistered business is
+    a refused row), on an engine that checks the URL's transport and the database's marker."""
+    engine = create_command_engine(url, environment=environment)
+
+    async def body(connection: AsyncConnection) -> Done[SwitchSet] | Refused[SwitchSet]:
+        outcome = await set_hold(connection, business_id, action)
+        if outcome is SwitchSet.UNREGISTERED:
+            return Refused(outcome)
+        return Done(outcome)
+
+    try:
+        return await audited(
+            transactions(engine),
+            business_id=business_id,
+            command=HOLD_COMMANDS[action],
+            actor=actor,
+            body=body,
+            refusals=(SwitchRefused,),  # its own guard: audited as refused
+        )
+    finally:
+        await engine.dispose()
+
+
+async def status_with_owner(
+    url: str, business_id: BusinessId, environment: Environment
+) -> DatabaseHold | None:
+    """`read_status` in one owner snapshot of its business (read-only, never audited)."""
+    engine = create_command_engine(url, environment=environment)
+    try:
+        async with business_transaction(engine, business_id, snapshot=True) as connection:
+            return await read_status(connection, business_id)
+    finally:
+        await engine.dispose()
+
+
+HoldRun = Callable[[str, BusinessId, Environment, str, HoldAction], SwitchSet]
+"""(the owner's URL, the business, the environment, the actor, open or close) -> what happened."""
+Status = Callable[[str, BusinessId, Environment], DatabaseHold | None]
+"""(the owner's URL, the business, the environment) -> the hold, or None (not registered)."""
+
+
+def run_hold(
+    url: str, business_id: BusinessId, environment: Environment, actor: str, action: HoldAction
+) -> SwitchSet:
+    return asyncio.run(hold_with_owner(url, business_id, environment, actor=actor, action=action))
+
+
+def run_status(url: str, business_id: BusinessId, environment: Environment) -> DatabaseHold | None:
+    return asyncio.run(status_with_owner(url, business_id, environment))
+
+
+def head_retention_file(business_id: str) -> bytes | None:
+    """HEAD's retention file for `business_id`, byte for byte, or None (no repository, no git, or
+    no such file at HEAD)."""
+    try:
+        root = read_git().root
+    except (GitError, OSError):
+        return None
+    return read_head_file(root, PurePosixPath(head_file_path(business_id)))
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="python -m vectapilot_api.owner",
@@ -201,6 +298,15 @@ def build_parser() -> argparse.ArgumentParser:
         for action in SWITCH_ACTIONS:
             chosen = values.add_parser(action, help=f"{action} {name} for one business")
             chosen.add_argument("--business", required=True, help="the business id")
+    hold = groups.add_parser(HOLD_GROUP, help="one business's database M11 hold (migration 0020)")
+    hold_actions = hold.add_subparsers(dest="action", required=True)
+    for action, words in (
+        ("open", "open one business's hold (audited)"),
+        ("close", "close it, once HEAD's retention file says the window is shut (audited)"),
+        ("status", "show the hold and HEAD's retention file (read-only, not audited)"),
+    ):
+        chosen = hold_actions.add_parser(action, help=words)
+        chosen.add_argument("--business", required=True, help="the business id")
     return parser
 
 
@@ -211,6 +317,9 @@ def main(
     url: Callable[[], str | None] = owner_url,
     register: Register = run_register,
     switch: Switch = run_switch,
+    hold: HoldRun = run_hold,
+    status: Status = run_status,
+    head_file: Callable[[str], bytes | None] = head_retention_file,
     cwd: Callable[[], Path] = Path.cwd,
     out: TextIO | None = None,
     err: TextIO | None = None,
@@ -240,9 +349,31 @@ def main(
         business_id = parse_business_id(arguments.business)
     except InvalidBusinessId:
         return refuse("--business is not a valid business id")
+    if arguments.group == HOLD_GROUP and arguments.action == "status":
+        return _status_main(
+            business_id,
+            environment,
+            url=url,
+            status=status,
+            head_file=head_file,
+            out=stdout,
+            err=stderr,
+        )
     actor = cli_settings.actor()
     if actor is None:
         return refuse(ACTOR_REQUIRED)
+    if arguments.group == HOLD_GROUP:
+        return _hold_main(
+            arguments.action,
+            business_id,
+            environment,
+            actor,
+            url=url,
+            hold=hold,
+            head_file=head_file,
+            out=stdout,
+            err=stderr,
+        )
     if arguments.group in SWITCH_GROUPS:
         return _switch_main(
             arguments,
@@ -341,4 +472,119 @@ def _switch_main(
             file=out,
         )
     print(SWITCH_TAKES_EFFECT[name], file=out)
+    return 0
+
+
+def _hold_main(
+    action: HoldAction,
+    business_id: BusinessId,
+    environment: Environment,
+    actor: str,
+    *,
+    url: Callable[[], str | None],
+    hold: HoldRun,
+    head_file: Callable[[str], bytes | None],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """`m11-hold open|close` after the shared refusals (module docstring)."""
+    label = f"{HOLD_GROUP} {action}"
+    if action == "close" and (problem := close_refusal(business_id, head_file(business_id))):
+        print(f"{label} refused: {problem}", file=err)
+        return 1
+    owner = url()
+    if owner is None:
+        print(
+            f"{label} refused: VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set",
+            file=err,
+        )
+        return 1
+    try:
+        outcome = hold(owner, business_id, environment, actor, action)
+    except (DeploymentMismatch, SwitchRefused) as refusal:
+        print(f"{label} refused: {refusal}", file=err)
+        return 1
+    except AuditUnwritten as unwritten:
+        print(f"{label} failed, nothing changed: {unwritten}", file=err)
+        return 1
+    except (SQLAlchemyError, OSError) as error:  # audited as failed before it reached here
+        print(f"{label} failed, nothing changed: {error_name(error)}", file=err)
+        return 1
+    if outcome is SwitchSet.UNREGISTERED:
+        print(
+            f"{label} refused: {business_id} is not registered (run `business register` first;"
+            " owner_audit row written)",
+            file=err,
+        )
+        return 1
+    state = "open" if action == "open" else "closed"
+    if outcome is SwitchSet.CHANGED:
+        print(
+            f"{label}: {business_id}: the M11 hold is now {state} (owner_audit row written)",
+            file=out,
+        )
+    else:
+        print(
+            f"{label}: {business_id}: the M11 hold was already {state}, nothing changed"
+            " (owner_audit row written)",
+            file=out,
+        )
+    print(HOLD_TAKES_EFFECT[action], file=out)
+    return 0
+
+
+def _status_main(
+    business_id: BusinessId,
+    environment: Environment,
+    *,
+    url: Callable[[], str | None],
+    status: Status,
+    head_file: Callable[[str], bytes | None],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """`m11-hold status`: the database hold and HEAD's file, read-only, never audited."""
+    label = f"{HOLD_GROUP} status"
+    owner = url()
+    if owner is None:
+        print(
+            f"{label} refused: VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set",
+            file=err,
+        )
+        return 1
+    try:
+        found = status(owner, business_id, environment)
+    except (DeploymentMismatch, SwitchRefused) as refusal:
+        print(f"{label} refused: {refusal}", file=err)
+        return 1
+    except (SQLAlchemyError, OSError) as error:
+        print(f"{label} failed: {error_name(error)}", file=err)
+        return 1
+    if found is None:
+        print(f"{label} refused: {business_id} is not registered", file=err)
+        return 1
+    if found.open:
+        since = found.since.date().isoformat() if found.since is not None else "unknown"
+        days = found.days()
+        review = (
+            f"; open longer than {REVIEW_AFTER_DAYS} days: review it (runbook 8.3)"
+            if days > REVIEW_AFTER_DAYS
+            else ""
+        )
+        database = f"open since {since} ({day_count(days)}){review}"
+    else:
+        database = "closed"
+    file = file_at_head(business_id, head_file(business_id))
+    if file.problem is not None:
+        on_file = f"unreadable ({file.problem})"
+    else:
+        on_file = f"m11_window_open {'true' if file.window_open else 'false'}"
+    print(f"{label}: {business_id}: database hold {database}", file=out)
+    print(f"{label}: {business_id}: retention file at HEAD: {on_file}", file=out)
+    if file.window_open and not found.open:
+        print(
+            f"{label}: {business_id}: held by the retention file only: not rollback-safe; run"
+            f" owner m11-hold open --business {business_id}",
+            file=out,
+        )
     return 0

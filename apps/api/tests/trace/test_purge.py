@@ -327,8 +327,14 @@ async def test_a_dry_run_rolls_back_and_a_purge_commits(monkeypatch: pytest.Monk
     async def purged(connection: Any, business_id: str) -> Mapping[str, int]:
         return {"trace_spans": 3}
 
+    asked: list[str] = []
+
+    async def not_held(connection: Any, business_id: str) -> None:
+        asked.append(business_id)  # ledger N10: the database hold, read first
+
     monkeypatch.setattr(cli, "business_transaction", Transaction)
     monkeypatch.setattr(cli, "purge_expired_rows", purged)
+    monkeypatch.setattr(cli, "refuse_open_hold", not_held)
 
     engines: list[str] = []
     real_engine = create_command_engine
@@ -344,6 +350,7 @@ async def test_a_dry_run_rolls_back_and_a_purge_commits(monkeypatch: pytest.Monk
         assert counts == {"trace_spans": 3}
     assert engines == ["local", "local"]  # M10 PR 5: the marker, for the command's environment
     assert seen == [(BUSINESS, False), (BUSINESS, True)]
+    assert asked == [BUSINESS, BUSINESS]
 
 
 def test_run_purge_runs_the_purge_to_completion(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -45,6 +45,7 @@ from vectapilot_api.deploy.checks import (
     AppSession,
     DatabaseFacts,
     Finding,
+    HoldCount,
     LocaleFacts,
     Mode,
     ModelCount,
@@ -55,6 +56,7 @@ from vectapilot_api.deploy.checks import (
     app_revision_finding,
     app_role_finding,
     locale_findings,
+    m11_hold_finding,
     marker_finding,
     model_findings,
     owner_findings,
@@ -132,6 +134,16 @@ MODEL_COUNTS: Final = text(
 )
 """Both counts in one statement (ananya S1), so they come from one snapshot."""
 _PROBE: Final = text(PROBE_SQL)
+HOLD_COLUMNS: Final = text(
+    "SELECT count(*) = 2 FROM pg_catalog.pg_attribute"
+    " WHERE attrelid = to_regclass('business_switches')"
+    " AND attname IN ('m11_hold', 'm11_hold_since') AND attnum > 0 AND NOT attisdropped"
+)
+"""Whether migration 0020's two columns exist (a database being deployed may be older)."""
+OPEN_HOLD: Final = text(
+    "SELECT count(*) FROM business_switches WHERE business_id = :business_id AND m11_hold = 'open'"
+)
+"""One business's open hold (0 or 1), in its own snapshot: a count, never which (ledger N10)."""
 
 
 class PreflightError(RuntimeError):
@@ -283,6 +295,16 @@ async def count_models(
     return counts
 
 
+async def count_open_holds(engine: AsyncEngine, businesses: tuple[str, ...]) -> HoldCount:
+    """Per business, in its own read-only snapshot (FORCE RLS binds the owner): whether its
+    database M11 hold is open. Summed: a count, never which."""
+    opened = 0
+    for business_id in businesses:
+        async with business_transaction(engine, business_id, snapshot=True) as connection:
+            opened += int(await connection.scalar(OPEN_HOLD, {"business_id": business_id}) or 0)
+    return HoldCount(open=opened, of=len(businesses))
+
+
 LOGIN_REFUSED_CLASS: Final = "28"
 """SQLSTATE class 28, invalid authorization: no such role, no LOGIN, or a wrong password."""
 
@@ -323,12 +345,16 @@ async def _gather(owner_url: str, app_url: str, target: Target) -> list[Finding]
             app_role = await read_app_role(connection)
             relations = await read_relations(connection)
             database = await read_database(connection)
+            hold_columns = not database.fresh and bool(await connection.scalar(HOLD_COLUMNS))
         app = await app_session(app_url)
         counts: Mapping[str, ModelCount] | None = None
+        holds: HoldCount | None = None
         if target.corpus_dir is not None:
             businesses = manifest_businesses(target.corpus_dir)
             fresh = database.fresh
             counts = {} if fresh else await count_models(engine, businesses, target.model)
+            if hold_columns:
+                holds = await count_open_holds(engine, businesses)
     finally:
         await engine.dispose()
 
@@ -347,5 +373,6 @@ async def _gather(owner_url: str, app_url: str, target: Target) -> list[Finding]
         *model_findings(
             counts, target.environment, model=target.model, fresh=fresh, after_migrate=after
         ),
+        m11_hold_finding(holds, columns=hold_columns, fresh=fresh),
     ]
     return findings
