@@ -28,6 +28,21 @@ business is a refused row, nothing written). Exit codes: 0 set or already set ·
 failed · 2 invalid arguments. `tool_writes` acts on the next confirm; `paid_calls` within the
 API's `paid_calls_cache_seconds`.
 
+**`paid-calls|tool-writes disable --all-configured [--corpus-dir DIR]`** (ledger E5, the global
+stop; `owner.stop`): the same switch set to `disabled` for every business of the corpus manifests
+(`--corpus-dir`, else `VECTAPILOT_CORPUS_DIR`, else the nearest `data/sample`), one audited owner
+transaction per business, one engine for the loop. Exactly one of `--business` and
+`--all-configured` (exit 2 otherwise); `--corpus-dir` only with `--all-configured`; `enable
+--all-configured` is refused (exit 2): resume one business at a time from the resume block the
+stop prints (Q-E5-3 (a)). **Refused** before any connection (exit 1): the environment, the actor,
+no owner URL, no corpus folder, a manifest that cannot be read, no business. It prints how many
+businesses it read and from which folder (relative to its checkout), each business's line as it
+finishes, the stop's "when it acts" sentence, the server's time, the resume block and the
+verdict last. Each connection and statement is bounded (`owner.stop`). Exit codes: 0 every
+configured business stopped (already disabled and not registered included) and at least one
+registered · 1 refused, any business not stopped (`INCOMPLETE`), or none registered (`NOTHING
+STOPPED`: the wrong folder or database) · 2 invalid arguments.
+
 **`m11-hold open|close|status --business <id>`** (ledger N10, Q-N10-4 (a); `owner.m11hold`,
 migration 0020): one business's database M11 hold, on every environment, as the owner. `open` and
 `close` write one `owner_audit` row each (`m11-hold-open`, `m11-hold-close`) and need the actor as
@@ -49,7 +64,12 @@ from pydantic import ValidationError
 from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.ext.asyncio import AsyncConnection
 
-from vectapilot_api.config import OWNER_COMMAND_ENVIRONMENTS, Environment, MigrationSettings
+from vectapilot_api.config import (
+    DEPLOYED_ENVIRONMENTS,
+    OWNER_COMMAND_ENVIRONMENTS,
+    Environment,
+    MigrationSettings,
+)
 from vectapilot_api.db import (
     DeploymentMismatch,
     InvalidBusinessId,
@@ -57,6 +77,7 @@ from vectapilot_api.db import (
     create_command_engine,
     parse_business_id,
 )
+from vectapilot_api.deploy.preflight import manifest_businesses
 from vectapilot_api.evalset.corpus import CorpusError
 from vectapilot_api.gateway.types import BusinessId
 from vectapilot_api.guards.switches import SwitchName, SwitchValue
@@ -84,10 +105,27 @@ from vectapilot_api.owner.m11hold import (
     read_status,
     set_hold,
 )
+from vectapilot_api.owner.stop import (
+    LAST_RUNG,
+    BusinessStop,
+    GlobalStop,
+    business_line,
+    run_global_stop,
+    summary,
+)
 from vectapilot_api.owner.switches import COMMANDS, SwitchRefused, SwitchSet, set_switch
 from vectapilot_api.retention.hold import REVIEW_AFTER_DAYS, DatabaseHold, day_count
 
 ENVIRONMENT_REFUSED: Final = "set VECTAPILOT_ENVIRONMENT to local, test, ci, staging or production"
+OWNER_URL_REQUIRED: Final = "VECTAPILOT_MIGRATION_DATABASE_URL (the owner's URL) is not set"
+NO_CORPUS: Final = "no --corpus-dir, no VECTAPILOT_CORPUS_DIR and no data/sample found"
+NO_BUSINESS: Final = "the corpus folder configures no business (no manifest.json): nothing to stop"
+ENABLE_ALL_REFUSED: Final = (
+    "enable takes --business only: resume one business at a time from the stop's resume block"
+    " (ledger E5, runbook 7)"
+)
+CORPUS_DIR_ALONE: Final = "--corpus-dir is only for --all-configured"
+"""Fixed texts: settings and rules, never a value."""
 
 
 class OwnerCliSettings(OwnerActorSettings):
@@ -151,6 +189,16 @@ SWITCH_TAKES_EFFECT: Final[dict[SwitchName, str]] = {
 """One fixed sentence per switch, after a success line (zara's PR 10 review, N4): when the change
 acts. The 5 s is `tools.spec.WRITE_TIMEOUT_S`, the confirm transaction's budget (written out, not
 imported: this CLI loads no tool code; a test pins the two together)."""
+STOP_TAKES_EFFECT: Final[dict[SwitchName, str]] = {
+    "paid_calls": (
+        "Paid calls may still start until paid_calls_cache_seconds + widget_turn_bound_seconds"
+        " after the time below (about 90 s with the defaults; arithmetic, not measured); calls"
+        " already sent are billed."
+    ),
+    "tool_writes": SWITCH_TAKES_EFFECT["tool_writes"],
+}
+"""The global stop's sentence (zara's S5): the switch's cache and a turn already running, both
+after the stop's commit. The single-business commands keep `SWITCH_TAKES_EFFECT`."""
 
 
 async def switch_with_owner(
@@ -297,7 +345,21 @@ def build_parser() -> argparse.ArgumentParser:
         values = switch.add_subparsers(dest="action", required=True)
         for action in SWITCH_ACTIONS:
             chosen = values.add_parser(action, help=f"{action} {name} for one business")
-            chosen.add_argument("--business", required=True, help="the business id")
+            target = chosen.add_mutually_exclusive_group(required=True)
+            target.add_argument("--business", help="the business id")
+            target.add_argument(
+                "--all-configured",
+                action="store_true",
+                help=(
+                    "the global stop: every business of the corpus manifests (ledger E5)"
+                    if action == "disable"
+                    else "refused: resume one business at a time (ledger E5)"
+                ),
+            )
+            if action == "disable":
+                chosen.add_argument(
+                    "--corpus-dir", type=Path, help="with --all-configured: the corpus folder"
+                )
     hold = groups.add_parser(HOLD_GROUP, help="one business's database M11 hold (migration 0020)")
     hold_actions = hold.add_subparsers(dest="action", required=True)
     for action, words in (
@@ -317,6 +379,7 @@ def main(
     url: Callable[[], str | None] = owner_url,
     register: Register = run_register,
     switch: Switch = run_switch,
+    stop: GlobalStop = run_global_stop,
     hold: HoldRun = run_hold,
     status: Status = run_status,
     head_file: Callable[[str], bytes | None] = head_retention_file,
@@ -326,7 +389,17 @@ def main(
 ) -> int:
     stdout = out or sys.stdout
     stderr = err or sys.stderr
-    arguments = build_parser().parse_args(argv)
+    parser = build_parser()
+    arguments = parser.parse_args(argv)
+    all_configured = bool(getattr(arguments, "all_configured", False))
+    if all_configured and arguments.action != "disable":
+        parser.error(ENABLE_ALL_REFUSED)  # exits 2
+    if (
+        arguments.group in SWITCH_GROUPS
+        and not all_configured
+        and getattr(arguments, "corpus_dir", None) is not None
+    ):
+        parser.error(CORPUS_DIR_ALONE)  # exits 2
     label = f"{arguments.group} {arguments.action}"
 
     def refuse(message: str) -> int:
@@ -345,6 +418,21 @@ def main(
     environment = cli_settings.environment
     if environment not in OWNER_COMMAND_ENVIRONMENTS:  # pragma: no cover (Environment's values)
         return refuse(ENVIRONMENT_REFUSED)
+    if all_configured:
+        stop_actor = cli_settings.actor()
+        if stop_actor is None:
+            return refuse(ACTOR_REQUIRED)
+        return _stop_main(
+            arguments,
+            environment,
+            stop_actor,
+            corpus_dir=cli_settings.corpus_dir,
+            url=url,
+            stop=stop,
+            cwd=cwd,
+            out=stdout,
+            err=stderr,
+        )
     try:
         business_id = parse_business_id(arguments.business)
     except InvalidBusinessId:
@@ -387,7 +475,7 @@ def main(
         )
     corpus = arguments.corpus_dir or cli_settings.corpus_dir or find_corpus_dir(cwd())
     if corpus is None:
-        return refuse("no --corpus-dir, no VECTAPILOT_CORPUS_DIR and no data/sample found")
+        return refuse(NO_CORPUS)
     try:
         read_manifest(corpus, business_id)
     except CorpusError as error:
@@ -473,6 +561,88 @@ def _switch_main(
         )
     print(SWITCH_TAKES_EFFECT[name], file=out)
     return 0
+
+
+def _stop_main(
+    arguments: argparse.Namespace,
+    environment: Environment,
+    actor: str,
+    *,
+    corpus_dir: Path | None,
+    url: Callable[[], str | None],
+    stop: GlobalStop,
+    cwd: Callable[[], Path],
+    out: TextIO,
+    err: TextIO,
+) -> int:
+    """`paid-calls|tool-writes disable --all-configured`, the global stop (module docstring,
+    `owner.stop`), after the environment's and the actor's refusals."""
+    label = f"{arguments.group} disable"
+    name = SWITCH_GROUPS[arguments.group]
+
+    def refuse(message: str) -> int:
+        print(f"{label} refused: {message}", file=err)
+        return 1
+
+    owner = url()
+    if owner is None:
+        return refuse(OWNER_URL_REQUIRED)
+    corpus = arguments.corpus_dir or corpus_dir or find_corpus_dir(cwd())
+    if corpus is None:
+        return refuse(NO_CORPUS)
+    try:
+        businesses = manifest_businesses(corpus)
+    except CorpusError as error:  # names the file and the rule, never a value
+        return refuse(str(error))
+    except (ValueError, OSError) as error:  # an id that is not valid, bytes that are not UTF-8
+        return refuse(f"the corpus folder cannot be read ({type(error).__name__})")
+    if not businesses:
+        return refuse(NO_BUSINESS)
+    print(
+        f"{label} --all-configured: {len(businesses)} configured businesses, from the manifests"
+        f" in {corpus_label(corpus)}",
+        file=out,
+        flush=True,  # shown before the first connection
+    )
+
+    def show(result: BusinessStop) -> None:  # each line as its business finishes (zara's S2)
+        print(business_line(result, group=arguments.group), file=out, flush=True)
+
+    try:
+        run = stop(owner, businesses, environment, actor, name, show)
+    except DeploymentMismatch as mismatch:  # the URL's transport, before any connection
+        return refuse(
+            f"{mismatch}; nothing was stopped: fix what the refusal names, then re-run; else"
+            f" {LAST_RUNG[name]}"
+        )
+    except Exception as error:  # outside the loop's own handling: its type only, never a traceback
+        print(
+            f"{label} failed: {error_name(error)}; what was stopped is not known: re-run it",
+            file=err,
+        )
+        return 1
+    for line in summary(
+        run,
+        group=arguments.group,
+        name=name,
+        takes_effect=STOP_TAKES_EFFECT[name],
+        deployed=environment in DEPLOYED_ENVIRONMENTS,
+    ):
+        print(line, file=out)
+    return 0 if run.complete() else 1
+
+
+def corpus_label(corpus: Path) -> str:
+    """The corpus folder as the stop prints it (zara's N1): relative to the root of the git
+    checkout that holds it, with that checkout's folder name (the stop may read a second checkout,
+    at the deployed SHA: Q-S1 (a)), and never an absolute path, which would name the home
+    folder."""
+    folder = corpus.resolve()
+    for root in (folder, *folder.parents):
+        if (root / ".git").exists():  # a folder in a clone, a file in a worktree
+            relative = folder.relative_to(root).as_posix()
+            return f"{relative} (checkout folder {root.name})"
+    return f"{folder.name} (not in a git checkout)"
 
 
 def _hold_main(

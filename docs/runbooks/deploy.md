@@ -455,7 +455,8 @@ failed · 2 invalid arguments. A refusal names settings, never values (R7).
 | Command | local, test, ci | staging | production | Role |
 |---|---|---|---|---|
 | `owner business register` | yes | yes | yes | owner |
-| `owner paid-calls\|tool-writes enable\|disable` | yes | yes | yes | owner |
+| `owner paid-calls\|tool-writes enable\|disable --business <id>` | yes | yes | yes | owner |
+| `owner paid-calls\|tool-writes disable --all-configured` (the global stop: every business of the corpus manifests, a row each; exit 0 every business stopped and at least one registered · 1 refused, any not stopped (`INCOMPLETE`) or none registered (`NOTHING STOPPED`) · 2 invalid arguments, `enable --all-configured` included) | yes | yes | yes | owner (section 7) |
 | `owner m11-hold open\|close` (`close` refused, before any connection and with no `owner_audit` row, while HEAD's retention file says open or is missing); `status` (read-only, no row, no actor needed) | yes | yes | yes | owner (section 8.3) |
 | `staff add`, `staff disable` | yes | yes | yes | owner |
 | `staff issue-link` | yes | refused until PR 14 commits the staff origin | refused (no template yet) | owner |
@@ -520,10 +521,107 @@ Notes:
 > real origin), which unlocks `staff issue-link` on staging, and `deploy/env/production.env`
 > exists.
 
-## 7. The spend switches
+## 7. The spend switches and the global stop
 
-Four switches, from the smallest to the largest. All are built and **off** in M10 (D17 (a)).
-Nothing in M10 makes a paid call, so in M10 they act on nothing. They matter from M11.
+Three switches: `paid_calls` per business (7.1), set for every business at once by the global
+stop below; `tool_writes` per business (7.2); and key deactivation (7.4).
+`api_allow_paid_llm` is a boot-time setting, not a switch (7.3; ledger E5, Q-E5-7 (a), shesha
+2026-12-23). All are built and **off** in M10 (D17 (a)). Nothing in M10 makes a paid call, so in
+M10 they act on nothing. They matter from M11.
+
+**The stop ladder**, in this order: the global stop below, then 7.4 (the keys, from the
+providers' consoles), then the platform.
+
+### Stop everything: the global stop (ledger E5)
+
+Run it from section 3's terminal, in `apps/api/`, from a clean, up-to-date checkout of `main`:
+`git status --short data/sample` must print nothing (zara's S4). Its coverage is the manifests it
+is run with; the switch rows it writes hold across deploys and rollbacks (every image since
+PR 10 reads them). So (Q-S1 (a), shesha 2026-12-23):
+
+- Run both commands from `main`.
+- When the deployed SHA differs from `main`, and **always during or after a rollback**, run both
+  again with `--corpus-dir <checkout at the deployed SHA>/data/sample` (for example a worktree:
+  `git worktree add <folder> <deployed SHA>`). The businesses stopped are the union of the two
+  runs' lists. Keep all four printouts.
+- **Known gap** (as 10.5's): a business registered in the database but named by neither
+  checkout's manifests is not stopped, and no owner command can list it (FORCE RLS hides
+  `businesses` from the owner). If you suspect one, go to 7.4.
+
+```sh
+uv run python -m vectapilot_api.owner paid-calls disable --all-configured [--corpus-dir DIR]
+uv run python -m vectapilot_api.owner tool-writes disable --all-configured [--corpus-dir DIR]
+```
+
+1. **What each does.** It sets its switch to `disabled` for every business of the corpus
+   manifests (`--corpus-dir`, else `VECTAPILOT_CORPUS_DIR`, else the nearest `data/sample`), never
+   from the `businesses` table. It works one business at a time: one owner transaction and one
+   `owner_audit` row each, the single command's `paid-calls-disable` or `tool-writes-disable`. A
+   business that fails is reported, and the next one still runs. There is no prompt, because it
+   acts in the safe direction. It needs what every owner command needs (section 3: the
+   environment, the actor, the owner URL) and refuses before any connection without them, or
+   without a readable corpus folder. **Bounded** [proposals, Q-S2 (a)]: each connection attempt
+   within 5 s and each statement within 10 s on the client, and each business's transaction sets
+   `lock_timeout` 2 s and `statement_timeout` 5 s, so a database out of reach or a locked row
+   fails that business in seconds and the loop goes on.
+2. **What it prints.** First, how many businesses it read and from which folder (relative to its
+   checkout, with the checkout's folder name). Then each business's line **as it finishes**:
+   `now disabled`, `already disabled, nothing changed`, `not registered: it cannot serve, nothing
+   to stop`, `failed: <type> (a re-run shows its state)`, or `not attempted` (after a refusal for
+   the wrong database). Then when the change acts, the database's time after the last commit,
+   the **resume block**, and the verdict as the last line. **If nothing appears after the first
+   line for 30 s, start 7.4 in parallel** and let the command finish.
+3. **Keep every printout** outside the repository (they hold business ids only). A resume block
+   lists exactly what *that run* changed.
+4. **Read the last line.**
+   - `global stop: <switch> disabled for every configured business (…)` (exit 0): every
+     configured business is stopped. A business that is not registered cannot serve, so it
+     counts as stopped; on staging and production the line names it.
+   - `global stop: INCOMPLETE: …` (exit 1) says how many are not: re-run the command (it is
+     idempotent); if paid calls are still not stopped, go to 7.4 now.
+   - `global stop: NOTHING STOPPED: …` (exit 1, zara's B1, Q-B1 (a)): no configured business is
+     registered in that database, so the folder (a fixture folder?) or the database is the
+     wrong one. Check both and re-run; else 7.4.
+   - A refusal (exit 1, `… refused: …`): fix what the refusal names (the environment, the actor,
+     the owner URL, the corpus folder), then re-run; else 7.4. It wrote nothing, unless a `now
+     disabled` line is above it.
+   - **An unreadable manifest** refuses the whole stop before any connection (S4 (a)): run
+     `paid-calls disable --business <folder>` and `tool-writes disable --business <folder>` for
+     each folder of the corpus, then 7.4.
+5. **Tell staff:** while paid calls are off, every message of a health business lands in the
+   urgent queue (the 2026-12-16 rule, 7.1). 7.5's grouping keeps a real emergency findable.
+6. **How fast it acts** (arithmetic, not measured; the CLI prints the same sentence): each API
+   process may use a cached `enabled` for up to `paid_calls_cache_seconds` after the stop's
+   commit, and a turn that read `enabled` may go on making paid calls until its
+   `widget_turn_bound_seconds` is up. With the defaults (30 s [proposal] and 60 s; the deployed
+   template sets neither, zara's N6) a paid call can **start** up to about 90 s after the printed
+   database time, and every call already sent is billed. A red-flag message never reads the
+   switch. A confirm that read `enabled` may still commit within 5 s (7.2). The drill measures the
+   cache's part (16.1, 16.2).
+7. **While stopped, do not run `owner business register`** (Q-E5-4 (a)): a newly registered
+   business has no switch row, so it starts enabled. If one must be registered, run both stop
+   commands again right after, from a checkout that holds its manifest. **Do not run `kb
+   ingest|reindex` while stopped** either (zara's N7): they make paid calls with shesha's own key,
+   outside the switch.
+8. **Resume one business at a time** (Q-E5-3 (a)), from the **first** run's printout: one
+   `paid-calls enable --business <id>` (and one `tool-writes enable --business <id>`) for each
+   business you mean to resume. There is no `enable --all-configured` (it is refused, exit 2).
+   A business the first printout lists as already disabled stays off, whatever a later run says
+   (zara's S3): a re-run reports the first run's businesses as `already disabled` too. If a
+   printout is lost, a business's last `ok` `paid-calls-*` or `tool-writes-*` row in
+   `owner_audit` before the stop gives that switch's state before it (no row: enabled). No owner
+   command prints those rows: reading them needs `psql` as the owner, which needs a yes first.
+   **If unsure, leave it off.**
+9. **Resume `tool_writes` last, and no sooner than the printed database time + 90 s +
+   `action_lifetime_seconds`** (900 s by default: about 17 minutes in all; zara's S6): an action
+   proposed by a turn still running after the stop stays confirmable that long. It matters once
+   tools reach production (D34).
+
+**What it does not stop** (as 7.1): extraction (the fake provider on deployed stacks),
+`kb ingest|reindex` (shesha's own key and cap) and any later paid path that skips the budget
+(16.2, N11). **What keeps working:** sessions, hand-offs with each business's guidance, the
+red-flag screen, "talk to a person", the staff dashboard, `/healthz`, `/readyz` and the scheduled
+purge. A restore to a point before the stop brings the old values back (10.4, step 2).
 
 ### 7.1 Per business: `paid_calls`
 
@@ -564,17 +662,19 @@ uv run python -m vectapilot_api.owner tool-writes disable --business <id>
   after your change writes nothing, fails as `writes_disabled` and writes a `tool_audit` row.
 - In M10 tools are unreachable on staging and refused in production, so this switch is for M11.
 
-### 7.3 Redeploy: `api_allow_paid_llm`
+### 7.3 Not a switch: `api_allow_paid_llm` (a boot-time setting)
 
 - `VECTAPILOT_API_ALLOW_PAID_LLM=false` makes `create_app` refuse every paid provider at startup.
-- **Staging:** it must already be false (PR 5), so there is nothing to switch.
-- **Production (M11) — read this carefully.** Production refuses a fake provider. So production
-  with this set to false **does not start at all**: no widget, not even a guided hand-off. And if
-  the platform keeps the old instances when new ones fail their health check [to verify], the
-  switch never takes effect and the old, paid instances keep serving. Until that is settled
-  (open question in section 18), use 7.1 for all businesses, then 7.4.
+  It is a boot-time setting, not a switch (ledger E5, Q-E5-7 (a), shesha 2026-12-23).
+- **Staging:** it must already be false (PR 5).
+- **Production (M11): never use it to stop production.** Production refuses a fake provider. So
+  production with this set to false **does not start at all**: no widget, not even a guided
+  hand-off. And if the platform keeps the old instances when new ones fail their health check
+  [to verify], the old, paid instances keep serving. To stop paid calls, use the global stop
+  (top of section 7), then 7.4.
 
-> After PR 14: where the setting lives in the platform spec, and the redeploy that changes it.
+> After PR 14: where the setting lives in the platform spec (production's first paid boot sets
+> it, M11).
 
 ### 7.4 Global: deactivate the key
 
@@ -582,7 +682,7 @@ uv run python -m vectapilot_api.owner tool-writes disable --business <id>
   (`status` accepts `"active"`, `"archived"` or `"inactive"`: a quote in the plan; [to verify on
   the day]). The dedicated workspace's spend limit is the real cap (D4). A reached limit returns
   a 400 the gateway never retries, which becomes a `paid_calls_off` hand-off.
-- **Voyage:** deactivating the server's Voyage key belongs with the global switch (ananya M3).
+- **Voyage:** deactivating the server's Voyage key belongs with the Anthropic key's (ananya M3).
   How: [to verify on the day, from Voyage's docs or dashboard]. shesha's own ingest key is
   separate (PR 8), so deactivating the server key does not block a reindex.
 - What a customer sees right after a key is deactivated has not been drilled [to verify in M11].
@@ -1015,7 +1115,12 @@ A restore to time T silently undoes every change made after T. Before you discar
    old node until you have read them.
 2. **Re-apply each change made after T:** every `owner paid-calls|tool-writes disable` and every
    `staff disable` (section 6). Staff sessions revoked after T **come back** on the restored node:
-   `staff disable` revokes them again.
+   `staff disable` revokes them again. A global stop in force (section 7; in step 1 it shows as
+   a `paid-calls-disable` and a `tool-writes-disable` row for every configured business, one
+   business after another, and no `enable` row since) is re-applied **after** the per-business
+   disables, by running both stop commands again (section 7's checkouts), before the restored
+   node serves. Its resume still follows the **first** run's printout, from before the restore
+   (zara's S3): a business it lists as already disabled stays off.
 3. **Re-rotate the owner password** (the restored cluster holds the old one).
 4. **Check the trusted sources** on the new node [to verify: whether a restore copies them].
 5. **Provision, then the preflight's second pass** (section 4.2's by-hand commands), from a
@@ -1280,6 +1385,17 @@ staging after a demo is the real purge.** A request-based erasure command belong
 - The smoke's output, with its "screen fails closed" line.
 - The container memory used, against the plan size (ledger A14). A plumbing measurement.
 - The first scheduled purge's `--dry-run` (section 8.5).
+- **The global stop, part 1 of its drill** (ledger E5, Q-E5-6 (a); the plan's E5 section, §7):
+  the first time a non-superuser owner writes `business_switches` on a real stack. `rowcount
+  count` (10.5) before; `paid-calls disable --business` for one business (record its state
+  before); both stop commands (one business changed, one already disabled); both again (both
+  already); the smoke during the stop (it must pass: its red-flag turn never reads the switch);
+  `/readyz` 200, and one hand-off claimed and resolved on the dashboard; the resume block's one
+  line; `rowcount count` after (`owner_audit` up by the rows written); the drill business's own
+  switches put back. Record the command's printed database time and the widget app's instance
+  count. Part 2 (the API's half: probes every 5 s [proposal] across the stop and the resume)
+  waits for M7's H1, since until then the red-flag screen hands every message off before the
+  switch is read.
 
 ### 16.2 The first live (paid) run, M11 (zara's PR 10 review)
 
@@ -1291,8 +1407,16 @@ staging after a demo is the real purge.** A request-based erasure command belong
   a UX follow-up, not a safety gap (nothing is written).
 - **N11, every paid path through the budget and the switch:** extraction, knowledge-base
   ingestion and any later paid path must call the budgeted gateway or the budgeted embedder, so
-  `paid_calls` and the per-business cap stop them too. Until then they stay behind
-  `api_allow_paid_llm` and the global switches.
+  `paid_calls` and the per-business cap stop them too. Until then the global stop (section 7)
+  does not reach them: they stay behind the boot-time `api_allow_paid_llm` and key
+  deactivation (7.4).
+- **The global stop, part 3 of its drill** (ledger E5, Q-E5-6 (a)): with only a synthetic
+  business enabled and before any real one, a few paid messages, both stop commands, probes as in
+  part 2 (16.1), then `opsreport report --business <id> --since <the printed database time + 90
+  s>` showing no paid call [proposal: the 90 s, section 7's arithmetic], with the provider's
+  usage page as a second view [to verify how fast it updates]; then resume from the resume
+  block. Optional [proposal]: set the key `inactive` and back once, to see what a customer gets
+  (7.4's "not drilled"). Part 2 on staging comes first.
 - **Before production's first paid boot** (D4 (a)): Q4c answered; `guard_routes = on` with M7's H1
   matcher; the budgeted embedder; M5's and M4's H1s and the router; a dedicated Anthropic
   workspace with its spend limit; a dedicated Voyage key with a verified spend limit, or a written
@@ -1423,12 +1547,15 @@ Each one is a question, not a decision. The recommendation comes first: zara's v
 review of this runbook (2026-12-17), unless it says otherwise. The plan records each as a
 proposal for shesha.
 
-1. **A global stop for production** (7.3). With `api_allow_paid_llm` false, production does not
-   start, and the old instances may keep serving. Recommendation: before production's first paid
-   boot, build and drill a global stop that keeps production handing off. Smallest design:
-   `owner paid-calls disable --all-configured` [proposal; not built: today the command takes one
-   `--business`]. Drop the redeploy switch from PR 10's "three switches" wording (the plan's
-   ledger E5).
+1. **A global stop for production** (7.3). **Decided by shesha 2026-12-23 (ledger E5, Q-E5-1 to
+   Q-E5-8, each as recommended) and built the same day** (`m10/global-stop`): `owner
+   paid-calls|tool-writes disable --all-configured`, section 7's "Stop everything". zara's
+   review applied the same day (shesha: Q-B1, Q-S1, Q-S2, each (a)): `NOTHING STOPPED` when no
+   configured business is registered, time limits and each line as it finishes, and a second
+   run from the deployed SHA's checkout when it differs from `main`.
+   `api_allow_paid_llm` is a boot-time setting, never a way to stop production (7.3). Still to
+   do: the three-part drill (16.1 part 1 in PR 17; part 2 once M7's H1 exists; 16.2 part 3 at
+   production's first paid boot).
 2. **Staging's unexpired hand-offs** (E3b, section 15). Recommendation: destroy staging after each
    demo. Pausing does not satisfy R11.
 3. **Erasure on a deployed stack** (8.4, 10.2): a business removed from the manifests, and a
@@ -1487,7 +1614,7 @@ proposal for shesha.
    window.
 7. 5: graceful shutdown, drain, instances replaced at a time.
 8. 6: `VECTAPILOT_STAFF_PUBLIC_ORIGIN` in `staging.env`, and `production.env`.
-9. 7.3: where `api_allow_paid_llm` lives in the spec, and the redeploy.
+9. 7.3: where `api_allow_paid_llm` lives in the spec (a boot-time setting, not a switch).
 10. 8.2: the purge's schedule entry, its alert on exit 1, and its log.
 11. 9.2: where each secret sits in the spec, and the order for a routine database password change.
 12. 10.3: pointing the stack at a restored node, and destroying the drill node.
