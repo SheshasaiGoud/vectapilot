@@ -24,8 +24,16 @@ for another environment (`db.create_command_engine`), a role that cannot log in,
 purge role or lacks its provisioned bounds is one refusal line. A failing business is reported
 with its error's class and SQLSTATE only, the others still purged; the run then exits 1.
 
-Exit codes: 0 every business purged, held or dry-run · 1 refused, or a business failed · 2
-invalid arguments. Output: counts and fixed text only, never a row's value.
+**The M11 hold** (ledger N10, Q-N10-3 (a)): a business is held when its retention file or its
+database hold (migration 0020, `owner m11-hold open`) says so, and its line names the source and
+the database hold's age (`report_line`); one open longer than `retention.hold.REVIEW_AFTER_DAYS`
+says to review it (runbook §8.3). **A hold in the file alone on a deployed environment** is still
+held, but exits 1 (`file_only_problem`): it does not bind an older image's purge, so the alert
+fires until the owner opens the database hold.
+
+Exit codes: 0 every business purged, held or dry-run · 1 refused, a business failed, or (staging,
+production) a business held by its retention file only · 2 invalid arguments. Output: counts and
+fixed text only, never a row's value.
 """
 
 import argparse
@@ -34,7 +42,7 @@ import os
 import sys
 from collections.abc import Callable, Sequence
 from pathlib import Path
-from typing import TextIO
+from typing import Final, TextIO
 
 from pydantic import PostgresDsn, Secret, ValidationError
 from sqlalchemy import make_url
@@ -54,10 +62,12 @@ from vectapilot_api.db import (
     create_command_engine,
 )
 from vectapilot_api.retention.config import RetentionConfigError
+from vectapilot_api.retention.hold import REVIEW_AFTER_DAYS, day_count
 from vectapilot_api.retention.purge import (
     BLANKED_TABLES,
     PURGE_ROLE_TABLES,
     BusinessResult,
+    Hold,
     Outcome,
     PurgeRefused,
     PurgeRoleRefused,
@@ -138,10 +148,45 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def report_line(result: BusinessResult) -> str:
+FILE_ONLY: Final = (
+    "{business_id}: held by the retention file only: not rollback-safe; run owner m11-hold open"
+    " --business {business_id}: nothing sent"
+)
+"""A deployed business its file alone holds (module docstring): fixed text, exit 1."""
+REVIEW: Final = f"; open longer than {REVIEW_AFTER_DAYS} days: review it (runbook 8.3)"
+
+
+def hold_source(hold: Hold) -> str:
+    """Which source held a business, with the database hold's age (fixed text)."""
+    if hold.database_days is None:
+        return "retention file"
+    database = f"database hold, {day_count(hold.database_days)}"
+    return f"{database}, and retention file" if hold.file else database
+
+
+def file_only_problem(result: BusinessResult, *, deployed: bool) -> bool:
+    """A deployed business held by its retention file alone: the run exits 1 for it. A held
+    result without its source counts as file-only (fails closed)."""
+    if not deployed or result.outcome is not Outcome.HELD:
+        return False
+    return result.hold is None or result.hold.file_only
+
+
+def report_line(result: BusinessResult, *, deployed: bool = False) -> str:
     """One business's line: counts and fixed text only."""
     if result.outcome is Outcome.HELD:
-        return f"{result.business_id}: held, an M11 window is open (retention file): nothing sent"
+        hold = result.hold or Hold(None, file=True)
+        if file_only_problem(result, deployed=deployed):
+            return FILE_ONLY.format(business_id=result.business_id)
+        review = (
+            REVIEW
+            if hold.database_days is not None and hold.database_days > REVIEW_AFTER_DAYS
+            else ""
+        )
+        return (
+            f"{result.business_id}: held, an M11 window is open ({hold_source(hold)}): nothing"
+            f" sent{review}"
+        )
     if result.outcome is Outcome.FAILED:
         return f"{result.business_id}: failed, rolled back: {result.failure}"
     counts = result.counts or {}
@@ -156,9 +201,9 @@ def report_line(result: BusinessResult) -> str:
     )
 
 
-def report(results: Sequence[BusinessResult], *, dry_run: bool) -> str:
+def report(results: Sequence[BusinessResult], *, dry_run: bool, deployed: bool = False) -> str:
     lines = [f"retention purge (as {PURGE_ROLE}): {len(results)} configured business(es)"]
-    lines += [report_line(result) for result in results]
+    lines += [report_line(result, deployed=deployed) for result in results]
     lines.append(
         "extractions go with their fields and review decisions; hand-offs keep every column but"
         " their text; unexpired rows untouched; tool_audit and owner_audit never touched"
@@ -217,5 +262,8 @@ def main(
         results = run(url, targets, arguments.dry_run, job.environment)
     except (PurgeRoleRefused, PurgeRefused, DeploymentMismatch) as refused:
         return refuse(str(refused))
-    print(report(results, dry_run=arguments.dry_run), file=stdout)
-    return 1 if any(result.outcome is Outcome.FAILED for result in results) else 0
+    deployed = job.environment in DEPLOYED_ENVIRONMENTS
+    print(report(results, dry_run=arguments.dry_run, deployed=deployed), file=stdout)
+    failed = any(result.outcome is Outcome.FAILED for result in results)
+    file_only = any(file_only_problem(result, deployed=deployed) for result in results)
+    return 1 if failed or file_only else 0

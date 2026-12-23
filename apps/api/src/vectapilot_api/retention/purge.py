@@ -36,10 +36,17 @@ the deletes (`COUNTED_TABLES`).
 **Businesses from configuration** (`purge_targets`): the corpus manifests name them
 (`deploy.preflight.manifest_businesses`), since `businesses` is FORCE RLS and the role may read no
 registry; each business's retention file (`retention.config`) says whether an M11 window is open.
-**Never across an open M11 window** (carried from M9, open question 10): a business whose file
-says `m11_window_open: true` is skipped and reported `held`, its expired rows kept and its expired
-hand-offs' text with them (all still hidden from the app role) until the window closes. A business
-removed from configuration is no longer purged here: its rows wait for the owner's purge by hand.
+**Never across an open M11 window** (carried from M9, open question 10; ledger N10, Q-N10-3 (a)):
+inside each business's transaction, after the checks and before any statement, `purge_business`
+reads the business's database hold (`retention.hold`, migration 0020). The business is **held if
+its file or the database says so** (only tightens): nothing is sent, it is reported `held` with
+the source (`Hold`), and its expired rows and hand-offs' text are kept (all still hidden from the
+app role) until the window closes. The database hold binds even an older image's purge (0020's
+triggers, `VP011`); a hold in the file alone does not, so on a deployed environment the command
+exits 1 for it (`retention.cli`) until the owner opens the database hold. A database before 0020
+has no hold columns: the read fails and the business fails closed (`failed`, never purged). A
+business removed from configuration is no longer purged here: its rows wait for the owner's purge
+by hand.
 
 **One transaction per business.** A failed business rolls back alone and the run goes on (its
 failure is reported, the exit code says so); a dry run sends the same statements and rolls each
@@ -61,6 +68,7 @@ from sqlalchemy.ext.asyncio import AsyncConnection
 from vectapilot_api.db import PURGE_ROLE, role_problems
 from vectapilot_api.extraction import purge as extraction_purge
 from vectapilot_api.retention.config import purge_files
+from vectapilot_api.retention.hold import read_database_hold
 from vectapilot_api.staff import purge as staff_purge
 from vectapilot_api.trace import purge as trace_purge
 
@@ -170,17 +178,37 @@ async def check_role_once(
     raise PurgeRoleRefused(ROLE_UNREACHABLE.format(detail=detail))  # outside `except`: unchained
 
 
+@dataclass(frozen=True, slots=True)
+class Hold:
+    """Why a business was held (ledger N10): its database hold, open `database_days` whole days
+    (None: the database holds nothing), its retention file, or both."""
+
+    database_days: int | None
+    file: bool
+
+    @property
+    def file_only(self) -> bool:
+        """Held by the retention file alone: not rollback-safe (an older image's file may say
+        otherwise, and nothing in the database would stop its purge)."""
+        return self.file and self.database_days is None
+
+
 async def purge_business(
-    connection: AsyncConnection, business_id: str, *, timeouts: bool
-) -> Mapping[str, int]:
+    connection: AsyncConnection, business_id: str, *, timeouts: bool, file_held: bool = False
+) -> Mapping[str, int] | Hold:
     """Delete `business_id`'s expired rows and blank its expired hand-offs' text on `connection`, a
     purge-role connection inside `business_transaction(engine, business_id)` (the caller commits or
     rolls back): how many per `COUNTED_TABLES` name (extractions counted alone, their fields and
     decisions going with them; hand-offs counted as blanked). Refuses another business's
-    transaction and any other role before it sends a DELETE or an UPDATE."""
+    transaction and any other role before it sends a DELETE or an UPDATE. A business its
+    retention file holds (`file_held`) or its database hold holds sends nothing and is the `Hold`
+    (module docstring)."""
     if await connection.scalar(_CURRENT_BUSINESS) != business_id:
         raise PurgeRefused(PURGE_REFUSED)
     await require_purge_role(connection, timeouts=timeouts)
+    database = await read_database_hold(connection, business_id)
+    if database.open or file_held:
+        return Hold(database.days() if database.open else None, file_held)
     purged: dict[str, int] = {}
     for table, statement in ROLE_STATEMENTS:
         result = await connection.execute(statement, {"business_id": business_id})
@@ -194,13 +222,16 @@ class PurgeTarget:
 
     business_id: str
     held: bool = False
+    """The retention file says `m11_window_open: true` (the database hold is read in the
+    business's own transaction, `purge_business`)."""
 
 
 class Outcome(StrEnum):
     PURGED = "purged"
     DRY_RUN = "dry_run"
     HELD = "held"
-    """An M11 window is open: nothing was sent for the business."""
+    """An M11 window is open (the file, the database, or both: `BusinessResult.hold`): no DELETE
+    or UPDATE was sent for the business."""
     FAILED = "failed"
 
 
@@ -211,6 +242,8 @@ class BusinessResult:
     counts: Mapping[str, int] | None = None
     failure: str | None = None
     """The error's class name and SQLSTATE only, never its text (a row's values could be in it)."""
+    hold: Hold | None = None
+    """Set when `HELD`: which source held it, and the database hold's age."""
 
 
 Transactions = Callable[[str], AbstractAsyncContextManager[AsyncConnection]]
@@ -238,16 +271,19 @@ async def purge_businesses(
     dry_run: bool,
     timeouts: bool,
 ) -> tuple[BusinessResult, ...]:
-    """Each target in its own transaction (module docstring): held ones skipped, a failed one
-    reported and the run continued. `PurgeRoleRefused` and `PurgeRefused` stop the run."""
+    """Each target in its own transaction (module docstring): a held one sends nothing after its
+    checks and its hold's read, a failed one is reported and the run continued.
+    `PurgeRoleRefused` and `PurgeRefused` stop the run."""
     results: list[BusinessResult] = []
     for target in targets:
-        if target.held:
-            results.append(BusinessResult(target.business_id, Outcome.HELD))
-            continue
         try:
             async with transactions(target.business_id) as connection:
-                counts = await purge_business(connection, target.business_id, timeouts=timeouts)
+                counts = await purge_business(
+                    connection, target.business_id, timeouts=timeouts, file_held=target.held
+                )
+                if isinstance(counts, Hold):
+                    results.append(BusinessResult(target.business_id, Outcome.HELD, hold=counts))
+                    continue
                 if dry_run:
                     raise _DryRun(counts)
         except _DryRun as rolled_back:

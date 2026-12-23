@@ -423,10 +423,12 @@ def test_the_migrations_lists_are_the_modules_types_in_order(constant: str, kind
 
 def test_0016s_commands_are_the_modules_and_0015s_come_first() -> None:
     """M10 PR 10: 0016 replaces the command CHECK with 0015's list and the four switch commands
-    appended; its downgrade restores 0015's list exactly."""
+    appended; its downgrade restores 0015's list exactly. Ledger N10: 0020 appends the two hold
+    commands after 0016's (tests/test_migration_0020.py compares the whole list)."""
     commands = get_args(audit.AuditCommand)
     later = migration_0016()
-    assert commands == later.COMMANDS
+    assert commands[: len(later.COMMANDS)] == later.COMMANDS
+    assert commands[len(later.COMMANDS) :] == ("m11-hold-open", "m11-hold-close")
     assert later.COMMANDS_0015 == migration().COMMANDS == commands[: len(migration().COMMANDS)]
     assert later.SWITCH_COMMANDS == (
         "paid-calls-enable",

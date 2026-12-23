@@ -465,3 +465,39 @@ def model_findings(
             detail = f"{business_id}: all {count.total} chunk(s) under {model}"
             found.append(Finding(check, Status.OK, detail))
     return found
+
+
+# ── The M11 hold (ledger N10) ─────────────────────────────────────────────────────────────────
+
+
+@dataclass(frozen=True)
+class HoldCount:
+    """How many configured businesses have an open database M11 hold (migration 0020), of how
+    many: counts, never which."""
+
+    open: int
+    of: int
+
+
+HOLD_CHECK: Final = "m11 hold (database)"
+
+
+def m11_hold_finding(holds: HoldCount | None, *, columns: bool, fresh: bool) -> Finding:
+    """INFO in both modes, never a miss (ledger N10): the count of open database holds. An older
+    image's preflight knows nothing of holds, which is fine: the hold binds without it."""
+    if fresh:
+        return Finding(HOLD_CHECK, Status.INFO, "never migrated: no hold can be open")
+    if not columns:
+        return Finding(
+            HOLD_CHECK, Status.INFO, "no hold columns yet (before 0020): none can be open"
+        )
+    if holds is None:
+        return Finding(
+            HOLD_CHECK, Status.INFO, "no corpus manifests to read (VECTAPILOT_CORPUS_DIR)"
+        )
+    return Finding(
+        HOLD_CHECK,
+        Status.INFO,
+        f"{holds.open} of {holds.of} configured business(es) have an open M11 hold"
+        " (`owner m11-hold status` names it per business)",
+    )

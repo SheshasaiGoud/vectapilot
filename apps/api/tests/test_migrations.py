@@ -60,6 +60,10 @@ role, so every round trip through 0017 or 0018 steps through 0019 first and last
 (`purge_role_steps`), and with them 0008's and 0009's."""
 COLUMNS_ADDED_0019: Final = {"handoffs": {"client_group"}}
 """M10 N5: the hand-off's network key (tests/test_migration_0019.py)."""
+MIGRATION_0020 = VERSIONS / "0020_m11_hold.py"
+"""M10 N10: 0020's trigger on every table the purge role may change and its column grant to the
+purge role on `business_switches` name 0017's role, so every round trip through 0017 steps
+through 0020 first and last too (`purge_role_steps`; 0017's downgrade drops the role)."""
 
 
 def load_migration(path: Path) -> ModuleType:
@@ -90,10 +94,14 @@ def migration_0019() -> ModuleType:
     return load_migration(MIGRATION_0019)
 
 
+def migration_0020() -> ModuleType:
+    return load_migration(MIGRATION_0020)
+
+
 def purge_role_steps() -> SimpleNamespace:
-    """0017, 0018 and 0019 as one step, as alembic would step through them: down 0019, 0018 then
-    0017, up 0017, 0018 then 0019 (`MIGRATION_0018`, `MIGRATION_0019`)."""
-    steps = (migration_0017(), migration_0018(), migration_0019())
+    """0017 to 0020 as one step, as alembic would step through them: down 0020, 0019, 0018 then
+    0017, up 0017, 0018, 0019 then 0020 (`MIGRATION_0018`, `MIGRATION_0019`, `MIGRATION_0020`)."""
+    steps = (migration_0017(), migration_0018(), migration_0019(), migration_0020())
     return SimpleNamespace(
         DOWNGRADE=tuple(statement for step in reversed(steps) for statement in step.DOWNGRADE),
         UPGRADE=tuple(statement for step in steps for statement in step.UPGRADE),
@@ -1351,18 +1359,23 @@ async def test_migration_0008_downgrades_and_upgrades_to_the_same_schema() -> No
     # would step down and up through both. M8 PR 3: so do 0010's CHECK on `handoffs` and 0011's
     # `extraction_reviews` (its `decided_by` references `staff_users`). M9 PR 2: and 0012's
     # `trace_spans` (its session references `sessions`). M10 PR 11: and 0017 (its policies name
-    # 0012's expiry columns). M10 E3b: and 0018 (a policy and grants on `handoffs`).
+    # 0012's expiry columns). M10 E3b: and 0018 (a policy and grants on `handoffs`). M10 N10:
+    # 0017 to 0020 as one step (`purge_role_steps`): 0020's column grant to the purge role on
+    # `business_switches` outlives 0018's and 0019's downgrades, so 0017's `DROP ROLE` fails
+    # unless 0020 goes down first (this list once stopped at 0018 and so failed at head 0020).
     module = migration_0008()
     later = (
         migration_0009(),
         migration_0010(),
         migration_0011(),
         migration_0012(),
-        migration_0017(),
-        migration_0018(),
     )
-    down = tuple(statement for step in reversed(later) for statement in step.DOWNGRADE)
-    up = tuple(statement for step in later for statement in step.UPGRADE)
+    purge_role = purge_role_steps()
+    down = (
+        *purge_role.DOWNGRADE,
+        *(statement for step in reversed(later) for statement in step.DOWNGRADE),
+    )
+    up = (*(statement for step in later for statement in step.UPGRADE), *purge_role.UPGRADE)
     async with owner_rolled_back() as connection:
         before = await catalog_rows(connection, TABLES_0008)
         for statement in (*down, *module.DOWNGRADE):

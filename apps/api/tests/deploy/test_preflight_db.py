@@ -128,6 +128,13 @@ async def test_the_whole_preflight_misses_only_on_the_local_owner() -> None:
     for finding in model:
         expected = Status.WARN if finding.detail.endswith(": no chunks") else Status.OK
         assert finding.status is expected
+    # Ledger N10: the open database holds counted, never named (a fresh stack holds none).
+    [hold] = checks_found["m11 hold (database)"]
+    assert hold.status is Status.INFO
+    assert hold.detail.endswith(
+        "of 2 configured business(es) have an open M11 hold"
+        " (`owner m11-hold status` names it per business)"
+    )
 
 
 def test_the_cli_exits_1_on_the_local_owner_and_prints_no_url() -> None:

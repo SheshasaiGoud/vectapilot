@@ -15,10 +15,12 @@ from vectapilot_api.config import DEPLOYED_ENVIRONMENTS, MODEL_STRICT_ENVIRONMEN
 from vectapilot_api.db import marker_comment
 from vectapilot_api.deploy import textprobe
 from vectapilot_api.deploy.checks import (
+    HOLD_CHECK,
     REQUIRED_CONFIGS,
     AppSession,
     DatabaseFacts,
     Finding,
+    HoldCount,
     LocaleFacts,
     ModelCount,
     OwnerFacts,
@@ -29,6 +31,7 @@ from vectapilot_api.deploy.checks import (
     app_revision_finding,
     app_role_finding,
     locale_findings,
+    m11_hold_finding,
     marker_finding,
     model_findings,
     owner_findings,
@@ -498,3 +501,39 @@ def test_the_model_check_waits_for_a_first_deploys_chunks_table() -> None:
     after = model_findings({}, "production", model="m", fresh=True, after_migrate=True)
 
     assert (only(waiting).status, only(after).status) == (Status.PENDING, Status.MISS)
+
+
+# ── The M11 hold (ledger N10, migration 0020) ───────────────────────────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("holds", "columns", "fresh", "detail"),
+    [
+        (None, False, True, "never migrated: no hold can be open"),
+        (HoldCount(1, 2), True, True, "never migrated: no hold can be open"),
+        (None, False, False, "no hold columns yet (before 0020): none can be open"),
+        (None, True, False, "no corpus manifests to read (VECTAPILOT_CORPUS_DIR)"),
+        (
+            HoldCount(0, 2),
+            True,
+            False,
+            "0 of 2 configured business(es) have an open M11 hold"
+            " (`owner m11-hold status` names it per business)",
+        ),
+        (
+            HoldCount(2, 2),
+            True,
+            False,
+            "2 of 2 configured business(es) have an open M11 hold"
+            " (`owner m11-hold status` names it per business)",
+        ),
+    ],
+)
+def test_the_hold_finding_is_information_only_and_names_no_business(
+    holds: HoldCount | None, columns: bool, fresh: bool, detail: str
+) -> None:
+    # Never a miss in either mode: the trigger binds the purge whatever the preflight says, and
+    # an older image's preflight knows nothing of holds.
+    assert m11_hold_finding(holds, columns=columns, fresh=fresh) == Finding(
+        HOLD_CHECK, Status.INFO, detail
+    )

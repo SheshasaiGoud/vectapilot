@@ -271,3 +271,24 @@ in `docs/plans/m10-pr-checks.md`, which keeps the detail and the reviews).
   `pilot` waits for larger eval sets (ledger N1); `demo` is unaffected. A committed run with a
   leak exit (4), or convoeval's red-flag exit (3), blocks `pilot` until shesha's dated
   `run:<label>` decision; a later clean run does not clear it.
+- **2026-12-22 · D13 (a) / D11 (a) / ledger N10, shesha decided (Q-N10-1 to Q-N10-6, each as
+  recommended; section "N10 — m10/m11-hold").** The M11 hold binds the scheduled purge in the
+  database, not only in the image: migration 0020 (expand-only, safe with the previous release
+  but for one intended difference) adds `m11_hold` and `m11_hold_since` to `business_switches`
+  and, on each table the purge role may change, a BEFORE statement trigger that raises
+  `SQLSTATE VP011` for that role alone while its business's hold is open, so an older image's
+  purge fails for a held business and purges the others (exit 1). shesha decided 2026-12-23
+  (zara's B1, as recommended): two AFTER statement triggers per table with the statement's old
+  rows (`REFERENCING OLD TABLE`) also raise `VP011` for the purge role when any row it deleted
+  or updated belongs to another business than the one set at the statement's end, or that
+  business is held, so switching `app.business_id` inside one statement cannot reach a held
+  business. `close` checks the retention file at the checkout's HEAD only, never `origin/main`
+  (Q2, as recommended). The purge role gains `SELECT` on three columns of
+  `business_switches` (its own business's row under RLS) and still writes nothing there. A
+  business is held if its retention file or the database says so; on staging and production a
+  file-only hold exits 1 until the database hold is opened. D11's owner commands gain
+  `owner m11-hold open|close|status` on every environment, an `owner_audit` row for `open` and
+  `close`, `close` refused while HEAD's retention file still says open. No cap on a hold's age:
+  the purge and `status` report it and the runbook reviews holds past 30 days. The runbook's
+  rollback check (§4.4) and PR 14's planned refusal to roll back across an open window stay
+  until PR 17's drill has shown the database hold stopping an older image on staging.

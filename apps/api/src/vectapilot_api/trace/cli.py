@@ -11,7 +11,9 @@ stack is local.** Never `tool_audit`.
 **The M11 hold** (M10 PR 11, zara Q4): with `VECTAPILOT_RETENTION_CONFIG_DIR` set, the folder is
 read as the scheduled purge reads it (`retention.config.hold_refusal`: with the corpus, a file for
 every configured business) and a business in an open M11 window is refused, before any
-connection.
+connection. Since ledger N10 (migration 0020) the business's database hold is read too, inside its
+transaction before any statement (`retention.hold.refuse_open_hold`): open, it is refused and
+nothing changes. The owner is not bound by 0020's triggers, so it asks.
 
 **Refused** (exit 1, before any connection): an environment outside `local`, `test` and `ci`, or
 none (`VECTAPILOT_ENVIRONMENT` has no default here, as M6's extraction purge: this command holds
@@ -46,6 +48,7 @@ from vectapilot_api.db import (
     parse_business_id,
 )
 from vectapilot_api.retention.config import hold_refusal
+from vectapilot_api.retention.hold import HeldInDatabase, refuse_open_hold
 from vectapilot_api.trace.purge import (
     EXTRACTIONS,
     HANDOFFS,
@@ -90,6 +93,7 @@ async def purge_with_owner(
     try:
         try:
             async with business_transaction(engine, business_id) as connection:
+                await refuse_open_hold(connection, business_id)  # ledger N10
                 purged = await purge_expired_rows(connection, business_id)
                 if dry_run:
                     raise _DryRun(purged)
@@ -176,6 +180,8 @@ def main(
         purged = purge(owner, business_id, arguments.dry_run, cli_settings.environment)
     except PurgeRefused:
         return refuse(PURGE_REFUSED)
+    except HeldInDatabase as held_here:
+        return refuse(str(held_here))
     except DeploymentMismatch as mismatch:
         return refuse(str(mismatch))
     except (SQLAlchemyError, OSError) as failure:

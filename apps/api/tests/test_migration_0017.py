@@ -17,6 +17,14 @@ this file's round trip steps down through 0018 first and back up through it last
 (0018's grants and policies name the role 0017's downgrade drops). M10 N5: migration 0019 adds
 UPDATE on the hand-offs' network key (its blank with the text) and alters 0018's blank policy, so
 the same holds for it (`tests.test_migrations.purge_role_steps`).
+
+M10 N10 (migration 0020) changes one rule here **on purpose**: the purge role may now read three
+columns of `business_switches` (`business_id`, `m11_hold`, `m11_hold_since`), its own business's
+row only (FORCE RLS), because 0020's trigger reads the hold as the invoker and the purge reports
+its age. It still writes nothing there and reads no switch. So `column_grants_at_head` includes
+those columns, `business_switches` joins the role's privileged relations, the probe that its
+SELECT is refused now expects it to run (its DELETE is still refused), and the red proof of an
+unlisted grant uses `sessions` instead.
 """
 
 from collections.abc import Mapping
@@ -42,6 +50,7 @@ from tests.test_migrations import (
     migration_0017,
     migration_0018,
     migration_0019,
+    migration_0020,
     new_business,
     owner_rolled_back,
     purge_role_steps,
@@ -219,9 +228,10 @@ async def test_migration_0017_downgrades_and_upgrades_to_the_same_catalog() -> N
 
 def column_grants_at_head() -> set[tuple[str, str, str]]:
     """Every column privilege the role holds at head: 0017's SELECT on keys and expiry, and 0018's
-    SELECT on the hand-offs' key and expiry and UPDATE on their blanked columns (E3b), and 0019's
-    UPDATE on their network key (N5)."""
+    SELECT on the hand-offs' key and expiry and UPDATE on their blanked columns (E3b), 0019's
+    UPDATE on their network key (N5), and 0020's SELECT on the hold's columns (N10)."""
     module, later, latest = migration_0017(), migration_0018(), migration_0019()
+    hold = migration_0020()
     return (
         {
             (table, column, "SELECT")
@@ -231,6 +241,7 @@ def column_grants_at_head() -> set[tuple[str, str, str]]:
         | {(later.TABLE, column, "SELECT") for column in later.SELECT_COLUMNS}
         | {(later.TABLE, column, "UPDATE") for column in later.BLANKED_COLUMNS}
         | {(latest.TABLE, latest.COLUMN, "UPDATE")}
+        | {(hold.TABLE, column, "SELECT") for column in hold.PURGE_COLUMNS}
     )
 
 
@@ -425,10 +436,11 @@ async def probes(connection: AsyncConnection, tables: tuple[str, ...]) -> Mappin
 @integration
 @pytest.mark.anyio
 async def test_the_purge_role_holds_privileges_on_exactly_the_closed_list() -> None:
-    # The closed list at head: 0017's tables (DELETE) and `handoffs` (0018, E3b: column grants
-    # only). By effective privilege, PUBLIC and memberships included (zara S4 (b)).
-    module, later = migration_0017(), migration_0018()
-    listed = {*module.PURGED_TABLES, later.TABLE}
+    # The closed list at head: 0017's tables (DELETE), `handoffs` (0018, E3b: column grants
+    # only) and `business_switches` (0020, N10: SELECT on the hold's three columns only). By
+    # effective privilege, PUBLIC and memberships included (zara S4 (b)).
+    module, later, hold = migration_0017(), migration_0018(), migration_0020()
+    listed = {*module.PURGED_TABLES, later.TABLE, hold.TABLE}
     async with owner_rolled_back() as connection:
         relations = await effective(connection)
         columns = (
@@ -486,23 +498,27 @@ async def test_the_purge_role_reads_no_value_column_and_writes_nothing_but_delet
         unlisted = ("tool_audit", "owner_audit", "business_switches")
         refusals.update(await probes(connection, unlisted))
 
+    # Deliberately changed by ledger N10 (module docstring): 0020 lets the role read three
+    # columns of its own business's `business_switches` row (the trigger reads the hold as the
+    # invoker), so `SELECT count(*)` there now runs; its DELETE is still refused, and it may read
+    # no switch (tests/test_migration_0020.py).
+    assert refusals.pop("select business_switches") is None
     assert refusals == dict.fromkeys(refusals, "42501")  # insufficient_privilege, every one
 
 
 @integration
 @pytest.mark.anyio
 async def test_red_proof_a_grant_on_an_unlisted_table_is_caught() -> None:
+    # N10: `sessions`, not `business_switches`, whose SELECT 0020 now grants (docstring).
     async with owner_rolled_back() as connection:
         a = await new_business(connection)
-        await connection.exec_driver_sql(
-            f"GRANT SELECT, DELETE ON business_switches TO {PURGE_ROLE}"
-        )
+        await connection.exec_driver_sql(f"GRANT SELECT, DELETE ON sessions TO {PURGE_ROLE}")
         await as_purge_role(connection, a)
-        refusals = await probes(connection, ("business_switches",))
+        refusals = await probes(connection, ("sessions",))
 
     assert (
         refusals
-        == {"select business_switches": None, "delete business_switches": None}
+        == {"select sessions": None, "delete sessions": None}
         != dict.fromkeys(refusals, "42501")
     )
 

@@ -18,6 +18,7 @@ from sqlalchemy.dialects import postgresql
 
 from tests.conftest import integration
 from tests.test_migrations import (
+    MIGRATION_0020,
     VERSIONS,
     RecordingOp,
     as_app,
@@ -29,7 +30,7 @@ from tests.test_migrations import (
     privileged_roles_of,
     refused_sqlstate,
 )
-from vectapilot_api.db import APP_ROLE
+from vectapilot_api.db import APP_ROLE, PURGE_ROLE
 from vectapilot_api.deploy.schema import SCHEMA_HISTORY
 from vectapilot_api.guards.switches import SwitchName, SwitchValue
 from vectapilot_api.owner.audit import AuditCommand
@@ -70,7 +71,8 @@ def test_migration_0016s_lists_are_the_codes_and_0015s() -> None:
 
     assert get_args(SwitchName) == loaded.SWITCHES
     assert get_args(SwitchValue) == loaded.VALUES
-    assert get_args(AuditCommand) == loaded.COMMANDS
+    # Ledger N10: 0020 appends its two hold commands after 0016's (tests/test_migration_0020.py).
+    assert get_args(AuditCommand)[: len(loaded.COMMANDS)] == loaded.COMMANDS
     assert loaded.COMMANDS_0015 == earlier.COMMANDS
     assert loaded.APP_ROLE == APP_ROLE
     restored = f"CHECK (command IN ({loaded._one_of(earlier.COMMANDS)}))"
@@ -97,7 +99,9 @@ def test_migration_0016_grants_the_app_role_select_only_and_forces_rls() -> None
 @integration
 @pytest.mark.anyio
 async def test_migration_0016_downgrades_and_upgrades_to_the_same_schema() -> None:
-    loaded = load_migration(MIGRATION_0016)
+    # M10 N10: 0020 adds two columns to this table and two commands to the CHECK, so it goes
+    # down first and comes back last, as alembic would step through both.
+    loaded, latest = load_migration(MIGRATION_0016), load_migration(MIGRATION_0020)
     async with owner_rolled_back() as connection:
         business = await new_business(connection)
         await connection.execute(
@@ -106,7 +110,7 @@ async def test_migration_0016_downgrades_and_upgrades_to_the_same_schema() -> No
         await connection.execute(AUDIT_AS_OWNER, {"b": business, "c": "paid-calls-disable"})
         before = await catalog_rows(connection, TABLE)
         audit_before = await catalog_rows(connection, ("owner_audit",))
-        for statement in loaded.DOWNGRADE:
+        for statement in (*latest.DOWNGRADE, *loaded.DOWNGRADE):
             await connection.execute(text(statement))  # as op.execute does
         gone = await connection.scalar(text("SELECT to_regclass('business_switches')"))
         left = await connection.scalar(
@@ -118,7 +122,7 @@ async def test_migration_0016_downgrades_and_upgrades_to_the_same_schema() -> No
         trigger = await connection.scalar(
             text("SELECT tgenabled FROM pg_trigger WHERE tgname = 'owner_audit_append_only'")
         )
-        for statement in loaded.UPGRADE:
+        for statement in (*loaded.UPGRADE, *latest.UPGRADE):
             await connection.execute(text(statement))
         after = await catalog_rows(connection, TABLE)
         audit_after = await catalog_rows(connection, ("owner_audit",))
@@ -156,7 +160,8 @@ async def test_the_app_role_reads_only_its_own_row_and_writes_none() -> None:
             text("SELECT count(*) FROM business_switches WHERE business_id = :b"), {"b": other}
         )
 
-    assert granted == {"business_switches": {APP_ROLE}}
+    # M10 N10: 0020 grants the purge role three columns (the hold), never a write.
+    assert granted == {"business_switches": {APP_ROLE, PURGE_ROLE}}
     assert seen == [(a, "enabled", "enabled")]  # never b's row (its canary value: disabled)
     assert set(refusals.values()) == {"42501"}, refusals
     assert hidden == 0

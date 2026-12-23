@@ -8,6 +8,7 @@ import importlib.util
 from collections.abc import AsyncIterator, Mapping
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
+from datetime import UTC, datetime, timedelta
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import Any, Final, cast
@@ -26,6 +27,7 @@ from vectapilot_api.retention.config import (
     PURGE_NEEDS_FOLDER,
     RetentionConfigError,
 )
+from vectapilot_api.retention.hold import READ_HOLD
 from vectapilot_api.retention.purge import (
     BLANK_STATEMENTS,
     BLANKED_TABLES,
@@ -42,6 +44,7 @@ from vectapilot_api.retention.purge import (
     ROLE_UNREACHABLE,
     TIMEOUTS_REFUSED,
     BusinessResult,
+    Hold,
     Outcome,
     PurgeRefused,
     PurgeRoleRefused,
@@ -109,14 +112,31 @@ class Result:
         return self.row
 
 
+NOW: Final = datetime(2026, 12, 22, 12, 0, tzinfo=UTC)
+
+
+def hold_row(days: float | None) -> SimpleNamespace | None:
+    """The database hold's row (migration 0020): open `days` ago, or closed (0); None: no row."""
+    if days is None:
+        return None
+    if days == 0:
+        return SimpleNamespace(m11_hold="closed", m11_hold_since=None, checked_at=NOW)
+    return SimpleNamespace(
+        m11_hold="open", m11_hold_since=NOW - timedelta(days=days), checked_at=NOW
+    )
+
+
 @dataclass
 class ScriptedConnection:
-    """Answers the business setting, the role facts and each DELETE or UPDATE with a row count."""
+    """Answers the business setting, the role facts, the database hold (ledger N10) and each
+    DELETE or UPDATE with a row count."""
 
     business: str | None
     role: SimpleNamespace | None = field(default_factory=role_row)
     counts: Mapping[str, int] = field(default_factory=dict)
     fail_on: str | None = None
+    hold: SimpleNamespace | None = None
+    hold_fails: bool = False
     sent: list[tuple[str, dict[str, Any]]] = field(default_factory=list)
 
     async def scalar(self, statement: Any) -> str | None:
@@ -127,6 +147,13 @@ class ScriptedConnection:
         if statement is ROLE_FACTS:
             self.sent.append(("role_facts", {}))
             return Result(row=self.role)
+        if statement is READ_HOLD:
+            self.sent.append(("hold", dict(params or {})))
+            if self.hold_fails:  # a database before 0020: no such column
+                error = OperationalError("SELECT m11_hold ...", {}, Exception("no column"))
+                error.orig.sqlstate = "42703"  # type: ignore[union-attr]
+                raise error
+            return Result(row=self.hold)
         table = next(t for t, s in ROLE_STATEMENTS if s is statement)
         self.sent.append((table, dict(params or {})))
         if table == self.fail_on:
@@ -244,10 +271,12 @@ async def test_a_business_is_purged_table_by_table_with_its_own_id() -> None:
 
     purged = await purge_business(connection(scripted), "paws-and-co", timeouts=True)
 
+    assert not isinstance(purged, Hold)
     assert dict(purged) == counts  # the hand-offs blanked counted too, under their own name
     assert [name for name, _ in scripted.sent] == [
         "current_business",
         "role_facts",
+        "hold",  # N10: the database hold, before any statement
         *PURGE_ROLE_TABLES,
         HANDOFFS,  # E3b: last, in the same transaction
     ]
@@ -342,7 +371,11 @@ def two(**connections: ScriptedConnection) -> Transactions:
     return Transactions(dict(connections))
 
 
-async def test_each_business_commits_alone_and_a_held_one_is_never_opened() -> None:
+async def test_each_business_commits_alone_and_a_file_held_one_sends_nothing_but_its_reads() -> (
+    None
+):
+    # Ledger N10 changed this on purpose: a business its file holds is opened now, to read its
+    # database hold for the report (which source held it), and nothing else is sent.
     transactions = two(
         **{
             "paws-and-co": ScriptedConnection("paws-and-co", counts={"trace_spans": 2}),
@@ -358,9 +391,77 @@ async def test_each_business_commits_alone_and_a_held_one_is_never_opened() -> N
         ("sunrise-clinic", Outcome.HELD),
     ]
     assert results[0].counts is not None and results[0].counts["trace_spans"] == 2
-    assert results[1] == BusinessResult("sunrise-clinic", Outcome.HELD)
-    assert transactions.ended == [("paws-and-co", "commit")]
-    assert transactions.connections["sunrise-clinic"].sent == []  # an M11 window: nothing sent
+    assert results[1] == BusinessResult(
+        "sunrise-clinic", Outcome.HELD, hold=Hold(database_days=None, file=True)
+    )
+    assert transactions.ended == [("paws-and-co", "commit"), ("sunrise-clinic", "commit")]
+    sent = [name for name, _ in transactions.connections["sunrise-clinic"].sent]
+    assert sent == ["current_business", "role_facts", "hold"]  # no DELETE, no UPDATE
+
+
+@pytest.mark.parametrize(
+    ("file_held", "row", "expected"),
+    [
+        (False, hold_row(3), Hold(database_days=3, file=False)),
+        (True, hold_row(3), Hold(database_days=3, file=True)),
+        (True, hold_row(0), Hold(database_days=None, file=True)),
+        (True, None, Hold(database_days=None, file=True)),
+        (False, hold_row(0.5), Hold(database_days=0, file=False)),
+        (False, hold_row(45), Hold(database_days=45, file=False)),
+    ],
+    ids=["database", "both", "file-closed-row", "file-no-row", "database-today", "database-old"],
+)
+async def test_held_if_the_file_or_the_database_says_so_and_nothing_is_sent(
+    file_held: bool, row: SimpleNamespace | None, expected: Hold
+) -> None:
+    scripted = ScriptedConnection("paws-and-co", hold=row, counts={"llm_calls": 9})
+
+    for dry_run in (False, True):
+        scripted.sent.clear()
+        [result] = await purge_businesses(
+            two(**{"paws-and-co": scripted}),
+            (PurgeTarget("paws-and-co", held=file_held),),
+            dry_run=dry_run,
+            timeouts=False,
+        )
+        assert result == BusinessResult("paws-and-co", Outcome.HELD, hold=expected), dry_run
+        assert [name for name, _ in scripted.sent] == ["current_business", "role_facts", "hold"]
+    assert expected.file_only is (expected.database_days is None)
+
+
+@pytest.mark.parametrize("row", [None, hold_row(0)], ids=["no-row", "closed"])
+async def test_no_row_or_a_closed_hold_purges_as_before(row: SimpleNamespace | None) -> None:
+    scripted = ScriptedConnection("paws-and-co", hold=row, counts={"llm_calls": 9})
+
+    [result] = await purge_businesses(
+        two(**{"paws-and-co": scripted}),
+        (PurgeTarget("paws-and-co"),),
+        dry_run=False,
+        timeouts=False,
+    )
+
+    assert result.outcome is Outcome.PURGED and result.counts is not None
+    assert result.counts["llm_calls"] == 9
+
+
+@pytest.mark.parametrize("file_held", [False, True], ids=["unheld", "file-held"])
+async def test_a_database_without_the_hold_columns_fails_closed_never_purged(
+    file_held: bool,
+) -> None:
+    # A database before 0020 (the read names columns it does not have): failed, rolled back.
+    scripted = ScriptedConnection("paws-and-co", hold_fails=True, counts={"llm_calls": 9})
+    transactions = two(**{"paws-and-co": scripted})
+
+    [result] = await purge_businesses(
+        transactions,
+        (PurgeTarget("paws-and-co", held=file_held),),
+        dry_run=False,
+        timeouts=False,
+    )
+
+    assert (result.outcome, result.failure) == (Outcome.FAILED, "OperationalError (SQLSTATE 42703)")
+    assert [name for name, _ in scripted.sent] == ["current_business", "role_facts", "hold"]
+    assert transactions.ended == [("paws-and-co", "rollback")]
 
 
 async def test_a_dry_run_sends_the_same_statements_and_rolls_each_back() -> None:
@@ -376,7 +477,8 @@ async def test_a_dry_run_sends_the_same_statements_and_rolls_each_back() -> None
     assert result.counts is not None and result.counts["llm_calls"] == 4
     assert transactions.ended == [("paws-and-co", "rollback")]
     sent = [name for name, _ in transactions.connections["paws-and-co"].sent]
-    assert sent[2:] == list(COUNTED_TABLES)  # the hand-off blank too, rolled back with the rest
+    assert sent[2] == "hold"  # N10: the database hold first
+    assert sent[3:] == list(COUNTED_TABLES)  # the hand-off blank too, rolled back with the rest
 
 
 async def test_a_failed_blank_rolls_back_the_businesss_deletes_with_it() -> None:

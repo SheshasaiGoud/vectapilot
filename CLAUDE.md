@@ -163,10 +163,16 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   M10 PR 10: one business's spend switches (migration 0016) as the owner, one `owner_audit` row
   each; `paid_calls` acts within `paid_calls_cache_seconds` per process, `tool_writes` at the next
   confirm (one already past its read may still commit within 5 s)
+- `uv run python -m vectapilot_api.owner m11-hold open|close|status --business <id>` — ledger
+  N10: the M11 hold in the database (migration 0020) as the owner, every environment; an
+  `owner_audit` row for open and close; `close` refused while HEAD's retention file says open;
+  triggers make any image's purge fail for a held business (`SQLSTATE VP011`), even one that
+  switches the business mid-statement
 - `uv run python -m vectapilot_api.retention purge [--dry-run]` — M10 PR 11: the scheduled purge
   as `vectapilot_purge` (migration 0017; `VECTAPILOT_PURGE_DATABASE_URL`), one business per
   transaction from the corpus manifests; refuses without `data/retention/` and a file per business,
-  holds a business whose `m11_window_open` is true; deployed, refuses the owner's and the app's
+  holds a business whose `m11_window_open` is true or whose database hold is open (N10; on staging
+  and production a file-only hold exits 1); deployed, refuses the owner's and the app's
   URLs in its environment; since E3b (migration 0018) also blanks expired hand-offs' text; daily by
   PR 14's schedule [proposal]
 - `uv run python -m vectapilot_api.smoke run --environment <env> --widget-origin URL --staff-origin
@@ -451,10 +457,13 @@ Planned: `scripts/`.
   2026-12-18: `SSLKEYLOGFILE` refused for database TLS (#133, N8), #134 row counts (N7), #135
   Redis TLS (N8); 2026-12-20: #136 `~/.postgresql/root.crl` refused (N13) and only local Redis
   hosts in local, test and ci (N14); urgent-queue flood grouping merged (N5): the API (#137, fair
-  order by network, migration 0019, head) and sofia's UI (#138: group rows and Show all, the
+  order by network, migration 0019) and sofia's UI (#138: group rows and Show all, the
   burst line, the arrival banner). Built on `m10/tls-pins` (2026-12-21, before PR 14): N11,
   `PGSSLROOTCERT` required and pinned by `VECTAPILOT_DATABASE_CA_SHA256` (staging's value empty
-  until shesha fills it on the day), and N12, the deploy smoke's TLS variables. Still to build:
+  until shesha fills it on the day), and N12, the deploy smoke's TLS variables. Built on
+  `m10/m11-hold` (2026-12-23; decided by shesha 2026-12-22 as recommended): N10, the M11 hold in the
+  database (migration 0020, head; `owner m11-hold`), binding an older image's purge; runbook
+  §4.4's check and PR 14's planned refusal stay until PR 17's drill proves it. Still to build:
   PR 14 deploy workflow (waits on D35's deny rules).
 - **M10 remaining, shesha only:** H1 `paired_regression` (guide `docs/learning/m10-regression.md`,
   time-box 2 h); the red-team review record `evals/reviews/redteam-v0.1.json` (D21); the settings
