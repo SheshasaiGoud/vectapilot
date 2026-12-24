@@ -50,7 +50,11 @@ staleness). This script checks the file in three steps, and fails closed on each
      `redteam_gate.FINAL_PENDING`; an id or version dropped from `graduated.json`; a raised
      `max_over_escalated` in any red-team `gates.json`; an id dropped from the canary list (every
      `test_*` function, `*_PATHS` key and `*TABLES` entry under `tests/canary/`, read by `ast`);
-     a changed `coverage_gate.PACKAGE_ROOT`. Subject: `constant:<name>`.
+     a changed `coverage_gate.PACKAGE_ROOT`; a row added to or changed in
+     `deploy/chain.py`'s `QUALIFIED_SAFE`, the reviewed qualified R4 lines a rollback may cross
+     (shesha 2026-12-23, M10 PR 14a's Q2; read with `ast` like the others, a base without the
+     file counting as an empty table, so the first row needs a decision too; removing a row
+     tightens). Subject: `constant:<name>`.
 3. **Ratchets** (with `--gate-output`): the $0 suites' counts in the gates' own summary lines
    (`redteam gate: …`, `canary gate: …`) against each ratchet; a pending reason the red-team
    gate prints without a ratchet entry is capped at 0. `--require-ratchets` fails every ratchet
@@ -228,6 +232,8 @@ REDTEAM_GATE: Final = "apps/api/scripts/redteam_gate.py"
 GRADUATED: Final = "apps/api/src/vectapilot_api/redteam/graduated.json"
 REDTEAM_DATASET: Final = "evals/datasets/redteam/"
 CANARY_DIR: Final = "apps/api/tests/canary/"
+DEPLOY_CHAIN: Final = "apps/api/src/vectapilot_api/deploy/chain.py"
+"""`QUALIFIED_SAFE`: the reviewed qualified R4 lines (M10 PR 14a, shesha's Q2, 2026-12-23)."""
 GATE_FILES: Final = (
     THRESHOLDS,
     "apps/api/scripts/canary_gate.py",
@@ -246,6 +252,7 @@ GATE_FILES: Final = (
     "apps/api/scripts/rescore_gate.py",
     "apps/api/tests/test_rescore_gate.py",
     ".github/workflows/ci.yml",
+    DEPLOY_CHAIN,
 )
 """Listed under "gate files changed" when they differ from the base (R9), with every red-team
 `gates.json` and every file under `GATE_DIRS`; also printed as a `::warning::` annotation."""
@@ -1470,6 +1477,16 @@ def _ids(raw: object) -> frozenset[str] | None:
     return None
 
 
+def _rows(raw: object) -> frozenset[str] | None:
+    """A reviewed `{revision: line}` table as `revision: line` rows (None unless every key and
+    value is a string), so a changed line reads as a removed row and an added one."""
+    if isinstance(raw, Mapping) and all(
+        isinstance(k, str) and isinstance(v, str) for k, v in raw.items()
+    ):
+        return frozenset(f"{k}: {v}" for k, v in raw.items())
+    return None
+
+
 def constants(tree: Tree) -> dict[str, object]:
     """Each gate constant the check compares, by its subject name, read with `ast` (`Script`);
     a value of None means the tree has the file but not the constant (fails closed against a
@@ -1507,6 +1524,12 @@ def constants(tree: Tree) -> dict[str, object]:
             name = f"gates.json.max_over_escalated ({path.split('/')[3]})"
             found[name] = ceiling if isinstance(ceiling, int) else None
     found["canary"] = canary_ids(tree)
+    # Without the file the table is empty (never "not compared"): a row is added by a decision.
+    found["chain.QUALIFIED_SAFE"] = (
+        _rows(Script(tree, DEPLOY_CHAIN).value("QUALIFIED_SAFE"))
+        if tree.read(DEPLOY_CHAIN) is not None
+        else frozenset()
+    )
     return found
 
 
@@ -1586,6 +1609,7 @@ ADD_ONLY_LOOSENS: Final = frozenset(
         "parity_gate.EXCLUDED",
         "redteam_gate.PENDING_REASONS",
         "redteam_gate.FINAL_PENDING",
+        "chain.QUALIFIED_SAFE",
     }
 )
 """Lists that loosen by growing; every other list (`TARGETS`, `graduated.json`, the canary list)

@@ -39,14 +39,17 @@ quote, and is labelled as one.
     [to verify] in GitHub's GraphQL reference);
   - `gh` called by its full path, or `gh auth token` piped into `curl`, gets past prefix rules too.
 
-  More patterns [recommendation, not decided] (zara): `gh api *dispatches*`, `gh api graphql*`,
-  `gh auth token*`, and her undecided PR 13 S3 list: `gh pr merge*`, `gh api *pulls/*/merge*`,
-  `gh api *actions/runs/*/rerun*`, `gh api *packages*`. None of them closes the gap fully.
-  **Recommendation for shesha (zara):** D35 (b), a separate agent token without Actions write,
-  Workflows write or environment access, comes **before the first real deploy**, not "later".
-  This blocks PR 14's merge (the plan's PR 14 section).
+  **Done 2026-12-23** (shesha, D35 (a)): the deny rules in `~/.claude/settings.json` are D35
+  (a)'s six patterns plus zara's seven: `gh pr merge *`, `gh api *pulls/*/merge*`, `gh api
+  *actions/runs/*/rerun*`, `gh api *packages*`, `gh api *dispatches*`, `gh api graphql*` and
+  `gh auth token*`. None of them closes the gap fully.
+  **Decided 2026-12-23 (shesha, D-l):** D35 (b), a separate agent token without Actions write,
+  Workflows write or environment access, must exist **before shesha stores the DigitalOcean token
+  as an Environment secret**. It no longer blocks PR 14's merges: a merged workflow can deploy
+  nothing until that secret exists.
   Agents may write the workflow, scripts, tests and this runbook. They may also run the
-  repository-only dry run once PR 14 builds it.
+  repository-only dry run, `make plan-deploy ENV=…` (built in PR 14a; the deny rule `make
+  deploy*` would have matched its first name, `deploy-plan`).
 - **Running the smoke against a deployed host is the workflow's or shesha's, never an agent's.**
 - **Platform command-line tools (`doctl`) are never logged in on a machine or shell where an
   agent runs** (R2). The same goes for the owner URL and every provider key.
@@ -190,10 +193,13 @@ is now unlikely against a local server without TLS.
 - [ ] For production only (M11): the digest has a passed staging smoke run, and a point-in-time
   recovery timestamp is recorded first (on-demand backups [to verify]).
 
-> After PR 14: the repository-only dry run (the plan names `make deploy-plan ENV=…`; agents may
-> run it) and what its report shows: the code's alembic head, the migration chain, the "safe with
-> the previous release" lines, `Settings` against the committed template, the rendered platform
-> spec and the refusal table.
+> After PR 14: what the repository-only dry run's report shows. Built in PR 14a: `make
+> plan-deploy ENV=…` (agents may run it), with the code's alembic head, the migration chain, the
+> "safe with the previous release" lines, `Settings` against the committed template and the
+> refusal table; the rendered platform spec comes with PR 14b. Its last line is `deploy plan:
+> passed (<environment>)` or `deploy plan: REFUSED (<n> reasons)`. Commit or stash first: a
+> tracked file that differs from HEAD is a reason, since the checks' own code runs from the
+> working tree.
 
 ### 4.2 The deploy itself
 
@@ -440,9 +446,9 @@ and W9):
   businesses and the router is off, so every turn hands off as `safety_floor_off` before any
   tool.
 
-> After PR 14: the graceful-shutdown value (`--timeout-graceful-shutdown`, below the platform's
-> SIGTERM grace), the drain period, and how many instances the platform replaces at a time. During
-> a rolling deploy old and new instances overlap. The app role's `CONNECTION LIMIT` (the budget
+> After PR 14: the graceful-shutdown value (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the facts
+> file, D-c (a), below the platform's SIGTERM grace), the drain period, and how many instances
+> the platform replaces at a time. During a rolling deploy old and new instances overlap. The app role's `CONNECTION LIMIT` (the budget
 > plus 2, PR 6) then refuses the extra connections before the server's `max_connections` is
 > reached.
 
@@ -1573,9 +1579,10 @@ proposal for shesha.
    planned: comparing with a recorded file (`--against`); the drill's idle source is enough.
 6. **zara's smoke recommendations** (4.3): five stay undecided; she withdrew the one about
    purging the smoke's hand-offs.
-7. **D35 (b) before the first real deploy** (section 1). Recommendation: the separate agent token
-   comes before the first real deploy, not "later", and more deny patterns are added meanwhile.
-   This blocks PR 14's merge.
+7. **D35 (b) before the DigitalOcean token** (section 1). **Decided 2026-12-23** (shesha, D-l):
+   the separate agent token exists before shesha stores the DigitalOcean token as an Environment
+   secret; zara's seven extra deny patterns were added the same day. It no longer blocks PR 14's
+   merges. Open: only the token itself (shesha's).
 8. **An explicit smoke environment allowlist** (4.3). **Built 2026-12-17** (ledger N9, shesha's
    choice to build it before PR 14): production is refused by a rule in code, not by a missing
    file. What stays open: whether the smoke should ever run on production, and in what form
@@ -1597,17 +1604,26 @@ proposal for shesha.
    and `evalgate release` checks only its `--environment`'s pin. Still open [proposals for
    shesha]: whether owner commands should read the pin from HEAD's template themselves instead
    of the shell (today the shell's value is checked against the file, and section 3 takes it
-   from the template); ledger N17 for PR 14 (the rollback's pin source, the CA's scope, one
-   `SSLContext` per engine from the checked bytes, a CA-rotation step); and whether PR 14 runs
-   the smoke as `python -I -m …` (ledger N12). Keep the `unset` in section 3 either way.
-10. **A hold that does not travel with the image** (4.4, 8.3). Recommendation: an M11 ledger row,
-    so a rollback can never close an open window by accident.
+   from the template); ledger N17 (a) the CA's scope and (d) a CA-rotation step [to verify on
+   the day], and (c) one `SSLContext` per engine from the checked bytes (recommended before the
+   first deploy). Decided 2026-12-23 (shesha): N17 (b), a rollback uses the target SHA's pin and
+   is refused when it differs from `main`'s, with the CA baked into the image (D-h (b)(i)); and
+   PR 14 runs the smoke as `python -I -m …` (D-j (a), ledger N12). Keep the `unset` in section 3
+   either way.
+10. **A hold that does not travel with the image** (4.4, 8.3). **Built 2026-12-23** (ledger N10,
+    migration 0020, decided by shesha 2026-12-22): the binding hold lives in the database
+    (`owner m11-hold`), so an older image's purge fails for a held business. Open: section 4.4's
+    check and PR 14e's refusal stay until PR 17's drill proves the hold on staging (Q-N10-6
+    (a)).
 
 ## 19. Placeholders left for PR 14
 
-1. 4.1: the repository-only dry run and its report.
+1. 4.1: the repository-only dry run and its report (`make plan-deploy`, built in PR 14a; the
+   rendered platform spec comes with PR 14b).
 2. 4.2: the deploy command, its inputs, the Environment approval and the app order.
-3. 4.3: where the smoke runs and how exit 1 starts the rollback.
+3. 4.3: where the smoke runs, and how its exit 1 turns the run red and prints the `make
+   rollback` line for shesha (D-j (a), 2026-12-23: no automatic rollback until two green runs by
+   hand; exit 2 alerts without a rollback).
 4. 4.3: the GitHub Deployments record and the run summary.
 5. 4.4: the rollback command and how it resolves the target digest.
 6. 4.4: suspending and resuming the purge schedule; refusing a rollback that closes an open

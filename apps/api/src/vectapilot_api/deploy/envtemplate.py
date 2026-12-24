@@ -4,9 +4,10 @@
 exactly the model the deployed API searches with: a mismatch (for example a provider's full model
 against its lite one) makes every search raise `ReindexRequired`, which the widget turns into a
 silent hand-off. So they read provider, model and dimension from the environment's committed
-template, never from the local `Settings` or `.env` of the machine they run on. PR 14's
-`deploy-plan` will validate the same file against the platform spec and extend it; until then this
-module defines the **minimal format** [proposal, M10 PR 8], and only `staging.env` exists
+template, never from the local `Settings` or `.env` of the machine they run on. PR 14a's
+`deploy plan` (`make plan-deploy`) validates the same file against the API's startup rules, and
+PR 14b renders the platform spec from it; this module defines the **minimal format** [proposal,
+M10 PR 8], kept as it is by shesha's D-c (a) (2026-12-23), and only `staging.env` exists
 (production's is PR 14's, with D4's key decision).
 
 **The format.** UTF-8 text, one `NAME=value` per line; blank lines and lines starting with `#` are
@@ -15,8 +16,8 @@ ignored. No quotes, no spaces around `=`, no `export`, no variable expansion:
 - `NAME` is `VECTAPILOT_` and capitals, digits or `_`, each name once, and **one of
   `ALLOWED_NAMES`** (zara's PR 8 review, S1): the environment, the three embedding settings,
   the staff surface's origin, (M10 PR 15) the two session-creation windows and (ledger N11) the
-  database CA's pin. PR 14's
-  `deploy-plan` widens the list on purpose, name by name; until then any other name is refused,
+  database CA's pin. PR 14b
+  widens the list on purpose, name by name; until then any other name is refused,
   so a credential under an unexpected name (`..._DSN`, `..._APIKEY`, a webhook with a secret
   path) cannot be committed here;
 - `value` is plain: letters, digits and `._:/+-`, at most 200 characters (no space, quote, `$`,

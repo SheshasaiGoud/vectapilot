@@ -8,4 +8,8 @@
 - `checks`: the preflight's decisions, on plain facts (no database).
 - `preflight`, `cli`: `python -m vectapilot_api.deploy preflight`, the owner's read-only check of
   a target database before a release migrates it.
+- `chain`, `settingsprobe`, `plan` (M10 PR 14a): `python -m vectapilot_api.deploy plan`
+  (`make plan-deploy`), the deploy's repository-only dry run: HEAD's migration chain and R4
+  lines read with `ast`, the env template, the API's startup rules in a clean child process, and
+  the refusal table on fixtures. No network, credential or database.
 """

@@ -83,7 +83,8 @@ From the repository root (`make` lists everything):
 - `make thresholds-check [THRESHOLDS_BASE=<ref>]` — M10 PR 1–3, git only, no services, part of
   `make check`: `scripts/eval_gate.py` validates `evals/thresholds.json` (fractions and counts, a
   source on every entry, Tier 1 `no_baseline` until a ledgered, frozen live test run) and refuses,
-  against the base (default `main`), a loosening of it or of the gate constants, or a re-freeze,
+  against the base (default `main`), a loosening of it or of the gate constants (since M10 PR
+  14a also a row added to `deploy/chain.py`'s reviewed qualified R4 lines), or a re-freeze,
   un-freeze or removal of a frozen dataset version, without a dated decision by shesha in the same
   change (`scripts/thresholds_gate.py`); it also checks each dataset's stage against its
   `freeze.json` and re-scores every committed live run byte for byte (`scripts/rescore_gate.py`).
@@ -186,6 +187,12 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   `--source`, `--corpus-dir`) — M10 PR 8 knowledge-base commands as the app role under RLS, the
   embedder from HEAD's `deploy/env/<environment>.env`; on a deployed environment only files
   byte-identical to HEAD; a paid template needs `--max-usd` (shesha's alone); exit 0 · 1 · 2
+- `make plan-deploy ENV=staging|production` — M10 PR 14a, the deploy's repository-only dry run
+  (`python -m vectapilot_api.deploy plan --environment <env>`): HEAD's migration chain and R4
+  lines, the env template, the startup rules in a clean child process, the refusal table; no
+  network, credential or database, so agents may run it (D35's `make deploy*` deny rule is why it
+  is not `deploy-plan`); a tracked change is a reason (commit or stash first); last line `deploy plan: passed (<env>)` or `… REFUSED (<n> reasons)`;
+  the module exits 0 passed · 1 refused · 2 cannot run (make turns any failure into 2)
 - `uv run python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` —
   M10 PR 7 read-only owner check of a target database before migrating (the release task, the
   restore drill); exit 0 no miss · 1 a miss, refused or failed · 2 bad arguments

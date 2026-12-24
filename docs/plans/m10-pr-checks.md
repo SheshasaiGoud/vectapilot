@@ -66,7 +66,7 @@ The roadmap's "Deploy + CI evals: one-command deploy and a regression gate"
 11. One deploy image (code, configuration and UI builds) built by CI on every PR, pushed by
     commit SHA on `main`, deployed by digest; the deploy workflow never builds, and production
     promotes the digest staging smoke-tested (PR 13, PR 14).
-12. `make deploy ENV=staging|production`, `make deploy-plan` (repository-only checks, the
+12. `make deploy ENV=staging|production`, `make plan-deploy` (repository-only checks, the
     agent-safe dry run) and `make rollback`, wrapping a GitHub Actions workflow that runs only
     from `main` and refuses any SHA not green there (PR 14), a $0 smoke run against the
     deployed stack (PR 15) and a runbook (PR 16). Agents never start, approve or rerun it (D35).
@@ -83,7 +83,7 @@ tracker; prompt caching; the response cache switched on; client-side latency; a 
 (recommended for M11).
 
 ## How we will know M10 worked (PR 17)
-**At $0 (CI, `make deploy-plan`, the staging stack; every item is a test, a recorded count or a
+**At $0 (CI, `make plan-deploy`, the staging stack; every item is a test, a recorded count or a
 dated log line):**
 - **Sharded gates fail closed:** dropping one shard's report, duplicating a test id, skipping a
   shard (`if:` false), skipping a canary test or a missing eval-gate verdict each turns the
@@ -105,7 +105,7 @@ dated log line):**
   on `main`, a required check that is red, missing, or not from `ci.yml`'s push run on `main`, a
   failed eval gate, a normal deploy whose database revision is not in the image's history, a
   rollback across a migration not marked "safe with the previous release", production with a
-  digest that has not passed staging's smoke run, any `--live` flag. `make deploy-plan` checks
+  digest that has not passed staging's smoke run, any `--live` flag. `make plan-deploy` checks
   the repository side of the same table (no network, no credentials).
 - **Isolation (hard gate, unchanged):** the canary suite covers every new table (`owner_audit`,
   any purge-role grant), and the smoke run's cross-business probe gets a refusal from the
@@ -169,7 +169,7 @@ sample businesses are health types and the router is off, so every turn hands of
   static test, PR 14); fork pull requests need approval (shesha's setting).
 - **R2 — Agents never deploy anything, never approve or rerun a deployment, never read a
   platform secret, never start a paid call.** They may write the workflow, image stage, Makefile
-  targets, `deploy-plan`, scripts, tests and docs, and run `make deploy-plan` (repository-only:
+  targets, `plan-deploy`, scripts, tests and docs, and run `make plan-deploy` (repository-only:
   no network, no credentials). Agents run `gh` with shesha's login, so a required reviewer is
   not a control against an agent: the controls are D35's (deny rules in Claude Code's
   permissions, a `main`-only Environment, later a separate agent token). Platform command-line
@@ -571,19 +571,20 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 | N3 | Reindex and a model check on deployed stacks (ananya M4) | PR 8, PR 7 | `kb reindex` (human-only) and a per-business count of chunks whose model differs |
 | N4 | A fit-free regression split for intents (kenji B1 (c)) | D23, intents v0.2 | none until v0.2 is planned (decided 2026-12-09); dev is the router's fitting set |
 | N5 | Urgent-queue flood **grouping** for staff attention (D19 (b); zara's PR 9 review) | **decided 2026-12-18** (shesha, Q-N5-1–6 as recommended; section "N5 — m10/queue-grouping"): built before PR 14, diego the API, then sofia the UI; **the API built 2026-12-18** (diego, `m10/queue-grouping`, migration 0019); zara's review applied 2026-12-18 (S1 and privacy accepted, R4 kept with N15); the cost redesign built 2026-12-20 (diego: the fair read bounded, an arrival-order fallback, never the reason for a 503 within the reserve) and accepted by shesha the same day with zara's re-review applied (an arrival walk stays arrival, a deadline-aware budget with a 0.5 s reserve [proposal], `staff_queue_fair_fallback`); the stored round is N16; the UI next | PR 9 built the input side only: per-client windows on session creation and the per-session and per-business message windows, with the red-flag screen before every limit, so the API never drops or delays an urgent hand-off. Nothing groups a burst in the queue: one /48 holds 65,536 /64 client windows, so a burst of planted urgent items can still bury a real one in staff attention (each stays listed, counted and announced). Grouping needs a queue field or column and its UI; due before M11's real traffic |
-| N6 | `kb reindex` against PR 8's follow-up N2 (HEAD pinned to the deployed commit) (sofia's draft, zara's runbook review, 2026-12-17) | PR 14 [proposal for shesha] | a model change is reindex first, then deploy, so the reindex must read the new model from a template the deployed commit does not hold yet. `kb reindex` alone may read a newer `main` template, because it re-embeds stored chunks and reads no corpus file; `kb ingest` stays pinned to the deployed commit |
+| N6 | `kb reindex` against PR 8's follow-up N2 (HEAD pinned to the deployed commit) (sofia's draft, zara's runbook review, 2026-12-17) | PR 14 [proposal for shesha; **still undecided** after PR 14's scoping, 2026-12-23 (D-g); recommended [proposal]: `kb reindex` alone may read a newer `main` template while `kb ingest` stays pinned, the pin a `--deployed-sha` flag checked against HEAD; nothing waits on it in M10, which changes no model] | a model change is reindex first, then deploy, so the reindex must read the new model from a template the deployed commit does not hold yet. `kb reindex` alone may read a newer `main` template, because it re-embeds stored chunks and reads no corpus file; `kb ingest` stays pinned to the deployed commit |
 | N7 | A per-business row-count command (sofia's draft; zara's runbook review, 2026-12-17) | **built 2026-12-18** (diego, `m10/rowcount`; shesha chose to build it now) | PR 17's restore drill, D20 and a dump and restore compare row counts per business, and no command did it (the preflight counts only chunks). A small read-only owner command, business ids from configuration, counts only, to zara's requirements from that review: read-only, as the owner; business ids from the corpus manifests; one `READ ONLY` transaction per business; the canary's table list imported, never copied; counts only, plus "expired hand-offs still holding text" (so a restore's re-blank can be checked); run on both nodes and print the difference; no psql install. Built: `python -m vectapilot_api.rowcount count [--corpus-dir DIR] [--summary FILE]` (runbook §10.5): one node (`VECTAPILOT_MIGRATION_DATABASE_URL`) prints the counts; two (also `VECTAPILOT_RESTORED_DATABASE_URL`, both the owner's, both `db.require_tls` and both this environment's marker) print `restored - source` per cell; every environment (`OWNER_COMMAND_ENVIRONMENTS`). The tables are the shared catalog query the canary and the preflight run (`deploy.catalog`: imported, and compared with the canary's `all_business_tables` on a real database); one `REPEATABLE READ READ ONLY` snapshot per business (`db.business_transaction(..., snapshot=True)`), checked from inside before any count, on an engine with the preflight's session read-only and statement timeout; each count also carries its own `business_id` clause (the local owner skips RLS); expiry as of the source server's `now()` for both nodes. zara's review of it (2026-12-18) applied: the same database twice is refused by its spelling (host case, a trailing dot, a missing database name) and, once connected, by identity (`current_database()` and the postmaster's start time; never `system_identifier`, which a point-in-time restore keeps), never printed (B1); a business not registered on a node is named, and on a deployed environment the verdict is `UNREGISTERED`, exit 1 (S4) [proposal for shesha]; `VECTAPILOT_RESTORED_DATABASE_URL` refused in a deployed API's and the purge job's environment (S2); runbook §10.3 and §10.4 compare before the re-applied commands and any purge (S1, S3) and §10.5 states the manifests' known gap (S5). Verdict `row counts: equal|counted|DIFFER|INCOMPLETE|UNREGISTERED`, exit 0 · 1 · 2. 38 mutants killed by the unit tests (scope, read-only, set_config, the difference logic, the spellings and the identity, registration, the instant, the summary, the refusals) |
 | N8 | `SSLKEYLOGFILE` refused outside the plain environments (zara S6 on the runbook draft, 2026-12-17) | **database part built 2026-12-17** (diego, `m10/sslkeylog`); **Redis part, the remaining Postgres variables and `OPENSSL_CONF` built 2026-12-18** (diego, `m10/redis-tls`; shesha chose to build them now, following #133's two recommendations; zara's review applied); N11-N12, what stayed open, built 2026-12-21 (N13 and N14 built 2026-12-18) | a TLS key log would let a capture of an owner session be decrypted (asyncpg 0.32.0 copies the variable into its TLS context's `keylog_filename`, `connect_utils.py:795-799`, measured in `tests/test_key_log.py`). Built 2026-12-17: `db.require_tls` refuses a set `SSLKEYLOGFILE` (exact name, an empty value included; fixed text, never the value) outside `PLAIN_TRANSPORT_ENVIRONMENTS`, after the URL rule, so the API, every owner command, `kb`, the purge job, `deploy preflight`, `vectapilot-db-provision`, `alembic` and evalrun's entry check inherit it before any engine exists. `SSL_CERT_FILE` and `SSL_CERT_DIR` are not refused for the database: asyncpg loads only `PGSSLROOTCERT` (or `~/.postgresql/root.crt`), never the default verify paths. Built 2026-12-18, **Redis**: redis-py 8.1.0 builds its TLS context with `ssl.create_default_context()` (`redis/asyncio/connection.py:1661`), which reads `SSLKEYLOGFILE` and, through `load_default_certs`, OpenSSL's `SSL_CERT_FILE` and `SSL_CERT_DIR` (a CA planted in either is trusted; measured with an in-memory handshake, pinned in `tests/test_tls_env.py`). Outside the plain environments `Settings._transport_errors` (the API's `create_app`, before any client: the limiter, the session idle window, `/readyz` and the cache store all use clients built there from `redis_url` and `cache_redis_url`) and `cache purge` refuse them and `OPENSSL_CONF` (`transport.redis_tls_env_problem`; `transport.DEFAULT_CONTEXT_ENV_VARS` is the one tuple `config.TLS_ENV_VARS` now is, and `transport.variables_set` the one helper for every such rule). `tests/test_environments.py` pins where Redis clients are built (`main.py`, `cache/config.py`, and the red-team limiter's two, whose URL comes from an app `create_app` built): a new call site fails it (zara's S3). The smoke opens no Redis. **Postgres**: `require_tls` also refuses `PGSSLCRL` (asyncpg loads its file with `load_verify_locations`, so its certificates become trusted CAs: a file holding another CA and a CRL that CA signed made verify-full accept that CA's certificate, measured), `PGSSLMINPROTOCOLVERSION` (replaces asyncpg's TLS 1.2 floor; OpenSSL 3.5.9's security level 2 still refuses TLS 1.0 and 1.1, measured and pinned), `PGSSLMAXPROTOCOLVERSION` (`TLSv1.2` switches TLS 1.3 off) and `OPENSSL_CONF`, after the key log, with fixed text naming the variables. **Both** (zara's S1, measured by her and again here): OpenSSL reads `OPENSSL_CONF` once, at process start, and its `system_default` section reaches every context: `MaxProtocol = TLSv1.2` gave both clients `maximum_version` 771 instead of -1 (pinned in a `python -I` subprocess); her `VerifyCAFile` attempt planted no CA, so today it is a version and cipher change. A deployed API's Settings also report the database's environment rules, so `create_app` names every problem at once; `require_tls` stays the one path for the commands. Not refused, checked: `PGSSLMODE` (asyncpg reads it only without an `ssl` argument, and our URL always passes `ssl=verify-full`), `PGSSLNEGOTIATION` (`direct` keeps verify-full), `PGSERVICE`/`PGSERVICEFILE` (read only with a `dsn`, which SQLAlchemy never passes and the query allowlist refuses), `PGSSLCERT`/`PGSSLKEY` (a client certificate, no change to server verification). Not measured [proposal]: `OPENSSL_MODULES` and `OPENSSL_ENGINES` (where OpenSSL loads providers and engines from) may deserve the same refusal; nothing here shows what they change. The runbook's §3 `unset` names all seven variables and stays as defence in depth |
 | N9 | An explicit environment allowlist for the deploy smoke (zara S7 on the runbook draft, 2026-12-17) | **built 2026-12-17** (sofia, `m10/smoke-allowlist`, shesha's choice to build it before PR 14) | `config.SMOKE_ENVIRONMENTS` = local, test, ci, staging, written out: production is refused first (exit 2, fixed text naming this row), before any origin check, template read or request, with or without a `deploy/env/production.env`; tests cover no template, a valid production template in a temporary repository, and a mutant that adds production (killed). Production stays refused until this row changes; PR 14's refusal table still names it |
-| N10 | An M11 hold that does not travel with the image (zara B3 on the runbook draft, 2026-12-17) | **decided 2026-12-22** (shesha, Q-N10-1–6 each as recommended; section "N10 — m10/m11-hold", drafted by maya): before PR 14 by shesha's choice of next task; **built 2026-12-23** (diego, `m10/m11-hold`: migration 0020, expand-only, head; `owner m11-hold open\|close\|status`; the purge's file-or-database hold; runbook §4.4, §4.5, §6, §8, §10.4; ADR 0021 amended), zara reviews | the scheduled purge reads `m11_window_open` from the deployed image, so a rollback to an older SHA can close an open window and the next purge deletes held rows. The proposal moves the binding hold into the database (a hold on `business_switches`, a statement trigger that refuses the purge role's writes for a held business, so an older image's purge fails loudly for it and purges nothing there) with an audited `owner m11-hold` command. The runbook's §4.4 check and PR 14's planned refusal stay until PR 17's rollback drill has shown the database hold stopping an older image on staging (Q-N10-6 (a)). zara's review (2026-12-23): B1 closed in 0020 by AFTER statement triggers, Q2 HEAD only (both shesha, as recommended; section §8). **For PR 14:** its rollback check must accept exactly 0020's qualified "safe with the previous release: yes, with one intended difference" (zara N7) |
+| N10 | An M11 hold that does not travel with the image (zara B3 on the runbook draft, 2026-12-17) | **decided 2026-12-22** (shesha, Q-N10-1–6 each as recommended; section "N10 — m10/m11-hold", drafted by maya): before PR 14 by shesha's choice of next task; **built 2026-12-23** (diego, `m10/m11-hold`: migration 0020, expand-only, head; `owner m11-hold open\|close\|status`; the purge's file-or-database hold; runbook §4.4, §4.5, §6, §8, §10.4; ADR 0021 amended), zara reviews | the scheduled purge reads `m11_window_open` from the deployed image, so a rollback to an older SHA can close an open window and the next purge deletes held rows. The proposal moves the binding hold into the database (a hold on `business_switches`, a statement trigger that refuses the purge role's writes for a held business, so an older image's purge fails loudly for it and purges nothing there) with an audited `owner m11-hold` command. The runbook's §4.4 check and PR 14's planned refusal stay until PR 17's rollback drill has shown the database hold stopping an older image on staging (Q-N10-6 (a)). zara's review (2026-12-23): B1 closed in 0020 by AFTER statement triggers, Q2 HEAD only (both shesha, as recommended; section §8). **For PR 14:** its rollback check must accept exactly 0020's qualified "safe with the previous release: yes, with one intended difference" (zara N7). **Decided 2026-12-23 (shesha, D-f (a))** and built in PR 14a (`deploy/chain.py`: the reviewed table `QUALIFIED_SAFE` holds 0020's line alone, and `rollback_problems`, which PR 14e's check job calls) |
 | N11 | `PGSSLROOTCERT` required and pinned (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-21** (diego, `m10/tls-pins`; shesha chose to build them before PR 14): `transport.postgres_root_cert_problem`, last in `db.require_tls` (after N13) and in a deployed API's Settings: outside local, test and ci `PGSSLROOTCERT` must be an absolute path (asyncpg 0.32.0 has no special value: `system` and `~/…` are relative file names there) to a regular file, never a symbolic link (`lstat`, then `O_NOFOLLOW` and `fstat`; at most 64 KiB, read once), of strict PEM certificate blocks only, and **every** certificate's DER must hash to `VECTAPILOT_DATABASE_CA_SHA256` (`hmac.compare_digest`; any-match would let a second CA ride along, since asyncpg trusts each one); the pin is in `deploy/env/staging.env`, **empty** `[to verify on the day; shesha]`, so the deployed check, `evalgate release --environment <env>` (both levels, that environment's template only) and the deploy smoke (exit 2) refuse until it is filled; TOCTOU noted (asyncpg re-reads the file per connection; N17's `cadata` closes it). zara's review, applied 2026-12-21 in the same commit: a deployed database URL must name a network host (`postgres_tls_problem`, S1: hostless, asyncpg reads `PGHOST` or tries Unix sockets, `connect_utils.py:562-574`, `644-648`, which never start TLS, `1079-1080`, `1142-1144`; with a host named `PGHOST` is never read, so it is not refused), `evalgate release` takes a required `--environment` (S2), the END line ends its line or the file (N1), one case per surviving mutant and the FIFO test under a join timeout (N2), and a group- or world-writable CA file is refused (N5); `tests/test_root_cert.py`, `tests/test_transport.py`; mutation: 65 of 68 killed (S1 6, S2 10, N1 3, N5 5, zara's Z1-Z9 6 of 9 and the 35 before), the 3 left equivalent: Z3 (a space in a base64 line still fails strict decoding), Z8 (the pin is lowercase before the compare) and Z9 (`x509_ca <= 1` differs only for a block of two non-CA certificates, refused by the pin instead; no non-CA test certificate without a key) | outside local, test and ci, require `PGSSLROOTCERT` set and non-empty: otherwise asyncpg falls back to `~/.postgresql/root.crt` (`connect_utils.py:704-713`), and an empty value counts as unset there. Pin the CA by its SHA-256 fingerprint in the `deploy/env/` template, not only by its path, since the variable is the trust anchor itself and the environment chooses it |
 | N12 | The deploy smoke's TLS environment (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-21** (diego, `m10/tls-pins`; shesha chose to build them before PR 14): `smoke.target.tls_env_problem` refuses `SSL_CERT_FILE`, `SSL_CERT_DIR` and `OPENSSL_CONF` (an empty value included; `transport.variables_set`) on any `--environment` but local, test and ci, once the target is checked and before any request: exit 2, `deploy smoke: refused: …`; `SSLKEYLOGFILE` is not refused, since only `ssl.create_default_context()` copies it and the smoke's client (`cli.smoke_client`, a `truststore.SSLContext`) never does (measured in `tests/smoke/test_tls_env.py`), and a key log could expose the smoke's synthetic traffic but never make it pass; this OpenSSL 3.5.9 build (Python 3.12.15) has no built-in `SSLKEYLOGFILE` support (a plain `SSLContext` with the variable set writes nothing), and `SSL_CERT_URI` and `SSL_CERT_PATH` (OpenSSL 3.2+ names) plant nothing here, measured 2026-12-21 against a positive control (`SSL_CERT_FILE`, `SSL_CERT_DIR` trusted the planted CA in the same probe; zara's N3): PR 14 re-checks the four if its runner's Python or OpenSSL differs, and runs the smoke as `python -I -m vectapilot_api.smoke …` [proposal] so no `PYTHON*` variable or the working directory can change what is imported; mutation: 9 of 9 killed | the smoke's client passes `trust_env=False` and never writes a key log, but on Linux (PR 14's runner) truststore loads OpenSSL's default CA paths (`truststore/_openssl.py:36-38`), which honour `SSL_CERT_FILE` and `SSL_CERT_DIR`, and OpenSSL applies `OPENSSL_CONF`. On non-local targets refuse those three: the risk is a faked green smoke |
 | N13 | `~/.postgresql/root.crl` (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-18** (diego, `m10/redis-local`; shesha asked to build it next): `db.require_tls` refuses the path's existence (never its contents; asyncpg's `Path.home()`) last, after the URL and the variables, and a deployed API's Settings report it (`transport.postgres_root_crl_problem`, `tests/test_root_crl.py`; with `HOME` unset both read the password database's home, zara's S1); zara's review applied; mutation: 18 of 18 killed (diego's 17, zara's Z1); PR 14 must never set `HOME` to a writable directory (runbook §17) | with `PGSSLCRL` unset asyncpg loads this file like `PGSSLCRL`, so its certificates become trusted CAs. Inert in the image (`useradd --no-create-home`, `Dockerfile:26`); on an owner's machine, outside local, test and ci, refuse when `PGSSLCRL` is unset and the file exists (cheap) |
 | N14 | L1: a local-host rule for Redis, like Postgres's N3 (zara's review of N8's follow-up, 2026-12-18) | **built 2026-12-18** (diego, `m10/redis-local`; shesha asked to build it next): `transport.redis_local_problem` in `Settings._transport_errors` and `cache purge`; the host read as redis-py reads it (`redis_host`, shared with `redis_server`) and compared exactly, no `inet_aton` spelling, trailing dot, whitespace or other loopback address, and no `host` in the query (`tests/test_redis_local.py`, also through Settings as pydantic writes the URL); `::1` dropped on zara's review (no repo URL uses it; the allowlist must equal the hosts the repo's own URLs use, scanned by glob); accepted risk: outside compose `redis` and `redis-cache` resolve through DNS (zara's N7); zara's review applied; mutation: 28 of 28 killed (diego's 24, zara's Z2-Z5) | in local, test and ci any Redis host is accepted, and `CacheCliSettings.environment` defaults to `"local"`, so `unset VECTAPILOT_ENVIRONMENT` with a real Valkey URL and `SSLKEYLOGFILE` skips both rules. Fix: `redis_local_problem` (`redis://` to 127.0.0.1, ::1, localhost, redis or redis-cache only) in Settings and `cache purge`. Not built in `m10/redis-tls`: the repo's own local URLs (compose, CI, Makefile, `.env.example`, the MCP tests) fit the allowlist, but the API's tests use about twenty other hosts (`redis://h`, `cache.example`, `valkey`, `10.0.0.5`, and `redis_server`'s normalisation cases such as `2130706433` and `%52EDIS`), so it needs its own reviewed change |
 | N15 | The purge role's blank-only rule back for the network key: `client_group IS NULL` in `purge_blanks_expired_text`'s WITH CHECK (R4's contract step; zara's N5 review, decided by shesha 2026-12-18) | after PR 17's rollback drill, once no rollback can reach a release older than 0019 (diego) | 0019 left the key free in the WITH CHECK so the previous release's purge keeps running during a rollback (R4: under the stricter check every expired row holding a key would refuse 0018's statement, rolling back the whole business's purge, deletes included). Once no rollback can reach a release older than 0019, a new migration adds `client_group IS NULL` to the WITH CHECK, restoring 0018's rule that the purge role can only blank, at no cost: this release's purge NULLs the key, and so will every later one. `tests/test_migration_0019.py`'s `test_r4s_stated_cost_the_role_may_write_a_key_beside_a_full_blank_and_nothing_else` turns red then and is replaced by the new migration's test. |
 | N16 | N5's stored round per row with promoted heads (§2 (b) of "N5 — m10/queue-grouping"; ledgered by shesha 2026-12-20 on zara's re-review) | after PR 17's staging re-measure, if the crossover with the 2 s bound comes too early (diego) [proposal for shesha] | the built fair read grows with a business's open rows (laptop numbers: the 2 s bound is reached between 172,800 and 259,200 open urgent rows, two to three days of an unworked flood at the session cap; past the reserve, around a million rows by zara's arithmetic, not measured, even the arrival fallback reaches it). A stored round read from an index measured 72 ms (one key) and 3 ms (a key per row) for page, marks and sizes at 259,200 rows, as a rolled-back prototype. Its five open questions, shesha's before it is built: (1) concurrent first items of one network tie at round 1 (an attacker's burst at a new key's first second counts several times in I2) unless the read demotes a non-head by an `EXISTS` head check or the insert serializes per key; (2) a raise keeps its round from another rank, and concurrency can invert two later items, so I5 holds only up to such swaps; (3) `group_position` becomes the round, not "k of n"; (4) S17's insert computes the round (an index on the key, a per-key max), 2 to 3 more indexes, and the purge NULLs the round with the key; (5) the resolved view's order. It also worsens S1: a later item keeps the round it arrived with |
-| N17 | The database CA pin across rollbacks, its scope and its loading (zara's S3 and ledger note on N11, 2026-12-21) | PR 14 [proposal for shesha] | (a) [to verify on the day] whether DigitalOcean's managed Postgres CA is per project or per cluster (one pin or one per environment; whether a restore to a new node, runbook 10.3, brings a new CA); (b) decide whether a rollback renders the pin from the target SHA's template or from `main`'s current one, as N6 did for `kb reindex` (runbook 4.4 gains the pin comparison now; a target SHA from before N11 has no pin and cannot connect); (c) build an `SSLContext` per engine from the bytes the check read (`cadata`, `minimum_version` TLS 1.2, `verify-full`'s hostname check) passed as `connect_args={"ssl": ctx}`, so asyncpg never re-reads the file and N11's TOCTOU window closes; (d) one pin now, and a CA-rotation step in the runbook (two pins during the overlap, or a two-step deploy) once the provider's rotation is known |
+| N17 | The database CA pin across rollbacks, its scope and its loading (zara's S3 and ledger note on N11, 2026-12-21) | PR 14; **(b) decided 2026-12-23** (shesha, D-h (b)(i)): a rollback uses the target SHA's pin and is refused when it differs from `main`'s (roll forward instead), with the CA PEM baked into the image, root-owned and 0444, and a test that its DER hash equals the pin (PR 14b, 14e); (a) and (d) stay [to verify on the day]; (c) `cadata` recommended before the first deploy (diego, a database test) | (a) [to verify on the day] whether DigitalOcean's managed Postgres CA is per project or per cluster (one pin or one per environment; whether a restore to a new node, runbook 10.3, brings a new CA); (b) decide whether a rollback renders the pin from the target SHA's template or from `main`'s current one, as N6 did for `kb reindex` (runbook 4.4 gains the pin comparison now; a target SHA from before N11 has no pin and cannot connect); (c) build an `SSLContext` per engine from the bytes the check read (`cadata`, `minimum_version` TLS 1.2, `verify-full`'s hostname check) passed as `connect_args={"ssl": ctx}`, so asyncpg never re-reads the file and N11's TOCTOU window closes; (d) one pin now, and a CA-rotation step in the runbook (two pins during the overlap, or a two-step deploy) once the provider's rotation is known |
 | N18 | One CPython patch release for the local run, CI and the images (#139's CI failure; shesha chose to pin one patch, 2026-12-22) | **(#140) built 2026-12-22** (sofia, `m10/python-pin`; zara's review applied): 3.12.15 everywhere but the deploy image. **(B) built 2026-12-22** (sofia, `m10/python-3.12.16`; zara's review applied): every pin on 3.12.16 with uv 0.13.9. **shesha decided 2026-12-22:** CI may download uv's managed CPython from releases.astral.sh (a CI dependency; no setup-uv `cache-python` and no `UV_PYTHON_CACHE_DIR`, so every copy is downloaded and hash-checked; still uv 0.13.9's default mirror); **(B)**: bump uv and move every pin to 3.12.16 before PR 14's first deploy; **M3's window (D3): record, don't wait**: every eval harness's run metadata records the interpreter (`platform.python_version()`; convoeval's as `driver_python_version`, the driver's, since the API it measures is another process, zara's S2), never in a fingerprint, a verdict or a ledger (`vectapilot_api/interpreter.py`). That rule also covers `.python-version`: it is not mapped in `evals/thresholds.json`'s `path_map` (zara's D3), so an interpreter bump does not make a run stale; each run states its own. **Proposal [for shesha]:** `evalgate release` prints each baseline's recorded interpreter next to the pin, information only. **The Mac's uv** (shesha, 2026-12-22): a pinned uv 0.13.9 from the release tarball (`uv-aarch64-apple-darwin.tar.gz`, sha256 `5aeca67f2283f75235de40d0bd9c0a5bbc5fce23b6d48b3bf9fa1b2db08382ca`, equal to its release `.sha256` and to setup-uv's table; the `uv` binary inside, sha256 `0e17c316d23b33b4e840669f516f5cb7f5c1faa816ebd3824052ab50082ecefb`) into `~/.local/bin`, then `brew uninstall uv` (Homebrew's formula is 0.14.0, with no 0.13 formula); only after this PR merges, by the lead. **Order (zara):** the Mac's uv is swapped right after the merge and before any M2 or M3 live run; until it is, local commands on main cannot get 3.12.16 from uv 0.12.24. The first `uv sync` on the 3.12.16 pin re-points uv's shared `cpython-3.12` link, so every 3.12 venv on the Mac then runs 3.12.16 (shesha: after the merge). zara's notes for (B) checked: uv 0.13's changes (Python 3.15 as the default of an unpinned request: our pins are exact; the new cache format; `tar-codec`: we publish no sdist), `uv_build>=0.13.9,<0.14.0` in both pyprojects, both locks re-locked with uv 0.13.9 and unchanged byte for byte (`uv lock --check` passes), a fresh `python:3.12.16-slim-trixie` index digest (`d3483490…0c14`, created 2026-12-19) from two sources. setup-uv does **not** fail closed on an unknown uv: v10.4.0 at our SHA lists 0.13.0-0.13.9 in `known-checksums.json`, and for a uv missing from it `checksum.ts` falls back to the manifest's checksum (fails open; it throws only when neither has one), so `tests/deploy/test_dockerfile_deploy.py` refuses a `version` newer than the newest listed for the pinned SHA (zara's N2). **Open:** ananya's A5 (M3 PR 5) is narrowed: a vector run.json now has M2's keys plus `python_version`, which M2's own `RunInfo` at 4140a48 (`extra="forbid"`) would refuse | #139 passed the full local run on uv's managed CPython 3.12.15 and failed on CI, where uv picked the runner's `/usr/bin/python3.12` (3.12.3): `base64.b64decode(validate=True)` treats excess padding differently in the two. (#140) Built: both `.python-version` files `3.12.15` (`requires-python` stays `>=3.12`, locks unchanged); ci.yml's workflow-level `UV_PYTHON_PREFERENCE: only-managed`: every uv job (lint, eval gate, the 4 shards, `api`, `mcp`) downloads the python-build-standalone build (32.7 MiB per job, measured on #140's CI), checked against the SHA-256 built into uv 0.12.24, and never uses a system interpreter; no new action. (B) Built: both files `3.12.16`, uv 0.13.9 on CI and in both images, the same rules. One CPython release, not one OpenSSL, SQLite or expat: locally and on CI python-build-standalone's (#140, 3.12.15 here: OpenSSL 3.5.9, expat 2.8.5, SQLite 3.53.1), in the images Debian's; `deploy_image_check.py` prints the image's as `info:` lines, never a gate (zara's S3). Both images on one `python:3.12.16-slim-trixie` digest and one `ghcr.io/astral-sh/uv:0.13.9` digest (the dev image's uv by digest too, read with `docker buildx imagetools inspect` and the registry's API, its SLSA provenance checked with `gh attestation verify`); uv 0.13.9's macOS binary checked against its release `.sha256` and setup-uv's `KNOWN_CHECKSUMS`. Local 3.12.16: OpenSSL 3.5.9, expat 2.10.0, SQLite 3.53.1 (measured 2026-12-22). Guards: `tests/test_python_pin.py` (the interpreter, both pins equal, both Dockerfiles' tags; `Dockerfile.deploy` equal to the pin since (B), and all four Python stages on one tag and digest (S1's exception test replaced); no uv mirror, download list, Python download cache (`UV_PYTHON_CACHE_DIR`, zara's N2 for (B)), TLS or managed-Python override in ci.yml, no interpreter option on a uv call, and no `[tool.uv]` download list or mirror or `uv.toml`, N1; one `sed` for both images' runtime tags, `--platform=` read, an ARG tag refused, N2); the MCP server's own; the `api image` job compares the dev image's interpreter with its runtime tag (S2) and `deploy_image_check.py --python-version` the deploy image's (both builds `--target runtime`, N2); the API jobs print their release (N5); one uv tag and digest in both images, equal to every setup-uv `version`, which must not pass the pinned SHA's checksum table (N2 for (B)); the latency report's provenance from one helper with its own test (N1 for (B)). `scram.parse_verifier` takes canonical base64 only, as `transport` since b3c4d73 (N4) |
+| N19 | `evalgate/repo.py`'s `_git` runs git with the caller's whole environment (zara's N3 on PR 14a, 2026-12-23; pre-existing, shared by the release check and `deploy plan`) | PR 14d [proposal, not fixed in 14a] | a `GIT_DIR`, `GIT_INDEX_FILE` or `GIT_WORK_TREE` in the environment points the HEAD reads at another repository or index, and in a partial clone `git cat-file` may lazy-fetch a missing blob from the remote (a network call). Before the deploy workflow calls either check: run git with a scrubbed environment (no `GIT_*` variables but the ones set on purpose) and `GIT_NO_LAZY_FETCH=1`, with a test for each |
 
 **Contradictions the sweep found, and how this plan resolves them (decided 2026-12-09 with the D-numbers named):**
 1. A paid gate or judge "in CI" vs ADR 0007 → R1 and D21: the CI gate is $0; paid runs stay
@@ -609,7 +610,7 @@ it. Every D-number was decided on 2026-12-09 as recommended, so each placement s
 13. PR 8's "staging only" owner CLIs vs PR 5's "absent from every local-only set" → one named
     exception, `SANDBOX_RESET_ENVIRONMENTS`, under D11; `tooleval` keeps its own set;
     `export-candidates` refused on deployed stacks (leo M1, zara M5).
-14. A "no network, no credentials" `deploy-plan` that also compares database heads and
+14. A "no network, no credentials" `plan-deploy` that also compares database heads and
     predicts a digest → repository-only checks; the online ones move to the workflow and the
     release task (zara M7, leo M3, noah M8, sofia M4).
 15. "Refuse an older alembic head than the database's" vs rollback → the release task's
@@ -1196,7 +1197,7 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   neither SUPERUSER nor BYPASSRLS; RLS and FORCE on every table with `business_id` (the canary
   catalog query); the database's alembic revision against the image's history (normal or
   rollback mode, PR 14); PR 5's database marker equals the target environment. It runs inside
-  the release task, which is where the database comparison lives (not in `make deploy-plan`).
+  the release task, which is where the database comparison lives (not in `make plan-deploy`).
 - **Text search by behaviour, not by a locale string** (ananya M1; ADR 0014; 0005's "Locale
   (M10)" note). A string compare of `lc_ctype` fails on a harmless spelling difference (local
   spells it `en_US.utf8`, managed services differently), misses the ICU and builtin locale
@@ -1251,7 +1252,7 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   D11 (a) it runs from shesha's machine, reading `data/sample/<business>/` from shesha's
   working copy, so the image needs only the manifests (sofia M11).
 - **The embedder matches the deployed API's** (ananya M4): the CLI reads provider, model and
-  dimension from the committed per-environment env template that `deploy-plan` validates, and
+  dimension from the committed per-environment env template that `plan-deploy` validates, and
   refuses any other, never from the local `Settings`. A mismatch (for example `voyage-4`
   against `voyage-4-lite`) would make every search raise `ReindexRequired`, which the widget
   turns into a silent hand-off. A re-run is safe: ingestion is idempotent (`kb/service.py`).
@@ -1319,7 +1320,7 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     writes a refused row.
   - `python -m vectapilot_api.kb ingest|reindex` (`kb/cli.py`, `kb/spend.py`): app role under
     RLS, the embedder from `deploy/env/<environment>.env` read from HEAD (`deploy/envtemplate.py`,
-    the minimal format [proposal] until PR 14's `deploy-plan`; only `staging.env` exists and
+    the minimal format [proposal] until PR 14's `plan-deploy`; only `staging.env` exists and
     names the fake); a paid template needs `--max-usd`, shesha's own key, no TLS variable and the
     cap typed again (asked last, zara N7); every request reserved before it is sent. No separate
     `approve`: approval is the manifest's status (ADR 0010). They write no audit row (the app role
@@ -1617,6 +1618,138 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
 - **Window:** may merge.
 
 ## PR 14 — `m10/deploy-workflow` (sofia; noah the gate wiring, diego the release task, zara reviews) · L · after PR 4, PR 7, PR 13 and D35's deny rules (shesha's settings) · [D1, D6, D8, D19, D35]
+- **Decided 2026-12-23 (shesha; from sofia's read-only scoping of PR 14 at 621e4fd, each as
+  recommended).** Round 1:
+  - **Split** into five PRs, built in this order: **14a** `m10/plan-deploy`, the repository-only
+    dry run (built below); **14b** the DigitalOcean app spec renderer; **14c** the release task
+    (diego; one database test, after the Mac's restart); **14d** `deploy.yml` and a DigitalOcean
+    client; **14e** the Deployments record and the rollback refusals (a target older than the
+    release command among them).
+  - **Talking to DigitalOcean** (rule 11): its REST API through the Python standard library
+    (read the app spec, update it, wait for the deployment); no action, no `doctl`, nothing new
+    installed.
+  - **D-a (a):** the dry run's target is **`make plan-deploy`**. D35 (a)'s deny rule `make
+    deploy*` also matches `make deploy-plan`, and a deny rule always wins over an allow rule.
+  - **D-f (a):** a rollback may cross a migration whose R4 line says plain `yes`, or 0020's exact
+    `yes, with one intended difference` for 0020 only, from a reviewed table
+    (`deploy/chain.py`'s `QUALIFIED_SAFE`); a missing line, `no` or any other qualifier is
+    refused (ledger N10, zara N7).
+
+  Round 2:
+  - **D-b (a):** a standard-library renderer, a committed facts file with the on-the-day values
+    empty, and a committed golden rendering with a drift test (PR 14b).
+  - **D-c (a):** `FORWARDED_ALLOW_IPS`, `PGSSLROOTCERT` and `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`
+    live in the facts file; the env template's grammar (`VECTAPILOT_` names only, no commas)
+    stays as it is.
+  - **D-d (a):** secrets are set once in DigitalOcean's console, and the workflow copies the live
+    spec's encrypted values (it never sees plaintext); (b) GitHub Environment secrets are the
+    fallback if `app:read` does not return them [to verify on the day].
+  - **D-e (a):** the release task is DigitalOcean's PRE_DEPLOY job in the widget app, not a
+    GitHub job (so the R4 range check, which needs the newer migrations the target image does not
+    hold, runs in the check job: PR 14e).
+  - **D-h (b)(i)** (ledger N17): a rollback uses the target SHA's database CA pin and is refused
+    when it differs from `main`'s (roll forward instead); the CA PEM is baked into the image,
+    root-owned and 0444, with a test that its DER hash equals the pin. N17 (a) and (d) stay [to
+    verify on the day]; (c) `cadata` is recommended before the first deploy.
+  - **D-j (a):** a smoke exit 1 turns the run red and prints the `make rollback` line for shesha,
+    with no automatic rollback until two green runs by hand (as D6); exit 2 alerts without a
+    rollback; the smoke runs as `python -I -m vectapilot_api.smoke …` (ledger N12).
+  - **D-k (a):** the workflow's `environment` input accepts production, and the check job refuses
+    it (no `deploy/env/production.env`, no staging smoke record), so the refusal stays testable.
+  - **D-l:** D35 (b), the separate agent token, must exist before shesha stores the DigitalOcean
+    token as an Environment secret; it no longer blocks PR 14's merges (a merged workflow can
+    deploy nothing until that secret exists).
+  - **Still proposals, undecided:** D-g (ledger N6, not blocking: no model change in M10;
+    recommended: `kb reindex` alone may read a newer `main` template while `kb ingest` stays
+    pinned, the pin a `--deployed-sha` flag checked against HEAD) and D-i (how the purge schedule
+    alerts on exit 1 [to verify on the day]; recommended: a DigitalOcean alert on the job's
+    failure if the platform has one, else a runbook check on staging with an automatic alert
+    required before production; 14b leaves a placeholder in the spec).
+
+  Round 3 (shesha, 2026-12-23, after zara's read-only review of 14a, each as recommended):
+  - **Q1:** a migration marked "safe with the previous release: no" is a **refusal on a normal
+    deploy** too, until a two-step release is designed and recorded (none exists; 0013–0020 all
+    say `yes`): the release job migrates before traffic moves, while old instances still serve.
+  - **Q2:** adding or changing a row of the reviewed qualified-line table
+    (`deploy/chain.py`'s `QUALIFIED_SAFE`) needs a **dated decision by shesha in the same
+    change**, as a loosened threshold does: `scripts/thresholds_gate.py` (`make
+    thresholds-check`, CI's `api eval gate (thresholds, datasets)`) treats the table as a gate
+    constant, subject `constant:chain.QUALIFIED_SAFE`, decision entries in
+    `evals/thresholds.json`'s `decisions`. 0020's row is recorded as
+    `d-2026-12-23-r4-qualified-0020` (D-f (a)).
+- **Built: PR 14a (sofia, 2026-12-23, `m10/plan-deploy`; proposals where marked):**
+  `python -m vectapilot_api.deploy plan --environment staging|production` and `make plan-deploy
+  ENV=…` (`deploy/plan.py`, `deploy/chain.py`, `deploy/settingsprobe.py`). No network,
+  credential, database, model or image build. It reads the data it judges (migrations,
+  `deploy/schema.py`, the template) as HEAD's files through git (`evalgate.repo`); its own code
+  (the plan, the chain parser, the child probe, the reviewed table, `config` and the startup
+  rules) is imported from the working tree, so **a tracked file that differs from HEAD is a
+  reason** (zara's S1; as `evalgate release` refuses one): commit or stash first.
+  - **`make plan-deploy`** checks `ENV` in make before any shell runs (zara's S2): read with
+    `$(value ENV)` (never expanded, so `ENV=$(shell …)` runs nothing in make either), one word,
+    `staging` or `production`, and only that checked word reaches the recipe. A test runs make
+    with backticks, `$$(…)`, `$(shell …)`, a broken quote and a `;`, as an argument and from the
+    environment, and asserts nothing ran.
+  - **Chain:** HEAD's `apps/api/migrations/versions/*.py` parsed with `ast`, never imported: one
+    base, every parent known, no branch, one head, no merge (`down_revision` a tuple or list), no
+    `branch_labels` or `depends_on`, every migration reachable from the base, each revision once
+    and each file named `<revision>_…`; the four fields bound only by one plain module-level
+    assignment (a binding in a function, loop, `global`, import or tuple target is refused,
+    zara's N2); every problem listed. The image's `SCHEMA_HISTORY` (HEAD's `deploy/schema.py`,
+    also by `ast`) must be that chain. What Alembic itself makes of the files stays CI's check
+    (`tests/deploy/test_schema.py::test_the_history_is_alembics_chain_oldest_first`).
+  - **R4:** one line of exactly `**Safe with the previous release: <answer>** (R4)`, alone or
+    followed by `. ` and prose (as all eight real lines are), judged by D-f (a)'s table; the
+    phrase "safe with the previous release" must occur **exactly once** in the docstring,
+    counted as occurrences with case and whitespace folded, not as lines (zara's B1: a second
+    answer or a "not safe with the previous release" on the same line was read as `yes`). What
+    the prose says is the reviewer's to judge. `no` is a reason (Q1). **0001–0012 carry no line
+    and are a note, not a reason [proposal]** (a test
+    pins the set and the plan requires it to be the chain's first twelve): they predate R4
+    (2026-12-09) and are frozen, and no rollback range reaches them, since no deployed database
+    is below the first deploy's head (0020 or later) and 14e refuses older targets.
+    `rollback_problems` (built here for 14e) still counts a before-R4 migration as not safe, so
+    the note can never become a pass.
+  - **Template:** HEAD's `deploy/env/<environment>.env` (grammar, embedder through the catalog);
+    an empty database CA pin is a reason, [to verify on the day] (ledger N11); a missing
+    `VECTAPILOT_STAFF_PUBLIC_ORIGIN` is a note. `ALLOWED_NAMES` is **not** widened: 14a needs no
+    new name, and D18's limits, D16's sizing and the rest are 14b's.
+  - **Settings:** the API's own startup rules (`Settings`, `require_api_paid_provider_opt_in`,
+    `require_guard_config`, `require_public_origin`, `require_deployed_settings` and the
+    embedding catalog, in `create_app`'s order) for both surfaces, against the template with two
+    placeholder URLs on `.invalid` hosts. They run in a **clean child process** of the same
+    interpreter (`python -I`, an empty temporary folder, `HOME=/nonexistent`, nothing but the
+    template, the placeholders and `VECTAPILOT_SURFACE`), not in-process as first written: these
+    rules read the process environment directly (proxy trust, TLS variables, provider keys, the
+    owner's, purge and restored URL names, `~/.postgresql/root.crl`), so in-process they would
+    describe the caller's shell, not the deploy.
+  - **Refusal table:** seven refusals shown refusing a fixture and accepting its good twin (a
+    non-deployed environment, an unknown database revision on a normal deploy, a rollback across
+    a migration not marked safe, a migration marked `no` on a normal deploy (Q1), settings the
+    target refuses, a provider key, the smoke on production); eight listed as later (PR 14d,
+    14e). A fixture that stops refusing is a reason.
+  - **Exit codes:** 0 passed · 1 refused (every reason printed) · 2 cannot run (bad arguments, a
+    provider key in the environment, git, the probe, an unexpected error: its type only). Last
+    line `deploy plan: passed (<environment>)` or `deploy plan: REFUSED (<n> reasons)`, or the
+    one line `deploy plan: cannot run: <why>`, bad arguments included (zara's N1: `plan` has
+    its own parser, so argparse's complaint becomes that line on stdout; `--help` still prints
+    help and exits 0); nothing printed before every step finished.
+    `make` turns any failing recipe into its own exit 2, so a caller that needs 1 vs 2 (PR 14d)
+    runs the module, not the target.
+  - **Staging today** (2026-12-23, HEAD 621e4fd): `REFUSED (8 reasons)`: the empty CA pin, and
+    seven startup rules that 14b's facts file and template answer (`public_origin`,
+    `PGSSLROOTCERT`, the retention folder, D18's seven limits, D16's two sizing settings,
+    `trace_store`, the proxy trust). That is the honest state of the repository, not a fault.
+  - **Tests:** `tests/deploy/test_chain.py`, `tests/deploy/test_plan.py` (temporary git
+    repositories, an injected probe, three real child runs, make with hostile values; no
+    database) and Q2's in `tests/test_thresholds_gate.py`. Mutation (2026-12-23): 34 of 34
+    mutants killed at first, among them a looser or misplaced qualifier, a missing line counted
+    safe or exempt, a second R4 line ignored, a branched chain, a second head or base, a merge
+    `down_revision`, the rollback range off by one at either end, and a refusal-table row that
+    stops refusing; after zara's review (2026-12-23), 24 of 24 more: B1 6
+    (lines counted instead of occurrences, no whitespace fold, a second occurrence allowed, the
+    tail widened three ways), S2 5 (`ENV` expanded, no one-word check, any word accepted, the
+    recipe given `ENV`, the guard removed), Q2 6, N2 2, S1 2, N1 1, Q1 2.
 - **Proxy trust through the environment only** (PR 9, D19 (b)): each app spec sets
   `FORWARDED_ALLOW_IPS` to the platform proxy's addresses or networks, read on the day [to verify],
   and the run command adds no `--forwarded-allow-ips`, `--uds`, `--fd` or `--no-proxy-headers`
@@ -1633,16 +1766,22 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
 - **Jobs** (zara M7, sofia M2): no job both builds and holds a deploy credential.
   1. **check** (no environment, read-only): the SHA is on `main`; every required check on it is
      green **and comes from `ci.yml`'s `push` run on `main` by `github-actions`** (not just any
-     check run with the right name); PR 4's `release --level demo` passes here as a step; the
+     check run with the right name); PR 4's `evalgate release --level demo --environment <env>`
+     passes here as a step (`--environment` required since ledger N11, zara's S2); the
      digest CI pushed for that SHA is read only from that verified `ci.yml` push run on `main`,
      from its `deploy-image-digest` artifact (`actions/download-artifact` with that run's
      `run-id`; zara's PR 13 review, S1), never from the SHA tag: the tag is a label, not a
      record (any same-repo branch with its own workflow can overwrite it), and the image is
      never built here; for production, that digest has a passed staging smoke run in the
      deploy history.
-  2. **release** (the environment; the release task from that digest, both database URLs as
-     job-scoped variables, R5): preflight (PR 7), then, in `deploy` mode, `alembic upgrade head
-     && vectapilot-db-provision`; in `rollback` mode (sofia B1), when the database's revision is
+  2. **release** (DigitalOcean's PRE_DEPLOY job in the widget app, D-e (a); the release task
+     from that digest, with the owner's, the app's and the purge role's URLs
+     (`VECTAPILOT_MIGRATION_DATABASE_URL`, `VECTAPILOT_DATABASE_URL`,
+     `VECTAPILOT_PURGE_DATABASE_URL`, PR 11) and `VECTAPILOT_APP_CONNECTION_LIMIT` as job-scoped
+     variables, R5): preflight (PR 7), then, in `deploy` mode, `alembic upgrade head &&
+     vectapilot-db-provision`, whose one line must end `; database marked` (N3; today
+     `vectapilot_app: login enabled, password set; vectapilot_purge: login enabled, password set;
+     database marked`); in `rollback` mode (sofia B1), when the database's revision is
      not in the image's history, no `upgrade`: it checks that every migration since the target
      digest's head was marked "safe with the previous release: yes" (R4) and runs only
      preflight and `vectapilot-db-provision`. For production a point-in-time recovery timestamp
@@ -1667,10 +1806,11 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
      artifact (sofia m5); deployed digests are exempt from registry garbage collection.
 - **Make targets:** `make deploy ENV=staging|production [SHA=…]` (wraps `gh workflow run` and
   `gh run watch` on `main`; shesha's, D8 and D35); `make rollback ENV=… TO=<sha>` (`mode=rollback`).
-  **`make deploy-plan ENV=…`** checks the repository only, so agents may run it (no network, no
-  credentials, no image build): the code's alembic head and a linear migration chain; each
-  migration's "safe with the previous release" line; `Settings` validation, run in-process with
-  `uv run`, against a committed non-secret env template with placeholder secrets; the rendered
+  **`make plan-deploy ENV=…`** (D-a (a); built in PR 14a, above) checks the repository only, so
+  agents may run it (no network, no credentials, no image build): the code's alembic head and a
+  linear migration chain; each migration's "safe with the previous release" line; `Settings`
+  validation, run with the API's own code in a clean child process, against a committed
+  non-secret env template with placeholder secrets; the rendered
   platform spec; the refusal table on fixtures. It reports the SHA and CI's digest for it only
   if one is already recorded; it never predicts one. The database comparison lives in the
   release job (PR 7), the digest in the check job.
@@ -1687,17 +1827,21 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   refuses production by a rule in code (`config.SMOKE_ENVIRONMENTS`), whether or not a production
   template exists, so this refusal holds by construction; the table keeps it as a check.
 - **Static tests on the spec and workflows:** no service component carries
-  `VECTAPILOT_MIGRATION_DATABASE_URL` or `VECTAPILOT_RESTORED_DATABASE_URL` (ledger N7: an owner
-  URL, and after a restore the live one) and none is bound to the managed database (R5); no workflow
+  `VECTAPILOT_MIGRATION_DATABASE_URL`, `VECTAPILOT_RESTORED_DATABASE_URL` (ledger N7: an owner
+  URL, and after a restore the live one) or `VECTAPILOT_PURGE_DATABASE_URL` (PR 11: only the
+  scheduled purge and the release task hold it; a deployed API refuses to start with it) and none
+  is bound to the managed database (R5); no workflow
   uses `pull_request_target`, or `workflow_run` with secrets (R1); every job of `deploy.yml` has
   the `main` condition.
 - Platform configuration as code (the app spec or service definitions): two surfaces per D7;
   the request path bounded by `widget_turn_bound_seconds` (60 s by default; the deployed widget
   route is the only long one, since `/v1/agent` is refused on deployed stacks) below the
   platform's request timeout [D14; DigitalOcean documents none: to verify]; health-check
-  `timeout_seconds`, drain and grace set from the spec; `--forwarded-allow-ips` set to the
-  platform proxy's range only if needed; `--timeout-graceful-shutdown` below the platform's
-  SIGTERM grace; one uvicorn process per container [proposal]; limits per D19; the purge
+  `timeout_seconds`, drain and grace set from the spec; `FORWARDED_ALLOW_IPS` set to the
+  platform proxy's addresses (never the `--forwarded-allow-ips` flag: first bullet);
+  `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` (in the facts file, D-c (a); not the
+  `--timeout-graceful-shutdown` flag) below the platform's SIGTERM grace; one uvicorn process per
+  container [proposal]; limits per D19; the purge
   schedule per D13. **The purge schedule alerts on exit 1** (zara N5 on E3b): a business whose
   hand-off blank keeps failing rolls back that business's deletes too (one transaction), so a
   silent failure would let retention over-run for every listed table, not only hand-offs.
@@ -1709,13 +1853,16 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
 - D35 (b)'s separate agent token, when shesha creates it, lacks **Workflows: write** as well as
   Actions write and environment access (zara's PR 13 review, S1): with it, an agent's branch
   could carry a workflow that pushes over a SHA tag.
-- **Blocks PR 14's merge (zara B1 on the runbook draft, 2026-12-17) [proposal for shesha]:** D35
-  (a)'s deny rules are a fence against mistakes, not against an agent acting as shesha: a POST to
-  `…/actions/workflows/deploy.yml/dispatches` from `main`, a GraphQL mutation approving a pending
-  deployment (`approveDeployments`, name [to verify]), `gh` by its full path or `gh auth token`
-  piped into `curl` all pass prefix rules. zara recommends D35 (b), the separate agent token,
-  **before the first real deploy** rather than "later", and meanwhile the patterns `gh api
-  *dispatches*`, `gh api graphql*`, `gh auth token*` and her PR 13 S3 list (undecided). Runbook §1.
+- **D35 (a) done (2026-12-23):** shesha had the lead add the deny rules to
+  `~/.claude/settings.json`: D35 (a)'s six patterns (`gh workflow run *`, `gh run rerun *`, `gh
+  api *pending_deployments*`, `gh api *environments*`, `make deploy*`, `make rollback*`) and
+  zara's seven extras (`gh pr merge *`, `gh api *pulls/*/merge*`, `gh api *actions/runs/*/rerun*`,
+  `gh api *packages*`, `gh api *dispatches*`, `gh api graphql*`, `gh auth token*`). They stay a
+  fence against mistakes, not against an agent acting as shesha (zara B1 on the runbook draft,
+  2026-12-17): `gh` by its full path, or a token piped into `curl`, passes prefix rules.
+  **D35 (b), the separate agent token, must exist before shesha stores the DigitalOcean token as
+  an Environment secret** (D-l, decided 2026-12-23); it no longer blocks PR 14's merges.
+  Runbook §1.
 - **Window:** may merge. Creating GitHub Environments, their branch rules and reviewers is
   shesha's (R14).
 
@@ -3149,7 +3296,7 @@ Applied in the same commit (amended), the integration tests still waiting on the
   Anthropic workspace and spend limit and a dedicated Voyage key per deployed environment.**
 - **D5 — Which environments are created in M10, the registry, and staging's exposure.**
   - (a) **Staging only is created in M10; production's configuration is built, tested and
-    `deploy-plan`-checked, and created in M11. Staging runs only while shesha uses it (paused
+    `plan-deploy`-checked, and created in M11. Staging runs only while shesha uses it (paused
     or destroyed otherwise), is unlisted, `noindex`, not linked from the team site, shows a
     "demo: do not enter personal information" banner, says on its pages that it is a
     synthetic, hand-off-only demo (R13), and has its hand-offs purged after each demo or drill
@@ -3733,7 +3880,7 @@ Every finding is applied unless listed under "Rejected or changed".
   PR 13, PR 14); zara M8 (budget resets, workspace-limit quote → D4, D15, PR 10); zara M9 and
   noah M1 (shesha's review → D21); zara M10 (platform CLIs → R2, human-only); leo M1 (one named
   exception → PR 5, D11); leo M2 (`tool_writes` → PR 10, D17); leo M3, noah M8, sofia M4
-  (`deploy-plan` repository-only → PR 14, PR 7); leo M4 (`owner_audit` → PR 8); leo M5 (MCP in
+  (`plan-deploy` repository-only → PR 14, PR 7); leo M4 (`owner_audit` → PR 8); leo M5 (MCP in
   the body → "Not in M10", facts, PR 5, PR 13); noah M2 (G, H, J, K and known gaps → D21, PR 4);
   noah M3 (source table → PR 4); noah M4 (path map → PR 1, PR 3); noah M5 (constants ratchet →
   PR 1, R9); noah M6 (H1 → dev only, safety fields, family size); noah M7 (run discipline →
