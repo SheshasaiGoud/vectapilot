@@ -189,10 +189,17 @@ API (run inside `apps/api/`, Python 3.12 managed by uv):
   byte-identical to HEAD; a paid template needs `--max-usd` (shesha's alone); exit 0 · 1 · 2
 - `make plan-deploy ENV=staging|production` — M10 PR 14a, the deploy's repository-only dry run
   (`python -m vectapilot_api.deploy plan --environment <env>`): HEAD's migration chain and R4
-  lines, the env template, the startup rules in a clean child process, the refusal table; no
+  lines, the env template, (PR 14b) the rendered platform spec against its committed golden, the
+  startup rules on the spec's service environments in a clean child process, the refusal table; no
   network, credential or database, so agents may run it (D35's `make deploy*` deny rule is why it
   is not `deploy-plan`); a tracked change is a reason (commit or stash first); last line `deploy plan: passed (<env>)` or `… REFUSED (<n> reasons)`;
   the module exits 0 passed · 1 refused · 2 cannot run (make turns any failure into 2)
+- `uv run python -m vectapilot_api.deploy spec --environment <env> [--write]` — M10 PR 14b: the
+  DigitalOcean app specs (JSON) rendered from the working tree's `deploy/env/<env>.env` and
+  `deploy/spec/<env>.facts.toml`; `--write` replaces the golden `deploy/spec/<env>.spec.json`
+  (commit it with its inputs: a drift test and `make plan-deploy` refuse a stale one); a failed
+  static check prints `deploy spec: warning: …`; facts written `""` are [to verify on the day]
+  and keep the plan refused; exit 0 · 1 refused
 - `uv run python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` —
   M10 PR 7 read-only owner check of a target database before migrating (the release task, the
   restore drill); exit 0 no miss · 1 a miss, refused or failed · 2 bad arguments
@@ -233,6 +240,7 @@ evals/               datasets (synthetic: gateway_smoke, support_qa = eval v0); 
 .github/workflows/   ci.yml (lint, types, tests, image build) · deploy-site.yml (GitHub Pages)
 infra/               compose.yaml — the local stack
 deploy/env/          committed per-environment templates (allowlisted non-secret names; M10 PR 8)
+deploy/spec/         platform facts (TOML) and the rendered DigitalOcean app specs (JSON golden; M10 PR 14b)
 packages/mcp_server/ M5 MCP server: its own uv project and lock (the `mcp` SDK stays out of the API)
 Makefile             developer commands
 ```
