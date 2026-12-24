@@ -721,10 +721,12 @@ HOSTILE_ENV: Final = (
 
 def make_run(args: Sequence[str], extra: Mapping[str, str]) -> subprocess.CompletedProcess[str]:
     # The parent's make flags and ENV never leak in (a `make check ENV=…` would pass them).
+    # --no-print-directory: GNU Make 4.x (CI's Ubuntu) turns on -w with -C and would end the
+    # output with "make: Leaving directory …"; Apple's 3.81 does not (#144's first CI run).
     dropped = ("ENV", "MAKEFLAGS", "MFLAGS", "MAKELEVEL")
     keep = {k: v for k, v in os.environ.items() if k not in dropped}
     return subprocess.run(  # noqa: S603
-        ["make", "-C", str(REPO_ROOT), *args],  # noqa: S607
+        ["make", "--no-print-directory", "-C", str(REPO_ROOT), *args],  # noqa: S607
         env={**keep, **extra},
         capture_output=True,
         text=True,
