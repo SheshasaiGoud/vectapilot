@@ -21,9 +21,19 @@ code as well as HEAD's data. Commit or stash first.
 3. The environment's committed template (`deploy/env/<environment>.env`): its grammar, its
    embedder (the catalog) and its database CA pin (ledger N11: empty is "to verify on the day",
    and a deploy is refused until it is filled).
-4. The API's own startup rules for each surface against that template, with placeholder secrets,
-   in a clean child process (`settingsprobe`).
-5. The refusal table: each refusal built so far shown refusing a fixture (and accepting its good
+4. The rendered platform spec (M10 PR 14b, `appspec`): HEAD's facts file
+   (`deploy/spec/<environment>.facts.toml`) and template rendered again and compared byte for
+   byte with the committed golden (`deploy/spec/<environment>.spec.json`), the spec's static
+   checks, each on-the-day value still empty, the release command (PR 14c), the committed
+   database CA PEM (`appspec.ca_source_path`, Q4 (a)) and `Dockerfile.deploy`'s last stage
+   copying exactly that file to `PGSSLROOTCERT`'s path read-only (D-h (b)(i), zara's N2).
+5. The API's own startup rules for each surface against the rendered spec's service environment,
+   with placeholder secrets and `PGSSLROOTCERT` a 0444 temporary copy of HEAD's committed CA PEM
+   (Q4 (a), decided 2026-12-24 by shesha; zara's S2: the image's path exists only in the image),
+   so the pin is checked against the file's DER; without a committed PEM the copy is absent and
+   the startup rule refuses, as it would in the image. In a clean child process
+   (`settingsprobe`).
+6. The refusal table: each refusal built so far shown refusing a fixture (and accepting its good
    twin); the ones PR 14d and 14e build are listed as later.
 
 **Exit codes:** 0 passed · 1 refused (every reason printed; a tracked change among them) · 2
@@ -35,7 +45,9 @@ plan: cannot run: <why>` (bad arguments included; `--help` prints help and exits
 files, revisions, settings and rules, never a secret (R7): the plan holds none.
 """
 
+import argparse
 import ast
+import tempfile
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
@@ -48,6 +60,7 @@ from vectapilot_api.config import (
     SMOKE_ENVIRONMENTS,
     ZERO_COST_ENVIRONMENTS,
 )
+from vectapilot_api.deploy import appspec
 from vectapilot_api.deploy import chain as r4
 from vectapilot_api.deploy.chain import (
     QUALIFIED_SAFE,
@@ -70,7 +83,10 @@ from vectapilot_api.deploy.envtemplate import (
     parse_template,
     template_path,
 )
+from vectapilot_api.deploy.facts import Facts, FactsError, facts_path, parse_facts
 from vectapilot_api.deploy.settingsprobe import (
+    HOME,
+    PLACEHOLDERS,
     SURFACES,
     Problem,
     Runner,
@@ -81,6 +97,7 @@ from vectapilot_api.evalgate.release import provider_keys_present
 from vectapilot_api.evalgate.repo import head_blob, head_commit, head_paths, tracked_changes
 
 SCHEMA_PY: Final = "apps/api/src/vectapilot_api/deploy/schema.py"
+DOCKERFILE_DEPLOY: Final = "apps/api/Dockerfile.deploy"
 SCHEMA_NAME: Final = "SCHEMA_HISTORY"
 PASSED: Final = "deploy plan: passed ({environment})"
 REFUSED: Final = "deploy plan: REFUSED ({n} reasons)"
@@ -346,19 +363,201 @@ def template_lines(repo: Path, environment: str) -> tuple[list[Line], EnvTemplat
     return lines, template
 
 
-def settings_lines(template: EnvTemplate, runner: Runner) -> list[Line]:
+def release_command_built() -> bool:
+    """Whether this code's deploy CLI has the release job's subcommand (PR 14c builds it)."""
+    from vectapilot_api.deploy.cli import build_parser  # a cycle at import time: cli imports us
+
+    for action in build_parser()._actions:
+        if isinstance(action, argparse._SubParsersAction):
+            return appspec.RELEASE_SUBCOMMAND in action.choices
+    return False
+
+
+CA_COPY_FLAGS: Final = ("--chmod=0444",)
+"""[proposal for D-h (b)(i)'s line] The `COPY` line's only flag: read-only for everyone, owned by
+root (no `--chown`), from the build context (no `--from`)."""
+
+
+def ca_baked(dockerfile: bytes, source: str, path: str) -> bool:
+    """[proposal] Whether the deploy image's last stage (the one that runs; zara's N2) copies the
+    committed CA PEM `source` to `path` read-only and root-owned (D-h (b)(i)): one line exactly
+    `COPY --chmod=0444 <source> <path>`."""
+    lines = dockerfile.decode("utf-8", "replace").splitlines()
+    starts = [n for n, line in enumerate(lines) if line.split()[:1] == ["FROM"]]
+    last = lines[starts[-1] + 1 :] if starts else []
+    expected = ["COPY", *CA_COPY_FLAGS, source, path]
+    return any(line.split() == expected for line in last)
+
+
+def _rendered_lines(
+    repo: Path, environment: str, template: EnvTemplate, facts: Facts
+) -> tuple[list[Line], dict[str, object] | None]:
+    golden_where = str(appspec.spec_path(environment))
+    try:
+        document = appspec.render_document(template, facts)
+    except appspec.RenderError as error:
+        return [Line(REFUSE, "platform spec", str(error))], None
+    lines = []
+    golden = head_blob(repo, golden_where)
+    if golden is None:
+        lines.append(Line(REFUSE, "platform spec", f"no committed rendering {golden_where}"))
+    elif golden != appspec.golden_text(document).encode("utf-8"):
+        lines.append(
+            Line(
+                REFUSE,
+                "platform spec",
+                f"{golden_where} is not the rendering of HEAD's template and facts file:"
+                f" regenerate it (python -m vectapilot_api.deploy spec --environment {environment}"
+                " --write) and commit it",
+            )
+        )
+    else:
+        lines.append(
+            Line(
+                OK,
+                "platform spec",
+                f"{golden_where} is the rendering of HEAD's template and facts file (apps"
+                f" {', '.join(appspec.app_name(environment, s) for s in appspec.SURFACES)};"
+                f" region {facts.region}; image by digest)",
+            )
+        )
+    problems = appspec.spec_problems(document, template, facts)
+    lines += [Line(REFUSE, "platform spec", problem) for problem in problems]
+    if not problems:
+        lines.append(
+            Line(
+                OK,
+                "platform spec",
+                "static checks hold (no owner, purge or restored URL on a service, no database"
+                " binding, secrets as slots only, no run_command on a service and no uvicorn flag,"
+                " exact fields, one release job, timings and connections in bounds)",
+            )
+        )
+    lines += [Line(REFUSE, "platform spec", text) for text in appspec.unresolved_lines(facts)]
+    if not release_command_built():
+        lines.append(
+            Line(
+                REFUSE,
+                "release job",
+                f"its command {appspec.RELEASE_COMMANDS['deploy']!r} is not built yet (PR 14c)",
+            )
+        )
+    lines += _ca_lines(repo, environment, facts)
+    lines.append(
+        Line(
+            NOTE,
+            "public origin",
+            f"each app's {appspec.PUBLIC_ORIGIN} is {appspec.APP_URL_BINDING}, bound by the"
+            " platform at run time; the settings check used a placeholder https origin [to verify"
+            " on the day: exactly https://<host>]",
+        )
+    )
+    lines.append(
+        Line(
+            NOTE,
+            "image digest",
+            "the golden carries a placeholder digest; PR 14d sets CI's recorded one",
+        )
+    )
+    staging = environment in ZERO_COST_ENVIRONMENTS
+    lines.append(
+        Line(
+            NOTE if staging else REFUSE,
+            "purge alert",
+            "D-i (b), decided 2026-12-24: "
+            + (
+                "a weekly runbook check of the purge job's runs on staging (runbook 8.2); the spec"
+                " holds a marked placeholder"
+                if staging
+                else "an automatic alert on the purge job's exit 1 is required before production"
+                " and is not decided yet"
+            ),
+        )
+    )
+    return lines, document
+
+
+def _ca_lines(repo: Path, environment: str, facts: Facts) -> list[Line]:
+    """The committed CA PEM (Q4 (a)) and the image's copy of it (D-h (b)(i)), from HEAD."""
+    source = str(appspec.ca_source_path(environment))
+    lines = []
+    if head_blob(repo, source) is None:
+        lines.append(
+            Line(
+                REFUSE,
+                "database CA file",
+                f"no committed {source} at HEAD [to verify on the day; shesha]: the provider's CA"
+                " PEM, which the image bakes (D-h (b)(i)) and the settings check reads as"
+                " PGSSLROOTCERT to test the pin against its DER (Q4 (a)); .gitignore and"
+                " .dockerignore ignore *.pem, so it needs a narrow exception for this path",
+            )
+        )
+    dockerfile = head_blob(repo, DOCKERFILE_DEPLOY) or b""
+    if not ca_baked(dockerfile, source, facts.pgsslrootcert):
+        lines.append(
+            Line(
+                REFUSE,
+                "database CA file",
+                f"{DOCKERFILE_DEPLOY}'s last stage does not copy {source} to PGSSLROOTCERT's path"
+                f" with exactly 'COPY {' '.join(CA_COPY_FLAGS)} <source> <path>' (read-only,"
+                " root-owned; D-h (b)(i)) [to verify on the day; shesha]",
+            )
+        )
+    return lines
+
+
+def spec_lines(
+    repo: Path, environment: str, template: EnvTemplate
+) -> tuple[list[Line], dict[str, object] | None]:
+    """Step 4 (module docstring): the lines, and the rendered document for the settings probe
+    (None when nothing could be rendered)."""
+    where = str(facts_path(environment))
+    data = head_blob(repo, where)
+    if data is None:
+        return [Line(REFUSE, "platform facts", f"no committed facts file {where} at HEAD")], None
+    try:
+        facts = parse_facts(data, environment=environment)
+    except FactsError as error:
+        return [Line(REFUSE, "platform facts", problem) for problem in error.problems], None
+    lines = [Line(OK, "platform facts", f"{where}: every key present and within its checks")]
+    rendered, document = _rendered_lines(repo, environment, template, facts)
+    return [*lines, *rendered], document
+
+
+def probed_lines(
+    repo: Path, environment: str, document: Mapping[str, object], runner: Runner
+) -> list[Line]:
+    """Step 5 (module docstring): the settings probe on each rendered service environment, with
+    `PGSSLROOTCERT` a 0444 temporary copy of HEAD's committed CA PEM (absent when none is
+    committed), removed afterwards."""
+    pem = head_blob(repo, str(appspec.ca_source_path(environment)))
+    with tempfile.TemporaryDirectory(prefix="vectapilot-plan-ca-") as folder:
+        root = Path(folder, "database-ca.pem")
+        if pem is not None:
+            root.write_bytes(pem)
+            root.chmod(0o444)
+        try:
+            environments = appspec.probe_environments(
+                document, PLACEHOLDERS, HOME, root_cert=str(root)
+            )
+        except appspec.RenderError as error:
+            return [Line(REFUSE, "settings", str(error))]
+        return settings_lines(environments, runner)
+
+
+def settings_lines(environments: Mapping[str, Mapping[str, str]], runner: Runner) -> list[Line]:
     """Each distinct refusal of the API's startup rules, with the surfaces it applies to."""
     found: dict[Problem, list[str]] = {}
     for surface in SURFACES:
-        for problem in runner(probe_environment(template.values, surface), surface):
+        for problem in runner(environments[surface], surface):
             found.setdefault(problem, []).append(surface)
     if not found:
         return [
             Line(
                 OK,
                 "settings",
-                f"the API's startup rules accept the template for {', '.join(SURFACES)}"
-                " (placeholder secrets)",
+                "the API's startup rules accept the rendered spec's service environment for"
+                f" {', '.join(SURFACES)} (placeholder secrets)",
             )
         ]
     return [
@@ -548,7 +747,12 @@ def make_plan(repo: Path, environment: str, runner: Runner) -> Plan:
     if template is None:
         plan.lines.append(Line(NOTE, "settings", "not checked without a valid template"))
     else:
-        plan.lines += settings_lines(template, runner)
+        lines, document = spec_lines(repo, environment, template)
+        plan.lines += lines
+        if document is None:
+            plan.lines.append(Line(NOTE, "settings", "not checked without a rendered spec"))
+        else:
+            plan.lines += probed_lines(repo, environment, document, runner)
     plan.lines += table_lines(runner)
     plan.working_tree()
     return plan

@@ -196,10 +196,50 @@ is now unlikely against a local server without TLS.
 > After PR 14: what the repository-only dry run's report shows. Built in PR 14a: `make
 > plan-deploy ENV=…` (agents may run it), with the code's alembic head, the migration chain, the
 > "safe with the previous release" lines, `Settings` against the committed template and the
-> refusal table; the rendered platform spec comes with PR 14b. Its last line is `deploy plan:
-> passed (<environment>)` or `deploy plan: REFUSED (<n> reasons)`. Commit or stash first: a
+> refusal table; and since PR 14b the rendered platform spec (below). Its last line is `deploy
+> plan: passed (<environment>)` or `deploy plan: REFUSED (<n> reasons)`. Commit or stash first: a
 > tracked file that differs from HEAD is a reason, since the checks' own code runs from the
 > working tree.
+
+**The platform spec (built in PR 14b).** The two DigitalOcean apps are configuration as code,
+rendered by `vectapilot_api.deploy.appspec` from two committed files: `deploy/env/staging.env`
+(the `VECTAPILOT_` settings) and `deploy/spec/staging.facts.toml` (platform choices, and
+`FORWARDED_ALLOW_IPS`, `PGSSLROOTCERT` and `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN`, D-c (a)). The
+rendering is committed as `deploy/spec/staging.spec.json` (JSON, the body DigitalOcean's API
+takes), and `make plan-deploy` refuses when it is not the rendering of HEAD's two files. After
+editing either file:
+
+```sh
+cd apps/api && uv run python -m vectapilot_api.deploy spec --environment staging --write
+git add ../../deploy/env/staging.env ../../deploy/spec/   # commit the inputs and the golden together
+```
+
+`deploy spec` also prints each static check the new rendering fails as `deploy spec: warning: …`
+on stderr (it still writes the file; `make plan-deploy` then refuses it), so fix the input before
+committing.
+
+What the spec says: two apps, `vectapilot-staging-widget` (the `api` service, the PRE_DEPLOY
+`release` job and the scheduled `purge` job) and `vectapilot-staging-staff` (the `api` service
+only); region `blr`; the image by `sha256:` digest only (the golden holds a placeholder that PR
+14d replaces with CI's recorded digest); the services carry **no `run_command`**: they run the
+image's own exec-form CMD, so uvicorn receives the platform's SIGTERM itself and in-flight turns
+can finish (Q3 (a), 2026-12-24); every variable component-scoped (no app-level variable, no
+database binding); secrets as empty slots (9.2); `/healthz` for both health checks; each app's
+`VECTAPILOT_PUBLIC_ORIGIN` is DigitalOcean's `${APP_URL}` [to verify on the day: exactly
+`https://<host>`]. A value written `""` in the facts file is [to verify on the day] and keeps the
+plan refused until shesha fills it (section 17): never type a guess to make it pass.
+`FORWARDED_ALLOW_IPS` must also be narrow (Q1 (a), `proxy.py`): no IPv4 network wider than /16,
+no IPv6 network wider than /48, all together less than an IPv4 /8 or an IPv6 /32, each network
+written without host bits (`10.0.0.0/16`, never `10.0.0.1/16`).
+
+**The database CA file on the day** (Q4 (a), D-h (b)(i)): commit the provider's CA certificate as
+`deploy/spec/staging.database-ca.pem` [proposal path] together with its pin in
+`deploy/env/staging.env`, and add one line to `apps/api/Dockerfile.deploy`'s last stage:
+`COPY --chmod=0444 deploy/spec/staging.database-ca.pem /app/certs/database-ca.pem`. The root
+`.gitignore` (`*.pem`) and `.dockerignore` (`**/*.pem`) ignore it, so each needs a narrow
+exception for exactly that path (a reviewed change, never a wildcard). `make plan-deploy` then
+copies HEAD's PEM to a read-only temporary file and the API's own startup rule checks the pin
+against it; until both are committed it refuses, naming the missing file and the missing line.
 
 ### 4.2 The deploy itself
 
@@ -208,7 +248,12 @@ is now unlikely against a local server without TLS.
 > approval step, and the order the workflow uses: the app that holds the release task first, then
 > the other surface's app.
 
-What the release task does on every deploy, from the plan (D9 (a), PR 7's decisions):
+What the release task does on every deploy, from the plan (D9 (a), PR 7's decisions). In the
+spec it is the widget app's PRE_DEPLOY job `release`, running `python -P -m
+vectapilot_api.deploy release --mode deploy` (or `--mode rollback`) [proposal, accepted 2026-12-24:
+the command PR 14c builds; until then the plan refuses; `-P` keeps the working directory off
+Python's import path], with the owner's, the app's and the purge role's URLs as its own slots,
+and `VECTAPILOT_APP_CONNECTION_LIMIT`, the embedding settings and the corpus folder:
 
 1. **Preflight before the upgrade**: `deploy preflight` (deploy mode). On a first deploy, pending
    items are allowed.
@@ -446,9 +491,12 @@ and W9):
   businesses and the router is off, so every turn hands off as `safety_floor_off` before any
   tool.
 
-> After PR 14: the graceful-shutdown value (`UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` in the facts
-> file, D-c (a), below the platform's SIGTERM grace), the drain period, and how many instances
-> the platform replaces at a time. During a rolling deploy old and new instances overlap. The app role's `CONNECTION LIMIT` (the budget
+**From the spec (PR 14b; [proposal] values, not measurements):** `drain_seconds` 15 (new
+requests drain away before SIGTERM), `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` 65 (the widget's 60 s
+turn bound plus its 5 s client margin, so a turn in flight at SIGTERM can still answer), and
+`grace_period_seconds` 90 (65 plus a 10 s reserve for the app's own shutdown must fit under it;
+the plan checks both). How many instances the platform replaces at a time is [to verify on the
+day]. During a rolling deploy old and new instances overlap. The app role's `CONNECTION LIMIT` (the budget
 > plus 2, PR 6) then refuses the extra connections before the server's `max_connections` is
 > reached.
 
@@ -679,8 +727,10 @@ uv run python -m vectapilot_api.owner tool-writes disable --business <id>
   [to verify], the old, paid instances keep serving. To stop paid calls, use the global stop
   (top of section 7), then 7.4.
 
-> After PR 14: where the setting lives in the platform spec (production's first paid boot sets
-> it, M11).
+Since PR 14b: it would be a `VECTAPILOT_API_ALLOW_PAID_LLM` line in the environment's template,
+rendered into both services. No template may hold that name yet (`envtemplate.ALLOWED_NAMES`,
+and `appspec.TEMPLATE_ROUTES` routes none), so the spec cannot set it (unset is false);
+production's first paid boot (M11) adds the name on purpose.
 
 ### 7.4 Global: deactivate the key
 
@@ -880,16 +930,32 @@ uv run python -m vectapilot_api.retention purge [--dry-run]
   app's URL (any letter case).
 - **Alert on exit 1** (zara N5 on E3b). A business whose hand-off blank keeps failing rolls back
   that business's deletes too (one transaction). A silent failure would let retention over-run for
-  every listed table, not only hand-offs. If App Platform cannot alert on a failed scheduled job
-  [to verify], shesha checks the job's log by hand once a week [proposal] for exit 1 or a
-  refusal line.
+  every listed table, not only hand-offs. **D-i (b), decided 2026-12-24 by shesha:** App
+  Platform's alert rules name no failed job, so on staging shesha checks the purge job's runs by
+  hand **once a week** (below); before production an automatic alert is required and is decided
+  then (an option on the table: zara's heartbeat, each passed run recording its time and an
+  outside check alerting when the last one is more than a day old). `make plan-deploy` refuses
+  production until it is.
 
-> After PR 14: the platform schedule entry (written as code in the spec): the deploy image's
-> `python -m vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`,
-> `VECTAPILOT_PURGE_DATABASE_URL` (a secret, `ssl=verify-full`),
-> `VECTAPILOT_CORPUS_DIR=/app/data/sample` and `VECTAPILOT_RETENTION_CONFIG_DIR=/app/data/retention`,
-> never the owner's or the app's URL; how exit 1 raises an alert [to verify: whether App Platform
-> can alert on a failed scheduled job]; where its log is read.
+**The weekly check on staging (D-i (b)):** in DigitalOcean's console, open the widget app, the
+`purge` job, and its runs of the past seven days [to verify on the day: where the job's runs and
+logs are shown, and how long they are kept]. For each day the stack was up there is one run,
+which exited 0 and printed `retention purge (as vectapilot_purge): <n> configured business(es)`
+followed by one line per business, `<id>: expired rows deleted: …` or `<id>: held, …`. Any exit
+1, a `retention purge refused:` line, a `<id>: failed, rolled back:` line, a `held by the
+retention file only` line or a missing day: stop and read the log before anything else (section
+8.3 for holds), and record the week's result (date, runs seen, outcome) in the M10 note.
+
+**The schedule entry (built in PR 14b):** the widget app's SCHEDULED job `purge`, daily at
+`0 3 * * *` `Asia/Kolkata` [proposal, accepted 2026-12-24], running the deploy image's `python -P -m
+vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`, the `VECTAPILOT_PURGE_DATABASE_URL`
+slot (`ssl=verify-full`), `VECTAPILOT_CORPUS_DIR=/app/data/sample`,
+`VECTAPILOT_RETENTION_CONFIG_DIR=/app/data/retention`, the CA pin and `PGSSLROOTCERT`; never the
+owner's or the app's URL (a static check refuses them). DigitalOcean's OpenAPI document does not
+list the `SCHEDULED` kind or `schedule` (its app spec reference and jobs page do) [to verify on
+the day]. **The alert on exit 1 (D-i (b)):** the golden holds a marked note saying so; on staging
+the weekly check above, and an automatic alert before production (the plan refuses production
+without it). Where its log is read: [to verify on the day].
 
 ### 8.3 The M11 hold
 
@@ -1023,10 +1089,33 @@ rotation follow different orders** (zara B2).
 
 GHCR needs no push secret: CI pushes with the workflow's own `GITHUB_TOKEN` on `main` only.
 
-> After PR 14: where each secret sits in the platform spec, and the order for a routine database
-> password change: whether the release task's new verifier and the instances' new URL change in
-> one deploy, and what customers see while old instances still hold the old password (new
-> connections fail until they are replaced).
+**Where each secret sits in the spec (PR 14b, D-d (a)):** as a slot, `type: SECRET` with no
+value, which shesha fills once in DigitalOcean's console and PR 14d keeps by copying the live
+spec's encrypted value on every update (the repository never holds a value):
+
+| Component | Slots |
+|---|---|
+| widget app, `api` service; staff app, `api` service | `VECTAPILOT_DATABASE_URL`, `VECTAPILOT_REDIS_URL` |
+| widget app, `release` job (PRE_DEPLOY) | `VECTAPILOT_MIGRATION_DATABASE_URL`, `VECTAPILOT_DATABASE_URL`, `VECTAPILOT_PURGE_DATABASE_URL` |
+| widget app, `purge` job (SCHEDULED) | `VECTAPILOT_PURGE_DATABASE_URL` |
+
+So the app's URL is entered three times (both services and the release job) and the purge URL
+twice: a routine change updates every copy in one deploy. Whether `app:read` returns the
+encrypted values for PR 14d to copy is [to verify on the day] (D-d (b), GitHub Environment
+secrets, is the fallback).
+
+**The slot contract PR 14d follows** (zara's S7, written into `appspec.py`): a slot is filled only
+from the live spec's **same app, same component and same key**, never copied across components
+or apps; PR 14d **refuses** to deploy when the live spec holds a SECRET anywhere that is not one
+of the table's slots, an app-level one included. So never type a secret into the console at app
+level: an app-level variable reaches every component, and an owner URL there would reach both
+services. Whether an encrypted value is bound to its app (a value copied to the other app would
+not decrypt) is [to verify on the day]. PR 14d also runs the spec's static checks again on
+exactly the body it sends (every slot filled, the real digest).
+
+> After PR 14: the order for a routine database password change: whether the release task's new
+> verifier and the instances' new URL change in one deploy, and what customers see while old
+> instances still hold the old password (new connections fail until they are replaced).
 
 ### 9.3 Emergency database password rotation (no green deploy needed)
 
@@ -1436,7 +1525,8 @@ If one fails, D1 returns to shesha.
 
 **DigitalOcean: App Platform and edge**
 - [ ] The request timeout (community threads, unofficial, say 100 s). It must stay above
-  `widget_turn_bound_seconds` + 5 s.
+  `widget_turn_bound_seconds` + 5 s. Write it as `platform.request_timeout_seconds` in
+  `deploy/spec/staging.facts.toml` (empty until then; the plan refuses).
 - [ ] Whether a rollback re-runs the pre-deploy (release) job.
 - [ ] Whether a failed pre-deploy job blocks the deploy (the plan quotes "blocks deployment").
 - [ ] Whether a new deployment whose health check fails leaves the old instances serving (7.3).
@@ -1446,8 +1536,24 @@ If one fails, D1 returns to shesha.
   `updating`, `revalidated`?) (zara's answer 8).
 - [ ] Which client-address header the platform sets and trusts (`do-connecting-ip`?) (zara's
   answer 8).
-- [ ] The platform proxy's addresses or networks, for `FORWARDED_ALLOW_IPS` (zara's answer 8).
-- [ ] That App Platform accepts a GHCR image by digest (known only from a search summary).
+- [ ] The platform proxy's addresses or networks, for `FORWARDED_ALLOW_IPS` (zara's answer 8),
+  written as `process.FORWARDED_ALLOW_IPS` in the facts file (proxy.py's rules check it).
+- [ ] That App Platform accepts a GHCR image by digest (its deploy-from-container-images page
+  documents `digest` with a `sha256:` prefix and "AMD64" images only, read 2026-12-24), that a
+  personal account's name works as GHCR's `registry`, and that the image is public.
+- [ ] (PR 14b) That `POST /v2/apps/propose` accepts `deploy/spec/staging.spec.json`'s specs as
+  written: the `SCHEDULED` job kind and `schedule` (missing from the OpenAPI job schema), a
+  SECRET variable without a value on first create, the app-level `alerts`
+  (`DEPLOYMENT_FAILED`) and where their notifications go (alert destinations: e-mail or other;
+  none is set in the spec yet), `run_command` on the image's two jobs (and whether it runs
+  through a shell: the services carry none since Q3 (a)), and the purge's `time_zone` as an IANA
+  name (the facts file checks it against this machine's tz database).
+- [ ] (PR 14b) The database's backend connection count for the node created (the facts file says
+  22) and how many of them the provider reserves for itself: the app role's limit plus 3 (the
+  purge role's 2 and one owner connection) must fit (zara's N1).
+- [ ] (PR 14b) That `${APP_URL}` resolves to exactly `https://<the app's host>` (no path, no
+  trailing slash), or each API refuses to start; then commit the staff app's value as
+  `VECTAPILOT_STAFF_PUBLIC_ORIGIN`.
 - [ ] Whether a scheduled job can alert on failure (8.2).
 - [ ] Whether apps can be paused, and what a paused stack bills (15).
 - [ ] How App Platform decides cutover: does traffic move once `/healthz` passes (4.3)?
@@ -1619,7 +1725,7 @@ proposal for shesha.
 ## 19. Placeholders left for PR 14
 
 1. 4.1: the repository-only dry run and its report (`make plan-deploy`, built in PR 14a; the
-   rendered platform spec comes with PR 14b).
+   rendered platform spec built in PR 14b).
 2. 4.2: the deploy command, its inputs, the Environment approval and the app order.
 3. 4.3: where the smoke runs, and how its exit 1 turns the run red and prints the `make
    rollback` line for shesha (D-j (a), 2026-12-23: no automatic rollback until two green runs by
@@ -1628,11 +1734,13 @@ proposal for shesha.
 5. 4.4: the rollback command and how it resolves the target digest.
 6. 4.4: suspending and resuming the purge schedule; refusing a rollback that closes an open
    window.
-7. 5: graceful shutdown, drain, instances replaced at a time.
+7. 5: instances replaced at a time (graceful shutdown and drain: PR 14b).
 8. 6: `VECTAPILOT_STAFF_PUBLIC_ORIGIN` in `staging.env`, and `production.env`.
-9. 7.3: where `api_allow_paid_llm` lives in the spec (a boot-time setting, not a switch).
-10. 8.2: the purge's schedule entry, its alert on exit 1, and its log.
-11. 9.2: where each secret sits in the spec, and the order for a routine database password change.
+9. 7.3: done in PR 14b (the template; staging cannot set it).
+10. 8.2: the purge's automatic alert on exit 1 before production (D-i (b), decided 2026-12-24:
+    staging's weekly check is written in 8.2; the schedule entry: PR 14b) and where its log is
+    read.
+11. 9.2: the order for a routine database password change (where each secret sits: PR 14b).
 12. 10.3: pointing the stack at a restored node, and destroying the drill node.
 13. 14: whether `kb reindex` may run ahead of the deployed commit.
 14. 15: starting, resuming, pausing and destroying staging in platform terms.

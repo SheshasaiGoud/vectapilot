@@ -14,7 +14,7 @@ from pydantic_settings import BaseSettings, PydanticBaseSettingsSource, Settings
 from vectapilot_api.auth.origins import Origin, is_loopback_http
 from vectapilot_api.embeddings.catalog import EmbeddingsProvider
 from vectapilot_api.gateway.types import OpaqueId, RetryPolicy, Seconds
-from vectapilot_api.proxy import proxy_trust_problems
+from vectapilot_api.proxy import proxy_trust_problems, worker_problems
 from vectapilot_api.retrieval.fusion import RRF_K
 from vectapilot_api.retrieval.types import CANDIDATE_K, MAX_K, RetrievalMode
 from vectapilot_api.transport import (
@@ -1267,7 +1267,12 @@ class Settings(VectaPilotSettings):
           names one surface (`SURFACE_REQUIRED`).
         - D19 (b), M10 PR 9 (zara's review): uvicorn's proxy trust is a decision, read from the
           process environment as uvicorn reads it (`proxy.proxy_trust_problems`): set, never
-          `*` or every address, not loopback only, no Unix socket, proxy headers on.
+          `*` or every address, not loopback only, narrow (Q1 (a), M10 PR 14b: no IPv4 network
+          wider than /16, no IPv6 wider than /48, together less than a /8 or a /32), no Unix
+          socket, proxy headers on.
+        - M10 PR 14b (zara's N6, [proposal]): one uvicorn process per container
+          (`proxy.worker_problems`): `UVICORN_WORKERS` and `WEB_CONCURRENCY` unset or 1, so D16
+          (a)'s connection budget, which counts one engine per instance, holds.
         """
         errors = self._transport_errors()
         if self.surface is None and self.environment not in BOTH_SURFACES_ENVIRONMENTS:
@@ -1316,6 +1321,8 @@ class Settings(VectaPilotSettings):
             )
         for problem in proxy_trust_problems(os.environ):  # M10 PR 9 (D19 (b)): `proxy`
             errors.append((PydanticCustomError("proxy_trust", problem), "environment"))
+        for problem in worker_problems(os.environ):  # M10 PR 14b (zara's N6): `proxy`
+            errors.append((PydanticCustomError("uvicorn_workers", problem), "environment"))
         return errors
 
     def _transport_errors(self) -> list[tuple[PydanticCustomError, str]]:

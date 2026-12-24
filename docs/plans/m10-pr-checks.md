@@ -1386,7 +1386,11 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
   - Proxy trust (zara's must-hold before PR 14): a deployed app does not start unless
     `FORWARDED_ALLOW_IPS` or `UVICORN_FORWARDED_ALLOW_IPS` is set, is never `*` or a network
     covering every address, is not loopback only, and lists addresses or networks only; nor with
-    `UVICORN_UDS` or `UVICORN_FD` set, or `UVICORN_PROXY_HEADERS` off (`proxy.py`).
+    `UVICORN_UDS` or `UVICORN_FD` set, or `UVICORN_PROXY_HEADERS` off (`proxy.py`). Since PR 14b
+    (Q1 (a), decided 2026-12-24): each network parsed strictly as uvicorn parses it (host bits set
+    is invalid), none wider than an IPv4 /16 or an IPv6 /48, and all together fewer addresses than
+    an IPv4 /8 or an IPv6 /32 [proposal bounds]; and (zara's N6, [proposal]) `UVICORN_WORKERS` and
+    `WEB_CONCURRENCY` unset or 1.
   - Flood grouping for staff attention is deferred: ledger N5.
 
 ## PR 10 — `m10/spend-controls` (diego; zara reviews, noah the arithmetic) · M · after PR 5 · [D4, D17]
@@ -1518,7 +1522,7 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     business (zara Q4). (Since E3b the scheduled purge also blanks expired hand-offs' text, so
     hand-offs are no longer untouched by it: "E3b built" below.)
   - **For PR 14 (the platform schedule entry, written as code there):** a scheduled job running
-    the deploy image's `python -m vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`,
+    the deploy image's `python -P -m vectapilot_api.retention purge` with `VECTAPILOT_ENVIRONMENT`,
     `VECTAPILOT_PURGE_DATABASE_URL` (a secret, `ssl=verify-full`),
     `VECTAPILOT_CORPUS_DIR=/app/data/sample` and
     `VECTAPILOT_RETENTION_CONFIG_DIR=/app/data/retention`; never the owner's or the app's URL.
@@ -1661,10 +1665,8 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     deploy nothing until that secret exists).
   - **Still proposals, undecided:** D-g (ledger N6, not blocking: no model change in M10;
     recommended: `kb reindex` alone may read a newer `main` template while `kb ingest` stays
-    pinned, the pin a `--deployed-sha` flag checked against HEAD) and D-i (how the purge schedule
-    alerts on exit 1 [to verify on the day]; recommended: a DigitalOcean alert on the job's
-    failure if the platform has one, else a runbook check on staging with an automatic alert
-    required before production; 14b leaves a placeholder in the spec).
+    pinned, the pin a `--deployed-sha` flag checked against HEAD). D-i (how the purge schedule
+    alerts on exit 1) was decided in round 4.
 
   Round 3 (shesha, 2026-12-23, after zara's read-only review of 14a, each as recommended):
   - **Q1:** a migration marked "safe with the previous release: no" is a **refusal on a normal
@@ -1677,6 +1679,40 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     constant, subject `constant:chain.QUALIFIED_SAFE`, decision entries in
     `evals/thresholds.json`'s `decisions`. 0020's row is recorded as
     `d-2026-12-23-r4-qualified-0020` (D-f (a)).
+
+  Round 4 (after zara's read-only review of 14b at 31ec04a; each **decided 2026-12-24 (shesha),
+  as recommended**):
+  - **Q1 (a), how wide a trusted proxy may be** (zara's S1, reproduced by the lead:
+    `0.0.0.0/1,128.0.0.0/1`, the whole internet in two halves, passed `proxy.py`): in
+    `vectapilot_api/proxy.py`, so the API's startup rule and the facts file share it, each entry
+    is parsed with `ipaddress.ip_network(entry, strict=True)` as uvicorn parses it (`10.0.0.1/8`
+    is invalid, not a silent trust of nobody); no IPv4 network wider than /16 and no IPv6 network
+    wider than /48; and the entries merged per family (`ipaddress.collapse_addresses`) must hold
+    fewer addresses than an IPv4 /8 or an IPv6 /32. The bounds are [proposal]; the platform's real
+    range is still read on the day.
+  - **D-i (b), how the purge job tells shesha it failed:** on staging a weekly runbook check of
+    the purge job's runs (runbook 8.2), and the spec's marked note stays; before production an
+    automatic alert is required and decided then (an option: zara's heartbeat, each passed run
+    recording its time and an outside check alerting when the last one is more than a day old).
+    No new code: `deploy plan` keeps refusing production on it.
+  - **Q3 (a), zara's S5:** web services carry **no `run_command`**; they run the image's
+    exec-form CMD, so uvicorn gets the platform's SIGTERM itself even if the platform would run a
+    command through a shell. A test still pins `Dockerfile.deploy`'s CMD, and a static check
+    refuses a `run_command` on any service. Jobs keep theirs.
+  - **Q4 (a), zara's S2:** the plan's settings check copies HEAD's committed database CA PEM
+    [proposal path: `deploy/spec/<environment>.database-ca.pem`, the source of D-h (b)(i)'s `COPY`
+    line; not committed yet] to a temporary file with mode 0444 and points `PGSSLROOTCERT` there,
+    so the pin is checked against the file's DER where the plan runs (the image's `/app/certs/…`
+    path exists only in the image). While no PEM is committed the plan keeps refusing, with a
+    reason that names the missing file.
+  - **sofia's ten 14b proposals accepted as built** (they stay marked [proposal]): `${APP_URL}`,
+    the release command's name, the graceful shutdown 65 s inside a 90 s grace, the smallest size
+    with one instance per app, the daily purge at 03:00 `Asia/Kolkata`, staging's limits at the
+    Settings defaults and the others in the report; with zara's N8: staging's limits may be
+    tighter than the defaults, never looser (a test checks the direction, not equality).
+  - **Q5 (for PR 14d; recorded, nothing built here):** after each deploy, 14d compares the staff
+    app's live URL with the committed `VECTAPILOT_STAFF_PUBLIC_ORIGIN` and turns the run red on a
+    mismatch (one-time staff login links are built from the committed origin).
 - **Built: PR 14a (sofia, 2026-12-23, `m10/plan-deploy`; proposals where marked):**
   `python -m vectapilot_api.deploy plan --environment staging|production` and `make plan-deploy
   ENV=…` (`deploy/plan.py`, `deploy/chain.py`, `deploy/settingsprobe.py`). No network,
@@ -1750,10 +1786,135 @@ budgeted embedder. M7 PR 10 matters here only if `/v1/answer` is ever exposed.
     (lines counted instead of occurrences, no whitespace fold, a second occurrence allowed, the
     tail widened three ways), S2 5 (`ENV` expanded, no one-word check, any word accepted, the
     recipe given `ENV`, the guard removed), Q2 6, N2 2, S1 2, N1 1, Q1 2.
+- **Built: PR 14b (sofia, 2026-12-24, `m10/app-spec`; proposals where marked):** the DigitalOcean
+  app spec renderer (`deploy/facts.py`, `deploy/appspec.py`; `python -m vectapilot_api.deploy spec
+  --environment <env> [--write]`), standard library only, no network, credential or database.
+  - **Sources read on 2026-12-24 (rule 7):** the app spec reference
+    (https://docs.digitalocean.com/products/app-platform/reference/app-spec/), the OpenAPI
+    document (https://docs.digitalocean.com/reference/api/reference/openapi.json: `app_spec`,
+    `app_service_spec`, `app_job_spec`, `app_service_spec_termination`, `app_health_check_spec`,
+    `app_variable_definition`, `apps_image_source_spec`, `app_alert_spec_rule`, `app_propose`),
+    the jobs page (https://docs.digitalocean.com/products/app-platform/how-to/manage-jobs/), the
+    environment variables page
+    (https://docs.digitalocean.com/products/app-platform/how-to/use-environment-variables/) and
+    the container images page
+    (https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images/).
+    Settled there: `region` `blr` (an OpenAPI enum value); jobs' `kind: PRE_DEPLOY`; envs' `key`,
+    `value`, `scope` (`RUN_TIME`), `type` (`GENERAL` | `SECRET`; "the value will be encrypted on
+    first submission. On following submissions, the encrypted value should be used"); services'
+    `health_check` and `liveness_health_check` (`http_path`, `port`, five numbers with ranges) and
+    `termination` (`drain_seconds` 1–110, `grace_period_seconds` 1–600); jobs' `termination`
+    (`grace_period_seconds` only); `image` with `registry_type: GHCR`, `registry` ("the
+    organization that owns the image"), `repository` and `digest` (`sha256:`…, "Cannot be
+    specified if tag is provided"); app-level alert rules without any failed-job rule.
+  - **JSON golden, not YAML:** the reference writes YAML, but the API takes the spec as
+    `application/json` (`POST /v2/apps`, `PUT /v2/apps/{id}`, `POST /v2/apps/propose`) and Python
+    writes no YAML without a package. `deploy/spec/staging.spec.json` wraps the specs with the
+    notes a reviewer needs (on-the-day values still empty, D-i's placeholder, the digest
+    placeholder); PR 14d sends `specs.<surface>` only.
+  - **Inputs:** `deploy/env/staging.env` (widened name by name, each new name with its own value
+    grammar (zara's S3): D18's other seven limits at the Settings defaults [proposal, accepted;
+    a test keeps each at or below its default, zara's N8], D16's pool 4, overflow 2, 2 instances,
+    budget 14 and the app role's limit 16 (PR 6's proposal), the turn bound 60, D18's
+    hand-off-only acknowledgement; each name routed to components by `appspec.TEMPLATE_ROUTES`,
+    whose keys a test keeps equal to the allowlist) and the new facts file
+    `deploy/spec/staging.facts.toml` (TOML, read by `tomllib`; exact tables and keys; integer
+    ranges from the OpenAPI document; region pinned to `blr`, D1 (a); D-c (a)'s
+    `FORWARDED_ALLOW_IPS` judged by `proxy.proxy_trust_problems` itself (every entry, with Q1 (a)'s
+    bounds), `PGSSLROOTCERT` an absolute normalised path under `/app/` [proposal:
+    `/app/certs/database-ca.pem`], `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` 65 [proposal], the purge's
+    time zone one of `zoneinfo.available_timezones()` (zara's N9)).
+    `platform.request_timeout_seconds` and `FORWARDED_ALLOW_IPS` are `""`: [to verify on the
+    day], refused until filled.
+  - **The specs:** `vectapilot-staging-widget` (service `api`, PRE_DEPLOY job `release`,
+    SCHEDULED job `purge` daily `0 3 * * *` `Asia/Kolkata` [proposal]) and
+    `vectapilot-staging-staff` (service `api` only); one release job; both rendered for deploy
+    mode, the widget app also for rollback mode (`--mode rollback`). The services carry no
+    `run_command` (Q3 (a)): they run the image's exec-form CMD (a test keeps `appspec.IMAGE_CMD`
+    equal to `Dockerfile.deploy`'s and free of the forbidden flags), `instance_count` 1, `apps-s-1vcpu-0.5gb` [proposal], `/healthz` for
+    both checks [proposal numbers], drain 15 and grace 90 [proposal], ingress `/` to `api`, a
+    `DEPLOYMENT_FAILED` alert [proposal]; every variable component-scoped (no app-level `envs`,
+    no `databases`); each app's `VECTAPILOT_PUBLIC_ORIGIN` is `${APP_URL}` [proposal; to verify
+    on the day: exactly `https://<host>`]; the image by a placeholder `sha256:0…0` digest that PR
+    14d replaces from CI's record (`is_placeholder_digest`). Secrets are slots (`type: SECRET`, no
+    value): services `VECTAPILOT_DATABASE_URL` and `VECTAPILOT_REDIS_URL`; `release` the owner's,
+    the app's and the purge role's URLs (plus `VECTAPILOT_APP_CONNECTION_LIMIT`, the embedding
+    settings and `VECTAPILOT_CORPUS_DIR`); `purge` the purge role's only (plus the corpus and
+    retention folders). The release job runs `python -P -m vectapilot_api.deploy release --mode
+    deploy|rollback` [proposal, accepted: the name PR 14c builds] and the purge `python -P -m
+    vectapilot_api.retention purge` (zara's N5: no working directory on `sys.path`).
+  - **Static checks** (`appspec.spec_problems`, in the plan and the tests): no service holds the
+    owner's, purge or restored URL (any letter case), the purge job neither the owner's nor the
+    app's, no job the restored one; secret-suffixed names only as slots, slots exactly each
+    component's, never a value; GENERAL values plain (no `@`, space, quote, bracket or `$`), no
+    `://` but the one binding; names outside `VECTAPILOT_` only from D-c (a)'s allowlist (so no
+    `HOME`, `WEB_CONCURRENCY`, other `UVICORN_*`, `SSL_*`, `PGSSL*` but `PGSSLROOTCERT`,
+    `PYTHON*`); no `run_command` on a service (Q3 (a)); job commands exactly the expected ones
+    and free of `--forwarded-allow-ips`, `--uds`, `--fd`, `--no-proxy-headers`,
+    `--proxy-headers`, `--timeout-graceful-shutdown`, `--workers`, `--reload`, `--env-file` (also
+    as `--flag=value`); exact field sets per app, service and job kind, and nested objects
+    (health checks, termination, schedule, alerts, ingress) exactly the facts file's, compared as
+    JSON so `true` never passes for `1` (zara's S4); numbers in values whole digits only (S3: no
+    float, `nan` or `inf`); one image (digest-only, the facts file's GHCR repository, which a test
+    keeps equal to `ci.yml`'s); exactly one PRE_DEPLOY job; `/healthz` on port 8000;
+    `UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN` ≥ the turn bound + 5 s and, with a 10 s reserve
+    [proposal], ≤ the SIGTERM grace; the request timeout, once filled, above the turn bound + 5 s
+    (A7); the services' instances adding up to `VECTAPILOT_DB_API_INSTANCES`; the app role's
+    limit ≥ the budget + 2 and, plus 3 (the purge role's limit 2 and one owner connection, zara's
+    N1), ≤ the node's 22 backend connections [proposal; the provider's reserved connections to
+    verify on the day]. The checks run on one app's body too (`appspec.app_problems`), and with
+    `sent=True` on what PR 14d sends: every SECRET slot then carries the live spec's encrypted
+    value (never inspected) and the placeholder digest is refused.
+  - **The slot contract for PR 14d** (zara's S7; `appspec`'s docstring, runbook 9.2): fill a slot
+    only from the live spec's same app, same component, same key; refuse when the live spec holds
+    a SECRET anywhere that is not a golden slot, an app-level one included (an owner URL typed at
+    app level would reach both services); whether encrypted values are bound to their app is [to
+    verify on the day].
+  - **`make plan-deploy`** gains step 4 (HEAD's facts file and template rendered again and
+    compared byte for byte with HEAD's golden; the static checks; each empty on-the-day value; the
+    release command, until PR 14c builds it; the committed CA PEM (Q4 (a)); `Dockerfile.deploy`'s
+    last stage (zara's N2) copying exactly that PEM to `PGSSLROOTCERT`'s path, one line `COPY
+    --chmod=0444 <source> <path>` [proposal for D-h (b)(i)'s line]; notes for `${APP_URL}`, the
+    digest placeholder and D-i (b), which refuses on production), and its settings probe now runs
+    on each surface's rendered service environment (slots as the placeholders, `${APP_URL}` as a
+    placeholder origin, `PGSSLROOTCERT` a 0444 temporary copy of HEAD's PEM, absent while none is
+    committed). `deploy spec` prints each failed static check as `deploy spec: warning: …`
+    (zara's N7). From HEAD only: an input present in the working tree but not committed is a
+    reason (zara's Z3, tested).
+  - **Staging after 14b** (2026-12-24, the commit of this PR, after zara's review): `REFUSED (8
+    reasons)`: the empty CA pin (template, and the startup rule's own line for both surfaces),
+    the two empty on-the-day facts (request timeout; `FORWARDED_ALLOW_IPS`, and the startup
+    rule's proxy-trust line for both surfaces), the release command (PR 14c), the CA PEM not
+    committed (Q4 (a)) and not copied by `Dockerfile.deploy` (D-h (b)(i)), both on the day.
+    Answered: `public_origin` (`${APP_URL}`), the retention folder, D18's seven limits, D16's two
+    sizing settings and `trace_store`. `PGSSLROOTCERT` is rendered (the image's path), but the
+    file behind it is not answered: the settings check needs the committed PEM, and the pin.
+  - **Tests:** `tests/deploy/test_appspec.py` (the golden drift test, the no-secret scan of the
+    golden, a mutant per static check, the facts file's rules, the template's routing and values
+    against `Settings`, the image layout and CMD against `Dockerfile.deploy`, uvicorn reading
+    `UVICORN_*`), new cases in `tests/deploy/test_plan.py` and `test_envtemplate.py`. Mutation
+    (2026-12-24): 40 mutants; 39 killed at first; the survivor (a flag dropped from
+    `FORBIDDEN_FLAGS` also dropped its own test case) was killed after the test pinned the plan's
+    flags literally: 40 of 40. After zara's review: `tests/test_proxy.py` (Q1 (a)'s bounds, the
+    strict parse, the merged set counting each address once, the IPv4-mapped fold, N6's workers,
+    the API's startup path), zara's probes as cases in `test_appspec.py` (S3 grammars and whole
+    numbers, S4 fields, Z1 commands, Z2 every comma entry, N1, N8's direction, N9's zones, sent
+    mode, the `deploy spec` warnings) and `test_plan.py` (Z3: facts, golden, Dockerfile and PEM
+    only in the working tree are refused; N2's last stage; the probe's 0444 copy of HEAD's PEM;
+    the real settings child passing a repository with every on-the-day value filled and a fixture
+    PEM, and refusing a PEM that is not the pinned CA). Mutation of the review's guards: 55
+    mutants; 54 killed at first; the survivor (the merged sum over the entries as written, not
+    the collapsed set) was killed after cases where a duplicate or a network inside another must
+    still pass: 55 of 55.
+  - **Not built here:** the committed CA PEM, its `.gitignore` and `.dockerignore` exceptions and
+    its `COPY` (on the day, D-h (b)(i); PR 14e's test that its DER hash equals the pin), the
+    release command (14c), sending the spec, copying encrypted values and Q5's staff-origin
+    comparison (14d), D-i (b)'s automatic alert (before production).
 - **Proxy trust through the environment only** (PR 9, D19 (b)): each app spec sets
   `FORWARDED_ALLOW_IPS` to the platform proxy's addresses or networks, read on the day [to verify],
-  and the run command adds no `--forwarded-allow-ips`, `--uds`, `--fd` or `--no-proxy-headers`
-  flag. A flag overrides the variable and is invisible to the app's startup check (`proxy.py`).
+  and no command adds a `--forwarded-allow-ips`, `--uds`, `--fd` or `--no-proxy-headers` flag
+  (since 14b's Q3 (a) the services carry no `run_command` at all: the image's CMD runs). A flag
+  overrides the variable and is invisible to the app's startup check (`proxy.py`).
 - `.github/workflows/deploy.yml`, `workflow_dispatch` with `environment`, `sha` and `mode`
   (`deploy` | `rollback`); concurrency one per environment, never cancelled mid-run; no
   `id-token: write` (D1 (a): DigitalOcean documents no OIDC); third-party actions
