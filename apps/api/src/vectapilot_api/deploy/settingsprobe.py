@@ -6,17 +6,23 @@ not only their fields: provider keys and TLS variables (`_llm_rules`), uvicorn's
 owner's, purge and restored URLs, `PGSSLROOTCERT` and `~/.postgresql/root.crl`
 (`require_deployed_settings`). In the plan's own process those would be the caller's shell, so the
 answer would describe the machine, not the deploy. The child gets exactly the environment the plan
-builds (`probe_environment`): the template's values, two placeholder URLs, the surface and
-`HOME=/nonexistent` (so no `root.crl` can exist; ledger N13: never a writable home), runs in an
-empty temporary folder with `python -I` (no `.env`, no `PYTHON*` variable, no working-directory
-import), and the plan's process is never changed.
+builds: since PR 14b each surface's service environment from the rendered platform spec
+(`appspec.probe_environments`: its values, these placeholders in its secret slots, a placeholder
+origin for `${APP_URL}`, and `PGSSLROOTCERT` a 0444 temporary copy of HEAD's committed database CA
+PEM, Q4 (a)), before it the template's values (`probe_environment`, still the refusal table's
+fixture), and `HOME=/nonexistent` (so no `root.crl` can exist; ledger N13: never a writable home).
+It runs in an empty temporary folder with `python -I` (no `.env`, no `PYTHON*` variable, no
+working-directory import), and the plan's process is never changed.
 
 **What it checks**, in `create_app`'s order (`main.py`): `Settings(_env_file=None)` with every field
 and model validator, then `require_api_paid_provider_opt_in`, `require_guard_config`,
-`require_public_origin`, `require_deployed_settings`, and the embedding catalog's resolution. Not
-the retention files or anything else that reads the image's folders: those are the platform
-spec's (PR 14b). It prints one JSON document (`SCHEMA`) and exits 0; any other outcome is "cannot
-run" in the plan.
+`require_public_origin`, `require_deployed_settings`, and the embedding catalog's resolution.
+The database CA file is read (Q4 (a), decided 2026-12-24 by shesha; zara's S2): the plan hands the
+child HEAD's committed PEM as a 0444 temporary copy in `PGSSLROOTCERT`, so the startup rule checks
+the pin against that file's DER exactly as the image would (without a committed PEM the copy is
+absent and the rule refuses). Not the retention files or anything else under the image's folders:
+the platform spec's checks name those paths (PR 14b), and the image holds the files. It prints
+one JSON document (`SCHEMA`) and exits 0; any other outcome is "cannot run" in the plan.
 
 **Placeholders, never secrets.** The database and Redis URLs are fixed, invalid-host placeholders
 of the deployed form (`ssl=verify-full`, `rediss://` with a password). Messages are the rules'

@@ -1,7 +1,12 @@
 """`python -m vectapilot_api.deploy preflight [--mode deploy|rollback] [--after-migrate]` (M10
 PR 7; ADR 0021 D9 (a), D10 (a)) and `python -m vectapilot_api.deploy plan --environment
 staging|production` (M10 PR 14a: the repository-only dry run, `plan.py`; no settings, database,
-network or credential, so it reads neither `.env` nor any URL).
+network or credential, so it reads neither `.env` nor any URL), and `python -m
+vectapilot_api.deploy spec --environment staging|production [--write]` (M10 PR 14b: renders the
+platform spec from the working tree's template and facts file, `appspec.py`; prints it, or with
+`--write` replaces the committed golden `deploy/spec/<environment>.spec.json`; each static check
+the rendering fails is printed to stderr as `deploy spec: warning: …` (zara's N7; `deploy plan`
+refuses them); exit 0 rendered · 1 an input refused, every problem printed · 2 bad arguments).
 
 The owner's read-only check of a target database, run by the release task before it migrates
 (PR 14) and in D20's restore drill (PR 16). It reads both URLs as provisioning does
@@ -36,7 +41,10 @@ from sqlalchemy.exc import SQLAlchemyError
 from vectapilot_api.config import Environment, MigrationSettings, VectaPilotSettings
 from vectapilot_api.db import InvalidBusinessId
 from vectapilot_api.db_provision import ProvisionError, app_password, require_transport
+from vectapilot_api.deploy import appspec
 from vectapilot_api.deploy.checks import Finding, Mode, Status
+from vectapilot_api.deploy.envtemplate import TemplateError, parse_template, template_path
+from vectapilot_api.deploy.facts import FactsError, facts_path, parse_facts
 from vectapilot_api.deploy.plan import cannot_run, environment_problem, key_refusal, make_plan
 from vectapilot_api.deploy.preflight import PreflightError, Target, gather_findings
 from vectapilot_api.deploy.settingsprobe import ProbeError, Runner, run_probe
@@ -104,7 +112,50 @@ def build_parser() -> argparse.ArgumentParser:
         "plan", help="the deploy's repository-only dry run (no network, credentials or database)"
     )
     plan_arguments(plan)
+    spec = commands.add_parser(
+        "spec", help="render the platform spec from the working tree's template and facts file"
+    )
+    spec.add_argument("--environment", required=True, help="staging or production")
+    spec.add_argument(
+        "--write", action="store_true", help="replace deploy/spec/<environment>.spec.json"
+    )
+    spec.add_argument("--repo", type=Path, default=DEFAULT_REPO, help=argparse.SUPPRESS)
     return parser
+
+
+def spec_main(environment: str, repo: Path, write: bool, out: TextIO, err: TextIO) -> int:
+    """`deploy spec` (module docstring). Reads the working tree on purpose: it is how the golden
+    is regenerated after an edit; `deploy plan` judges HEAD's files."""
+    if problem := environment_problem(environment):
+        print(f"deploy spec: refused: {problem}", file=err)
+        return 1
+    try:
+        template = parse_template(
+            (repo / template_path(environment)).read_bytes(), environment=environment
+        )
+        facts = parse_facts((repo / facts_path(environment)).read_bytes(), environment=environment)
+        document = appspec.render_document(template, facts)
+        text = appspec.golden_text(document)
+    except FactsError as error:
+        for problem in error.problems:
+            print(f"deploy spec: refused: {problem}", file=err)
+        return 1
+    except (TemplateError, appspec.RenderError) as error:
+        print(f"deploy spec: refused: {error}", file=err)
+        return 1
+    except OSError as error:
+        print(f"deploy spec: refused: an input is unreadable ({type(error).__name__})", file=err)
+        return 1
+    for problem in appspec.spec_problems(document, template, facts):
+        print(f"deploy spec: warning: {problem}", file=err)
+    if not write:
+        out.write(text)
+        return 0
+    target = repo / appspec.spec_path(environment)
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(text, "utf-8")
+    print(f"deploy spec: wrote {appspec.spec_path(environment)}", file=out)
+    return 0
 
 
 def plan_arguments(parser: argparse.ArgumentParser) -> argparse.ArgumentParser:
@@ -192,6 +243,8 @@ def main(
             return 2
         return plan_main(parsed.environment, parsed.repo, probe, stdout)
     arguments = build_parser().parse_args(given_argv)
+    if arguments.command == "spec":
+        return spec_main(arguments.environment, arguments.repo, arguments.write, stdout, stderr)
 
     def refuse(message: str) -> int:
         print(f"preflight refused: {message}", file=stderr)

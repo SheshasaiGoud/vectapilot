@@ -318,3 +318,13 @@ in `docs/plans/m10-pr-checks.md`, which keeps the detail and the reviews).
   stop ladder is the global stop, then key deactivation, then the platform. A three-part drill:
   the command on staging in PR 17, the API's half on staging once M7's H1 exists, and one check
   at production's first paid boot (M11).
+- **2026-12-24 · D19 (b) / D13 / PR 14b, shesha decided (each as recommended, after zara's
+  read-only review of 14b; plan section "PR 14", round 4).** Proxy trust is **narrow**, not only
+  "never every address": each `FORWARDED_ALLOW_IPS` network is parsed strictly as uvicorn parses
+  it, none is wider than an IPv4 /16 or an IPv6 /48, and all of them together hold fewer
+  addresses than an IPv4 /8 or an IPv6 /32 (bounds [proposal]; `0.0.0.0/1,128.0.0.0/1` was
+  accepted before); and a deployed API refuses a second uvicorn worker [proposal]. The deployed
+  web services carry no platform `run_command`: they run the image's exec-form CMD, so uvicorn
+  receives SIGTERM itself. The plan's settings check reads HEAD's committed database CA PEM
+  (path [proposal]) as `PGSSLROOTCERT`. The scheduled purge's exit 1 is caught on staging by a
+  weekly runbook check; an automatic alert is required before production and decided then.

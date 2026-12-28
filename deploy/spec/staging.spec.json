@@ -1,0 +1,1107 @@
+{
+  "schema": "vectapilot.deploy-spec/1",
+  "environment": "staging",
+  "generated_by": "vectapilot_api.deploy.appspec from deploy/env/staging.env and deploy/spec/staging.facts.toml; never edit by hand: cd apps/api && uv run python -m vectapilot_api.deploy spec --environment staging --write",
+  "format": "DigitalOcean App Platform app specs as JSON, the body PR 14d sends (POST /v2/apps/propose, PUT /v2/apps/{id}): specs.<surface> only",
+  "image_digest": "placeholder: PR 14d sets every component's image.digest from the verified ci.yml push run's record, never a tag (S1), and refuses the placeholder",
+  "secret_slots": "type SECRET without a value: shesha sets each once in DigitalOcean's console; PR 14d copies the live spec's encrypted values into them (D-d (a)); this file never holds one",
+  "unresolved": [
+    "platform.request_timeout_seconds",
+    "process.FORWARDED_ALLOW_IPS"
+  ],
+  "placeholders": {
+    "purge_failure_alert": "D-i (b), decided 2026-12-24 (shesha): App Platform's alert rules name no failed job (OpenAPI app_alert_spec_rule, read 2026-12-24: DEPLOYMENT_FAILED and others, no JOB_FAILED), so on staging shesha checks the purge job's runs by hand once a week (runbook section 8.2); before production an automatic alert on its exit 1 is required and decided then (an option: zara's heartbeat, each passed run recording its time and an outside check alerting when the last one is more than a day old). deploy plan refuses production until it is."
+  },
+  "specs": {
+    "widget": {
+      "name": "vectapilot-staging-widget",
+      "region": "blr",
+      "alerts": [
+        {
+          "rule": "DEPLOYMENT_FAILED"
+        }
+      ],
+      "ingress": {
+        "rules": [
+          {
+            "match": {
+              "path": {
+                "prefix": "/"
+              }
+            },
+            "component": {
+              "name": "api"
+            }
+          }
+        ]
+      },
+      "services": [
+        {
+          "name": "api",
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "http_port": 8000,
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "health_check": {
+            "http_path": "/healthz",
+            "port": 8000,
+            "initial_delay_seconds": 5,
+            "period_seconds": 10,
+            "timeout_seconds": 2,
+            "success_threshold": 1,
+            "failure_threshold": 6
+          },
+          "liveness_health_check": {
+            "http_path": "/healthz",
+            "port": 8000,
+            "initial_delay_seconds": 30,
+            "period_seconds": 10,
+            "timeout_seconds": 2,
+            "success_threshold": 1,
+            "failure_threshold": 6
+          },
+          "termination": {
+            "drain_seconds": 15,
+            "grace_period_seconds": 90
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SURFACE",
+              "value": "widget",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_REDIS_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_PUBLIC_ORIGIN",
+              "value": "${APP_URL}",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_TOOLS_CONFIG_DIR",
+              "value": "/app/data/sandbox",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EXTRACTION_CONFIG_DIR",
+              "value": "/app/data/extraction",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_CONFIG_DIR",
+              "value": "/app/data/safety",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_WIDGET_CONFIG_DIR",
+              "value": "/app/data/widget",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_RETENTION_CONFIG_DIR",
+              "value": "/app/data/retention",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_UI_DIR",
+              "value": "/app/ui",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_TRACE_STORE",
+              "value": "on",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_PROVIDER",
+              "value": "fake",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_MODEL",
+              "value": "fake-embedding-1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_DIMENSION",
+              "value": "1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE",
+              "value": "10",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "60",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "120",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_LIMIT_CUSTOMER_PER_MINUTE",
+              "value": "10",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_BUDGET_USD_PER_BUSINESS_PER_DAY",
+              "value": "0.50",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HANDOFF_POLL_LIMIT_SESSION_PER_MINUTE",
+              "value": "20",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HANDOFF_POLL_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "1200",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_STAFF_LOGIN_LIMIT_CLIENT_PER_MINUTE",
+              "value": "5",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_STAFF_IDLE_TIMEOUT_SECONDS",
+              "value": "1800",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_POOL_SIZE",
+              "value": "4",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_MAX_OVERFLOW",
+              "value": "2",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_API_INSTANCES",
+              "value": "2",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_CONNECTION_BUDGET",
+              "value": "14",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_WIDGET_TURN_BOUND_SECONDS",
+              "value": "60",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED",
+              "value": "true",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "FORWARDED_ALLOW_IPS",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN",
+              "value": "65",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        }
+      ],
+      "jobs": [
+        {
+          "name": "release",
+          "kind": "PRE_DEPLOY",
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "run_command": "python -P -m vectapilot_api.deploy release --mode deploy",
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "termination": {
+            "grace_period_seconds": 120
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_MIGRATION_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_PURGE_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_PROVIDER",
+              "value": "fake",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_MODEL",
+              "value": "fake-embedding-1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_DIMENSION",
+              "value": "1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_APP_CONNECTION_LIMIT",
+              "value": "16",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        },
+        {
+          "name": "purge",
+          "kind": "SCHEDULED",
+          "schedule": {
+            "cron": "0 3 * * *",
+            "time_zone": "Asia/Kolkata"
+          },
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "run_command": "python -P -m vectapilot_api.retention purge",
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "termination": {
+            "grace_period_seconds": 120
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_PURGE_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_RETENTION_CONFIG_DIR",
+              "value": "/app/data/retention",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        }
+      ]
+    },
+    "staff": {
+      "name": "vectapilot-staging-staff",
+      "region": "blr",
+      "alerts": [
+        {
+          "rule": "DEPLOYMENT_FAILED"
+        }
+      ],
+      "ingress": {
+        "rules": [
+          {
+            "match": {
+              "path": {
+                "prefix": "/"
+              }
+            },
+            "component": {
+              "name": "api"
+            }
+          }
+        ]
+      },
+      "services": [
+        {
+          "name": "api",
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "http_port": 8000,
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "health_check": {
+            "http_path": "/healthz",
+            "port": 8000,
+            "initial_delay_seconds": 5,
+            "period_seconds": 10,
+            "timeout_seconds": 2,
+            "success_threshold": 1,
+            "failure_threshold": 6
+          },
+          "liveness_health_check": {
+            "http_path": "/healthz",
+            "port": 8000,
+            "initial_delay_seconds": 30,
+            "period_seconds": 10,
+            "timeout_seconds": 2,
+            "success_threshold": 1,
+            "failure_threshold": 6
+          },
+          "termination": {
+            "drain_seconds": 15,
+            "grace_period_seconds": 90
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SURFACE",
+              "value": "staff",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_REDIS_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_PUBLIC_ORIGIN",
+              "value": "${APP_URL}",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_TOOLS_CONFIG_DIR",
+              "value": "/app/data/sandbox",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EXTRACTION_CONFIG_DIR",
+              "value": "/app/data/extraction",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_CONFIG_DIR",
+              "value": "/app/data/safety",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_WIDGET_CONFIG_DIR",
+              "value": "/app/data/widget",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_RETENTION_CONFIG_DIR",
+              "value": "/app/data/retention",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_UI_DIR",
+              "value": "/app/ui",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_TRACE_STORE",
+              "value": "on",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_PROVIDER",
+              "value": "fake",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_MODEL",
+              "value": "fake-embedding-1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_DIMENSION",
+              "value": "1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE",
+              "value": "10",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "60",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "120",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_LIMIT_CUSTOMER_PER_MINUTE",
+              "value": "10",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_BUDGET_USD_PER_BUSINESS_PER_DAY",
+              "value": "0.50",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HANDOFF_POLL_LIMIT_SESSION_PER_MINUTE",
+              "value": "20",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HANDOFF_POLL_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "1200",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_STAFF_LOGIN_LIMIT_CLIENT_PER_MINUTE",
+              "value": "5",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_STAFF_IDLE_TIMEOUT_SECONDS",
+              "value": "1800",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_POOL_SIZE",
+              "value": "4",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_MAX_OVERFLOW",
+              "value": "2",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_API_INSTANCES",
+              "value": "2",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_CONNECTION_BUDGET",
+              "value": "14",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_WIDGET_TURN_BOUND_SECONDS",
+              "value": "60",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED",
+              "value": "true",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "FORWARDED_ALLOW_IPS",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN",
+              "value": "65",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "rollback_specs": {
+    "widget": {
+      "name": "vectapilot-staging-widget",
+      "region": "blr",
+      "alerts": [
+        {
+          "rule": "DEPLOYMENT_FAILED"
+        }
+      ],
+      "ingress": {
+        "rules": [
+          {
+            "match": {
+              "path": {
+                "prefix": "/"
+              }
+            },
+            "component": {
+              "name": "api"
+            }
+          }
+        ]
+      },
+      "services": [
+        {
+          "name": "api",
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "http_port": 8000,
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "health_check": {
+            "http_path": "/healthz",
+            "port": 8000,
+            "initial_delay_seconds": 5,
+            "period_seconds": 10,
+            "timeout_seconds": 2,
+            "success_threshold": 1,
+            "failure_threshold": 6
+          },
+          "liveness_health_check": {
+            "http_path": "/healthz",
+            "port": 8000,
+            "initial_delay_seconds": 30,
+            "period_seconds": 10,
+            "timeout_seconds": 2,
+            "success_threshold": 1,
+            "failure_threshold": 6
+          },
+          "termination": {
+            "drain_seconds": 15,
+            "grace_period_seconds": 90
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SURFACE",
+              "value": "widget",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_REDIS_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_PUBLIC_ORIGIN",
+              "value": "${APP_URL}",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_TOOLS_CONFIG_DIR",
+              "value": "/app/data/sandbox",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EXTRACTION_CONFIG_DIR",
+              "value": "/app/data/extraction",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_CONFIG_DIR",
+              "value": "/app/data/safety",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_WIDGET_CONFIG_DIR",
+              "value": "/app/data/widget",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_RETENTION_CONFIG_DIR",
+              "value": "/app/data/retention",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_UI_DIR",
+              "value": "/app/ui",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_TRACE_STORE",
+              "value": "on",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_PROVIDER",
+              "value": "fake",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_MODEL",
+              "value": "fake-embedding-1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_DIMENSION",
+              "value": "1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SESSION_LIMIT_CLIENT_PER_MINUTE",
+              "value": "10",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "60",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "120",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_LIMIT_CUSTOMER_PER_MINUTE",
+              "value": "10",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_GUARD_BUDGET_USD_PER_BUSINESS_PER_DAY",
+              "value": "0.50",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HANDOFF_POLL_LIMIT_SESSION_PER_MINUTE",
+              "value": "20",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HANDOFF_POLL_LIMIT_BUSINESS_PER_MINUTE",
+              "value": "1200",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_STAFF_LOGIN_LIMIT_CLIENT_PER_MINUTE",
+              "value": "5",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_STAFF_IDLE_TIMEOUT_SECONDS",
+              "value": "1800",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_POOL_SIZE",
+              "value": "4",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_MAX_OVERFLOW",
+              "value": "2",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_API_INSTANCES",
+              "value": "2",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DB_CONNECTION_BUDGET",
+              "value": "14",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_WIDGET_TURN_BOUND_SECONDS",
+              "value": "60",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED",
+              "value": "true",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "FORWARDED_ALLOW_IPS",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN",
+              "value": "65",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        }
+      ],
+      "jobs": [
+        {
+          "name": "release",
+          "kind": "PRE_DEPLOY",
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "run_command": "python -P -m vectapilot_api.deploy release --mode rollback",
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "termination": {
+            "grace_period_seconds": 120
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_MIGRATION_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_PURGE_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_PROVIDER",
+              "value": "fake",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_MODEL",
+              "value": "fake-embedding-1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_EMBEDDINGS_DIMENSION",
+              "value": "1024",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_APP_CONNECTION_LIMIT",
+              "value": "16",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        },
+        {
+          "name": "purge",
+          "kind": "SCHEDULED",
+          "schedule": {
+            "cron": "0 3 * * *",
+            "time_zone": "Asia/Kolkata"
+          },
+          "image": {
+            "registry_type": "GHCR",
+            "registry": "sheshasaigoud",
+            "repository": "vectapilot-api",
+            "digest": "sha256:0000000000000000000000000000000000000000000000000000000000000000"
+          },
+          "run_command": "python -P -m vectapilot_api.retention purge",
+          "instance_count": 1,
+          "instance_size_slug": "apps-s-1vcpu-0.5gb",
+          "termination": {
+            "grace_period_seconds": 120
+          },
+          "envs": [
+            {
+              "key": "VECTAPILOT_ENVIRONMENT",
+              "value": "staging",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_PURGE_DATABASE_URL",
+              "scope": "RUN_TIME",
+              "type": "SECRET"
+            },
+            {
+              "key": "VECTAPILOT_CORPUS_DIR",
+              "value": "/app/data/sample",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_RETENTION_CONFIG_DIR",
+              "value": "/app/data/retention",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "VECTAPILOT_DATABASE_CA_SHA256",
+              "value": "",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            },
+            {
+              "key": "PGSSLROOTCERT",
+              "value": "/app/certs/database-ca.pem",
+              "scope": "RUN_TIME",
+              "type": "GENERAL"
+            }
+          ]
+        }
+      ]
+    }
+  },
+  "rollback_note": "the staff app's spec is the same in both modes"
+}

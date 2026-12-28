@@ -8,6 +8,7 @@ import io
 import os
 import re
 import socket
+import stat
 import subprocess
 from collections.abc import Mapping, Sequence
 from pathlib import Path
@@ -15,10 +16,14 @@ from typing import Final
 
 import pytest
 
+from tests.deploy.specfixtures import STAGING_TEMPLATE, TEST_PROXY, filled_facts_text
+from tests.tls_certs import PROVIDER_CA, PROVIDER_CA_SHA256, TEST_CA
 from vectapilot_api.config import DEPLOYED_ENVIRONMENTS
-from vectapilot_api.deploy import settingsprobe
+from vectapilot_api.deploy import appspec, plan, settingsprobe
 from vectapilot_api.deploy.chain import R4, REFUSED_BY_PLAN, Migration, MigrationError
 from vectapilot_api.deploy.cli import main
+from vectapilot_api.deploy.envtemplate import TemplateError, parse_template
+from vectapilot_api.deploy.facts import FactsError, parse_facts
 from vectapilot_api.deploy.plan import (
     LATER,
     OK,
@@ -44,16 +49,24 @@ from vectapilot_api.deploy.settingsprobe import (
 from vectapilot_api.evalgate.release import PROVIDER_KEYS
 
 REPO_ROOT: Final = Path(__file__).resolve().parents[4]
-PIN: Final = "ab" * 32
+PIN: Final = PROVIDER_CA_SHA256
+"""The synthetic provider CA's pin (`tests/tls_certs.py`), so the real child accepts the fixture."""
 TEMPLATE: Final = (
-    "# A fixture template.\n"
-    "VECTAPILOT_ENVIRONMENT=staging\n"
-    "VECTAPILOT_EMBEDDINGS_PROVIDER=fake\n"
-    "VECTAPILOT_EMBEDDINGS_MODEL=fake-embedding-1024\n"
-    "VECTAPILOT_EMBEDDINGS_DIMENSION=1024\n"
-    "VECTAPILOT_STAFF_PUBLIC_ORIGIN=https://staff.example\n"
-    f"VECTAPILOT_DATABASE_CA_SHA256={PIN}\n"
+    "# A fixture template: the committed staging one with a pin and a staff origin.\n"
+    + STAGING_TEMPLATE.decode("utf-8").replace(
+        "VECTAPILOT_DATABASE_CA_SHA256=\n", f"VECTAPILOT_DATABASE_CA_SHA256={PIN}\n"
+    )
+    + "VECTAPILOT_STAFF_PUBLIC_ORIGIN=https://staff.example\n"
 )
+FACTS: Final = filled_facts_text()
+"""The committed staging facts with test-only on-the-day values (PR 14b)."""
+CA_PATH: Final = "/app/certs/database-ca.pem"
+CA_SOURCE: Final = "deploy/spec/staging.database-ca.pem"
+DOCKERFILE: Final = (
+    f"FROM x AS build\nRUN true\nFROM x AS runtime\nCOPY --chmod=0444 {CA_SOURCE} {CA_PATH}\n"
+)
+"""[proposal] The shape of D-h (b)(i)'s line in the last stage; the real Dockerfile gains it on the
+day, with the committed PEM."""
 VERSIONS: Final = "apps/api/migrations/versions"
 SCHEMA_PY: Final = "apps/api/src/vectapilot_api/deploy/schema.py"
 GIT: Final = (
@@ -103,6 +116,10 @@ def make_repo(
     migrations: Mapping[str, str] | None = None,
     history: Sequence[str] = DEFAULT_HISTORY,
     templates: Mapping[str, str] | None = None,
+    facts: Mapping[str, str] | None = None,
+    golden: bool = True,
+    dockerfile: str = DOCKERFILE,
+    pem: str | None = PROVIDER_CA,
 ) -> Path:
     repo = root / "repo"
     versions = repo / VERSIONS
@@ -115,8 +132,25 @@ def make_repo(
     schema.write_text(history_source(history), "utf-8")
     env_dir = repo / "deploy" / "env"
     env_dir.mkdir(parents=True)
-    for environment, text in ({"staging": TEMPLATE} if templates is None else templates).items():
+    templates = {"staging": TEMPLATE} if templates is None else templates
+    for environment, text in templates.items():
         (env_dir / f"{environment}.env").write_text(text, "utf-8")
+    spec_dir = repo / "deploy" / "spec"
+    spec_dir.mkdir(parents=True)
+    for environment, text in ({"staging": FACTS} if facts is None else facts).items():
+        (spec_dir / f"{environment}.facts.toml").write_text(text, "utf-8")
+        if pem is not None:
+            (spec_dir / f"{environment}.database-ca.pem").write_text(pem, "ascii")
+        if golden and environment in templates:
+            try:
+                rendered = appspec.render_document(
+                    parse_template(templates[environment].encode(), environment=environment),
+                    parse_facts(text.encode(), environment=environment),
+                )
+            except (TemplateError, FactsError):
+                continue
+            (spec_dir / f"{environment}.spec.json").write_text(appspec.golden_text(rendered))
+    (repo / "apps/api/Dockerfile.deploy").write_text(dockerfile, "utf-8")
     git(repo, "init", "-q")
     git(repo, "add", "-A")
     git(repo, "commit", "-q", "-m", "fixture")
@@ -124,14 +158,22 @@ def make_repo(
 
 
 class FakeProbe:
-    """Accepts every template but the refusal table's paid fixture, unless given problems."""
+    """Accepts every template but the refusal table's paid fixture, unless given problems. Records
+    what `PGSSLROOTCERT` named while it ran: (bytes, mode), or None when nothing was there."""
 
     def __init__(self, problems: Mapping[str, list[Problem]] | None = None) -> None:
         self.problems = problems or {}
         self.calls: list[tuple[dict[str, str], str]] = []
+        self.root_certs: list[tuple[bytes, int] | None] = []
 
     def __call__(self, environment: Mapping[str, str], surface: str) -> list[Problem]:
         self.calls.append((dict(environment), surface))
+        if "PGSSLROOTCERT" in environment:
+            root = Path(environment["PGSSLROOTCERT"])
+            found = (
+                (root.read_bytes(), stat.S_IMODE(root.stat().st_mode)) if root.exists() else None
+            )
+            self.root_certs.append(found)
         if environment.get("VECTAPILOT_API_ALLOW_PAID_LLM") == "true":
             return [Problem("settings", "llm_provider", "staging is $0 (D3)")]
         return list(self.problems.get(surface, []))
@@ -156,6 +198,13 @@ def no_provider_keys(monkeypatch: pytest.MonkeyPatch) -> None:
         monkeypatch.delenv(name, raising=False)
 
 
+@pytest.fixture(autouse=True)
+def release_built(monkeypatch: pytest.MonkeyPatch) -> None:
+    """PR 14c builds the release command; until then the fixtures pretend it exists (one test
+    below shows the real answer and the refusal it gives)."""
+    monkeypatch.setattr(plan, "release_command_built", lambda: True)
+
+
 # ── A passing plan, and its report ────────────────────────────────────────────────────────────
 
 
@@ -176,7 +225,22 @@ def test_a_complete_repository_passes_and_says_so_last(tmp_path: Path) -> None:
     assert "ok      r4 0014: yes" in text
     assert "ok      image history: SCHEMA_HISTORY is the chain (head 0014)" in text
     assert "ok      database CA pin: deploy/env/staging.env holds a 64-hex pin" in text
-    # Both surfaces were probed with the template, the placeholders and a home that cannot exist.
+    assert (
+        "ok      platform facts: deploy/spec/staging.facts.toml: every key present and within its"
+        " checks" in lines
+    )
+    assert (
+        "ok      platform spec: deploy/spec/staging.spec.json is the rendering of HEAD's template"
+        " and facts file (apps vectapilot-staging-widget, vectapilot-staging-staff; region blr;"
+        " image by digest)" in lines
+    )
+    assert "ok      platform spec: static checks hold" in text
+    assert (
+        "note    purge alert: D-i (b), decided 2026-12-24: a weekly runbook check of the purge"
+        " job's runs on staging (runbook 8.2); the spec holds a marked placeholder" in lines
+    )
+    # Both surfaces were probed with the rendered service environment, the placeholders and a
+    # home that cannot exist.
     surfaces = [surface for _, surface in probe.calls[:2]]
     assert surfaces == ["widget", "staff"]
     for environment, surface in probe.calls[:2]:
@@ -184,6 +248,13 @@ def test_a_complete_repository_passes_and_says_so_last(tmp_path: Path) -> None:
         assert environment["VECTAPILOT_DATABASE_CA_SHA256"] == PIN
         assert environment["HOME"] == HOME
         assert environment["VECTAPILOT_DATABASE_URL"] == PLACEHOLDERS["VECTAPILOT_DATABASE_URL"]
+        assert environment["VECTAPILOT_TRACE_STORE"] == "on"
+        # Q4 (a): a temporary copy of HEAD's committed PEM, read-only, gone afterwards.
+        assert environment["PGSSLROOTCERT"] != CA_PATH
+        assert environment["PGSSLROOTCERT"].endswith("/database-ca.pem")
+        assert not Path(environment["PGSSLROOTCERT"]).exists()
+        assert "VECTAPILOT_STAFF_PUBLIC_ORIGIN" not in environment
+    assert probe.root_certs == [(PROVIDER_CA.encode(), 0o444)] * 2
 
 
 def test_a_tracked_change_is_a_reason_while_the_data_stays_heads(tmp_path: Path) -> None:
@@ -384,6 +455,211 @@ def test_settings_problems_are_listed_once_with_their_surfaces(tmp_path: Path) -
         "refuse  settings (staff): settings: surface: staff only",
     ]
     assert lines[-1] == "deploy plan: REFUSED (2 reasons)"
+
+
+# ── The rendered platform spec (PR 14b) ───────────────────────────────────────────────────────
+
+
+def test_a_golden_that_is_not_the_rendering_is_a_reason(tmp_path: Path) -> None:
+    repo = make_repo(tmp_path, golden=False)
+    stale = FACTS.replace("drain_seconds = 15", "drain_seconds = 16")
+    rendered = appspec.render_document(
+        parse_template(TEMPLATE.encode(), environment="staging"),
+        parse_facts(stale.encode(), environment="staging"),
+    )
+    (repo / "deploy/spec/staging.spec.json").write_text(appspec.golden_text(rendered))
+    git(repo, "add", "-A")
+    git(repo, "commit", "-q", "-m", "a stale golden")
+    code, lines = run_plan(repo)
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  platform spec: deploy/spec/staging.spec.json is not the rendering of HEAD's"
+        " template and facts file: regenerate it (python -m vectapilot_api.deploy spec"
+        " --environment staging --write) and commit it"
+    ]
+
+
+def test_a_missing_golden_is_a_reason_and_settings_are_still_probed(tmp_path: Path) -> None:
+    probe = FakeProbe()
+    code, lines = run_plan(make_repo(tmp_path, golden=False), probe=probe)
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  platform spec: no committed rendering deploy/spec/staging.spec.json"
+    ]
+    assert [surface for _, surface in probe.calls[:2]] == ["widget", "staff"]
+
+
+def test_without_a_facts_file_nothing_is_rendered_or_probed(tmp_path: Path) -> None:
+    probe = FakeProbe()
+    code, lines = run_plan(make_repo(tmp_path, facts={}), probe=probe)
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  platform facts: no committed facts file deploy/spec/staging.facts.toml at HEAD"
+    ]
+    assert "note    settings: not checked without a rendered spec" in lines
+    assert [surface for _, surface in probe.calls] == ["widget"]  # the table's fixture only
+
+
+def test_facts_breaking_their_rules_are_reasons_without_their_values(tmp_path: Path) -> None:
+    bad = FACTS.replace('registry = "sheshasaigoud"', 'registry = "u:hunter2@ghcr.io"')
+    bad = bad.replace(f'FORWARDED_ALLOW_IPS = "{TEST_PROXY}"', 'FORWARDED_ALLOW_IPS = "*"')
+    code, lines = run_plan(make_repo(tmp_path, facts={"staging": bad}))
+    assert code == 1
+    reasons = refusals(lines)
+    assert len(reasons) == 2
+    assert all(
+        r.startswith("refuse  platform facts: deploy/spec/staging.facts.toml: ") for r in reasons
+    )
+    assert "hunter2" not in "\n".join(lines)
+
+
+def test_the_committed_on_the_day_values_are_reasons_until_filled(tmp_path: Path) -> None:
+    committed = (REPO_ROOT / "deploy/spec/staging.facts.toml").read_text("utf-8")
+    probe = FakeProbe()
+    code, lines = run_plan(make_repo(tmp_path, facts={"staging": committed}), probe=probe)
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  platform spec: deploy/spec/staging.facts.toml: platform.request_timeout_seconds"
+        " is empty [to verify on the day]: the platform's request timeout, checked against the"
+        " widget's turn bound + 5 s (D14 (a), ledger A7)",
+        "refuse  platform spec: deploy/spec/staging.facts.toml: process.FORWARDED_ALLOW_IPS is"
+        " empty [to verify on the day]: the platform proxy's addresses or networks (D19 (b));"
+        " empty, every deployed API refuses to start",
+    ]
+    # The API's own rule sees the empty value as unset (the real child says so: last test).
+    assert all(environment["FORWARDED_ALLOW_IPS"] == "" for environment, _ in probe.calls[:2])
+
+
+def test_a_template_that_breaks_a_spec_check_is_a_reason(tmp_path: Path) -> None:
+    template = TEMPLATE.replace("VECTAPILOT_DB_API_INSTANCES=2", "VECTAPILOT_DB_API_INSTANCES=3")
+    code, lines = run_plan(make_repo(tmp_path, templates={"staging": template}))
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  platform spec: the services' instance counts must add up to"
+        " VECTAPILOT_DB_API_INSTANCES (D16 (a))"
+    ]
+
+
+def test_the_release_command_is_a_reason_until_pr_14c_builds_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.undo()  # the real answer, not the fixture's
+    for name in PROVIDER_KEYS:
+        monkeypatch.delenv(name, raising=False)
+    assert plan.release_command_built() is False  # PR 14c turns this True (and drops this line)
+    code, lines = run_plan(make_repo(tmp_path))
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  release job: its command 'python -P -m vectapilot_api.deploy release --mode"
+        " deploy' is not built yet (PR 14c)"
+    ]
+
+
+def test_a_ca_file_the_image_does_not_bake_read_only_is_a_reason(tmp_path: Path) -> None:
+    dockerfile = DOCKERFILE.replace("--chmod=0444 ", "")
+    code, lines = run_plan(make_repo(tmp_path, dockerfile=dockerfile))
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  database CA file: apps/api/Dockerfile.deploy's last stage does not copy"
+        " deploy/spec/staging.database-ca.pem to PGSSLROOTCERT's path with exactly 'COPY"
+        " --chmod=0444 <source> <path>' (read-only, root-owned; D-h (b)(i)) [to verify on the"
+        " day; shesha]"
+    ]
+
+
+@pytest.mark.parametrize(
+    ("dockerfile", "baked"),
+    [
+        (f"FROM x\nCOPY --chmod=0444 {CA_SOURCE} {CA_PATH}\n", True),
+        (f"FROM x AS a\nFROM y AS b\nCOPY  --chmod=0444  {CA_SOURCE}  {CA_PATH}\n", True),
+        (f"FROM x\nCOPY {CA_SOURCE} {CA_PATH}\n", False),
+        (f"FROM x\nCOPY --chmod=0444 --chown=app {CA_SOURCE} {CA_PATH}\n", False),
+        (f"FROM x\nCOPY --chmod=0644 {CA_SOURCE} {CA_PATH}\n", False),
+        (f"FROM x\nCOPY --chmod=0444 --from=build {CA_SOURCE} {CA_PATH}\n", False),
+        (f"FROM x\nCOPY --chmod=0444 --link {CA_SOURCE} {CA_PATH}\n", False),
+        (f"FROM x\nCOPY --chmod=0444 {CA_SOURCE} /app/certs/other.pem\n", False),
+        (f"FROM x\nCOPY --chmod=0444 deploy/ca/other.pem {CA_PATH}\n", False),
+        (f"FROM x\nCOPY --chmod=0444 {CA_SOURCE} /tmp/ {CA_PATH}\n", False),
+        (f"FROM x\n# COPY --chmod=0444 {CA_SOURCE} {CA_PATH}\n", False),
+        (f"FROM x\nRUN cp x {CA_PATH}\n", False),
+        # zara's N2: only the last stage runs; a copy in an earlier stage never reaches it.
+        (f"FROM x AS build\nCOPY --chmod=0444 {CA_SOURCE} {CA_PATH}\nFROM y AS runtime\n", False),
+        (f"COPY --chmod=0444 {CA_SOURCE} {CA_PATH}\n", False),  # no stage at all
+    ],
+)
+def test_ca_baked_reads_one_exact_copy_in_the_last_stage(dockerfile: str, baked: bool) -> None:
+    assert plan.ca_baked(dockerfile.encode(), CA_SOURCE, CA_PATH) is baked
+
+
+def test_no_committed_ca_pem_is_a_reason_and_the_probe_sees_no_file(tmp_path: Path) -> None:
+    # Q4 (a): while no PEM is committed the plan keeps refusing, naming the missing file, and the
+    # API's own rule sees nothing at PGSSLROOTCERT (as the image would without it).
+    probe = FakeProbe()
+    code, lines = run_plan(make_repo(tmp_path, pem=None), probe=probe)
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  database CA file: no committed deploy/spec/staging.database-ca.pem at HEAD [to"
+        " verify on the day; shesha]: the provider's CA PEM, which the image bakes (D-h (b)(i))"
+        " and the settings check reads as PGSSLROOTCERT to test the pin against its DER (Q4 (a));"
+        " .gitignore and .dockerignore ignore *.pem, so it needs a narrow exception for this path"
+    ]
+    assert probe.root_certs == [None, None]
+
+
+# ── zara's Z3: the plan's inputs are HEAD's, never the working tree's ────────────────────────
+
+
+@pytest.mark.parametrize(
+    ("path", "reason"),
+    [
+        (
+            "deploy/spec/staging.facts.toml",
+            "refuse  platform facts: no committed facts file deploy/spec/staging.facts.toml at"
+            " HEAD",
+        ),
+        (
+            "deploy/spec/staging.spec.json",
+            "refuse  platform spec: no committed rendering deploy/spec/staging.spec.json",
+        ),
+        ("apps/api/Dockerfile.deploy", "refuse  database CA file: apps/api/Dockerfile.deploy's"),
+        (CA_SOURCE, f"refuse  database CA file: no committed {CA_SOURCE} at HEAD"),
+    ],
+)
+def test_an_input_only_in_the_working_tree_is_not_read(
+    tmp_path: Path, path: str, reason: str
+) -> None:
+    repo = make_repo(tmp_path)
+    data = (repo / path).read_bytes()
+    git(repo, "rm", "-q", "--cached", path)
+    git(repo, "commit", "-q", "-m", f"{path} untracked")
+    assert (repo / path).read_bytes() == data  # still there, untracked: no tracked change
+    probe = FakeProbe()
+    code, lines = run_plan(repo, probe=probe)
+    assert code == 1
+    assert lines[1] == "ok      working tree: no tracked file differs from HEAD"
+    assert any(r.startswith(reason) for r in refusals(lines)), refusals(lines)
+    if path == CA_SOURCE:
+        assert probe.root_certs == [None, None]
+
+
+def test_production_needs_the_purge_alert_decided(tmp_path: Path) -> None:
+    template = TEMPLATE.replace(
+        "VECTAPILOT_ENVIRONMENT=staging", "VECTAPILOT_ENVIRONMENT=production"
+    )
+    facts = FACTS.replace('environment = "staging"', 'environment = "production"')
+    dockerfile = DOCKERFILE.replace(CA_SOURCE, "deploy/spec/production.database-ca.pem")
+    repo = make_repo(
+        tmp_path,
+        templates={"production": template},
+        facts={"production": facts},
+        dockerfile=dockerfile,
+    )
+    code, lines = run_plan(repo, "production")
+    assert code == 1
+    assert refusals(lines) == [
+        "refuse  purge alert: D-i (b), decided 2026-12-24: an automatic alert on the purge job's"
+        " exit 1 is required before production and is not decided yet"
+    ]
 
 
 # ── Cannot run (exit 2) ───────────────────────────────────────────────────────────────────────
@@ -658,6 +934,29 @@ def test_the_real_child_sees_only_the_environment_it_is_given(
     assert "FORWARDED_ALLOW_IPS or UVICORN_FORWARDED_ALLOW_IPS must be set" in text
 
 
+def test_the_real_child_passes_a_repository_with_every_on_the_day_value_filled(
+    tmp_path: Path,
+) -> None:
+    # Q4 (a), zara's S2: the pin filled and a PEM committed, so the API's own CA rule checks the
+    # pin against the file's DER on this machine; the image's /app path is never needed.
+    code, lines = run_plan(make_repo(tmp_path), probe=run_probe)
+    assert code == 0, refusals(lines)
+    assert (
+        "ok      settings: the API's startup rules accept the rendered spec's service environment"
+        " for widget, staff (placeholder secrets)" in lines
+    )
+
+
+def test_the_real_child_refuses_a_committed_pem_that_is_not_the_pinned_ca(tmp_path: Path) -> None:
+    code, lines = run_plan(make_repo(tmp_path, pem=TEST_CA), probe=run_probe)
+    assert code == 1
+    [reason] = refusals(lines)
+    assert reason.startswith("refuse  settings (widget, staff): require_deployed_settings:")
+    assert "every certificate in PGSSLROOTCERT's file must match VECTAPILOT_DATABASE_CA_SHA256" in (
+        reason
+    )
+
+
 def test_the_real_child_refuses_staging_with_the_paid_opt_in() -> None:
     environment = {**STAGING, "VECTAPILOT_API_ALLOW_PAID_LLM": "true"}
     problems = run_probe(probe_environment(environment, "widget"), "widget")
@@ -682,6 +981,11 @@ def test_the_real_plan_of_this_repository_names_its_reasons_and_never_a_secret(
         f"ok      image history: SCHEMA_HISTORY is the chain (head {SCHEMA_HISTORY[-1]})" in lines
     )
     assert "ok      r4 0020: yes, with one intended difference" in "\n".join(lines)
+    assert (
+        "ok      platform spec: deploy/spec/staging.spec.json is the rendering of HEAD's template"
+        " and facts file (apps vectapilot-staging-widget, vectapilot-staging-staff; region blr;"
+        " image by digest)" in lines
+    )
     for line in lines:  # neither placeholder URL, nor any part of one
         assert "placeholder@" not in line
         assert ".invalid" not in line

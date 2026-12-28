@@ -12,4 +12,7 @@
   (`make plan-deploy`), the deploy's repository-only dry run: HEAD's migration chain and R4
   lines read with `ast`, the env template, the API's startup rules in a clean child process, and
   the refusal table on fixtures. No network, credential or database.
+- `facts`, `appspec` (M10 PR 14b): the platform facts file and the DigitalOcean app spec renderer
+  (`python -m vectapilot_api.deploy spec`), whose committed golden `deploy plan` checks, with the
+  spec's static checks; the settings probe then runs on the rendered service environments.
 """

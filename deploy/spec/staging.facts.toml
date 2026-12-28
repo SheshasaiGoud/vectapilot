@@ -1,0 +1,98 @@
+# VectaPilot platform facts: staging (M10 PR 14b; D-b (a), D-c (a)).
+#
+# The second input of the DigitalOcean app spec renderer (`vectapilot_api.deploy.appspec`), beside
+# deploy/env/staging.env: platform choices and facts that are not `VECTAPILOT_` settings. Read from
+# HEAD by `make plan-deploy`; the rendering is committed as deploy/spec/staging.spec.json, and a
+# test fails when the two drift apart. After editing this file, regenerate and commit both:
+#
+#     cd apps/api && uv run python -m vectapilot_api.deploy spec --environment staging --write
+#
+# Non-secret values only: every key has its own strict check (`deploy/facts.py`), so no URL,
+# password or token fits anywhere. Secrets are set by shesha in DigitalOcean's console (D-d (a)).
+# A value written "" is [to verify on the day]: the spec renders it empty and the plan refuses the
+# deploy until it is filled. Never invent one to get past that (rule 3).
+#
+# Field names, ranges and enums: DigitalOcean's app spec reference
+# (https://docs.digitalocean.com/products/app-platform/reference/app-spec/) and its OpenAPI
+# document (https://docs.digitalocean.com/reference/api/reference/openapi.json), read 2026-12-24.
+
+schema = "vectapilot.deploy-facts/1"
+environment = "staging"
+
+[platform]
+# D1 (a): BLR1 (Bangalore). "blr" is in the OpenAPI AppSpec.region enum.
+region = "blr"
+# D1 (a)'s quote: apps-s-1vcpu-0.5gb, "$5.00 per month" [proposal: the smallest size; unmeasured].
+instance_size_slug = "apps-s-1vcpu-0.5gb"
+# [to verify on the day] The platform's HTTP request timeout. DigitalOcean documents none
+# (community threads, unofficial, say 100 s). It must be above widget_turn_bound_seconds + 5 s
+# (D14 (a), ledger A7). Empty: refused.
+request_timeout_seconds = ""
+# [quote, facts (C)] "22 backend connections" on a 1 GiB node (D16 (a)); [to verify on the day]
+# for the node shesha creates. VECTAPILOT_APP_CONNECTION_LIMIT + 3 (the purge role's limit 2 and
+# one owner connection, zara's N1) must fit under it; the provider's own reserved connections
+# [to verify on the day].
+database_backend_connections = 22
+
+[image]
+# GHCR, by digest only (S1). CI pushes ghcr.io/<owner, lowercase>/vectapilot-api (ci.yml, PR 13);
+# DigitalOcean's `registry` "is the organization that owns the image"
+# (https://docs.digitalocean.com/products/app-platform/how-to/deploy-from-container-images/)
+# [to verify on the day: that a personal account's name works there, and the image is public].
+registry = "sheshasaigoud"
+repository = "vectapilot-api"
+
+[service]
+# One instance per app (D7 (a): two apps), so VECTAPILOT_DB_API_INSTANCES is 2 (D16 (a)).
+instance_count = 1
+# Between the platform choosing an instance to stop and its SIGTERM, new requests drain away
+# (OpenAPI app_service_spec_termination; 1-110, default 15) [proposal: the default].
+drain_seconds = 15
+# Between SIGTERM and SIGKILL (1-600, default 120) [proposal]: UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN
+# plus a 10 s reserve for the app's own shutdown must fit under it (`appspec.SHUTDOWN_RESERVE_SECONDS`).
+grace_period_seconds = 90
+
+# D14 (a): /healthz for both checks (the path and port are the renderer's, not facts).
+# [proposal] values, not measurements; ranges from the OpenAPI document.
+[service.health_check]
+initial_delay_seconds = 5
+period_seconds = 10
+timeout_seconds = 2
+success_threshold = 1
+failure_threshold = 6
+
+[service.liveness_health_check]
+initial_delay_seconds = 30
+period_seconds = 10
+timeout_seconds = 2
+success_threshold = 1
+failure_threshold = 6
+
+[process]
+# D-c (a): the three process variables that are not VECTAPILOT_ settings.
+# [to verify on the day] The platform proxy's addresses or networks (D19 (b); runbook section 17),
+# comma-separated, judged by proxy.py's own rules (Q1 (a): each network without host bits, none
+# wider than an IPv4 /16 or an IPv6 /48, all together less than a /8 or a /32). Empty: every
+# deployed API refuses to start.
+FORWARDED_ALLOW_IPS = ""
+# Ledger N11, D-h (b)(i): the database CA file baked into the image, root-owned and 0444, at this
+# absolute path [proposal: the path]. The file exists only once shesha creates the database: commit
+# it as deploy/spec/staging.database-ca.pem (Q4 (a)), and the plan refuses until it is committed
+# and apps/api/Dockerfile.deploy's last stage copies it here.
+PGSSLROOTCERT = "/app/certs/database-ca.pem"
+# uvicorn's graceful shutdown, in seconds (never the --timeout-graceful-shutdown flag) [proposal]:
+# widget_turn_bound_seconds (60) + the widget's client margin (5), so a turn in flight at SIGTERM
+# can still answer, and below grace_period_seconds with the reserve.
+UVICORN_TIMEOUT_GRACEFUL_SHUTDOWN = 65
+
+[release]
+# The PRE_DEPLOY job (D-e (a)): SIGTERM to SIGKILL (1-600, default 120) [proposal: the default].
+grace_period_seconds = 120
+
+[purge]
+# D13 (a): the scheduled purge, daily [proposal: 03:00 India time]. A SCHEDULED job with
+# `schedule.cron` and `schedule.time_zone` (app spec reference and manage-jobs page; the OpenAPI
+# job schema lists neither: [to verify on the day] with POST /v2/apps/propose).
+cron = "0 3 * * *"
+time_zone = "Asia/Kolkata"
+grace_period_seconds = 120

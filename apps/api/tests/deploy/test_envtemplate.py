@@ -98,7 +98,7 @@ def test_staging_is_the_only_committed_template_until_pr_14() -> None:
     assert sorted(p.name for p in (REPO_ROOT / "deploy" / "env").iterdir()) == ["staging.env"]
 
 
-def test_the_allowed_names_are_the_environment_embeddings_staff_origin_windows_and_pin() -> None:
+def test_the_allowed_names_are_the_ones_widened_on_purpose_name_by_name() -> None:
     assert {
         "VECTAPILOT_ENVIRONMENT",
         "VECTAPILOT_EMBEDDINGS_PROVIDER",
@@ -110,6 +110,22 @@ def test_the_allowed_names_are_the_environment_embeddings_staff_origin_windows_a
         "VECTAPILOT_SESSION_LIMIT_BUSINESS_PER_MINUTE",
         # Ledger N11: the database CA's pin (not a secret: a CA certificate is public).
         "VECTAPILOT_DATABASE_CA_SHA256",
+        # M10 PR 14b: D18's other limits, D16's sizing and pools, the app role's connection
+        # limit, the turn bound and D18's acknowledgement (each routed by appspec.TEMPLATE_ROUTES).
+        "VECTAPILOT_GUARD_LIMIT_BUSINESS_PER_MINUTE",
+        "VECTAPILOT_GUARD_LIMIT_CUSTOMER_PER_MINUTE",
+        "VECTAPILOT_GUARD_BUDGET_USD_PER_BUSINESS_PER_DAY",
+        "VECTAPILOT_HANDOFF_POLL_LIMIT_SESSION_PER_MINUTE",
+        "VECTAPILOT_HANDOFF_POLL_LIMIT_BUSINESS_PER_MINUTE",
+        "VECTAPILOT_STAFF_LOGIN_LIMIT_CLIENT_PER_MINUTE",
+        "VECTAPILOT_STAFF_IDLE_TIMEOUT_SECONDS",
+        "VECTAPILOT_DB_POOL_SIZE",
+        "VECTAPILOT_DB_MAX_OVERFLOW",
+        "VECTAPILOT_DB_API_INSTANCES",
+        "VECTAPILOT_DB_CONNECTION_BUDGET",
+        "VECTAPILOT_APP_CONNECTION_LIMIT",
+        "VECTAPILOT_WIDGET_TURN_BOUND_SECONDS",
+        "VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED",
     } == ALLOWED_NAMES
     assert not [name for name in ALLOWED_NAMES if name.endswith(SECRET_SUFFIXES)]
     assert parse(f"{BASE}VECTAPILOT_STAFF_PUBLIC_ORIGIN=https://staff.example\n")[

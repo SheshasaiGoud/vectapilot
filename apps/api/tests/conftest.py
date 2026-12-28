@@ -288,9 +288,10 @@ def no_trace_writer(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(main, "trace_sink", lambda settings, counts, retention: discard)
 
 
-TEST_PROXY_TRUST: Final = "10.0.0.0/8"
+TEST_PROXY_TRUST: Final = "10.1.0.0/16"
 """The proxies a deployed test process trusts (M10 PR 9, D19 (b)): a test value, never the
-platform's (which PR 14 reads on the day [to verify])."""
+platform's (which PR 14 reads on the day [to verify]); a /16, the widest one network may be (Q1
+(a), M10 PR 14b)."""
 
 
 def trusted_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -300,9 +301,11 @@ def trusted_proxy(monkeypatch: pytest.MonkeyPatch) -> None:
         FORWARDED_ALLOW_VARIABLES,
         PROXY_HEADERS_VARIABLE,
         SOCKET_VARIABLES,
+        WORKER_VARIABLES,
     )
 
-    for name in (*FORWARDED_ALLOW_VARIABLES, *SOCKET_VARIABLES, PROXY_HEADERS_VARIABLE):
+    names = (*FORWARDED_ALLOW_VARIABLES, *SOCKET_VARIABLES, PROXY_HEADERS_VARIABLE)
+    for name in (*names, *WORKER_VARIABLES):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("FORWARDED_ALLOW_IPS", TEST_PROXY_TRUST)
 

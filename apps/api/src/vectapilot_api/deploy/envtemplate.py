@@ -15,13 +15,18 @@ ignored. No quotes, no spaces around `=`, no `export`, no variable expansion:
 
 - `NAME` is `VECTAPILOT_` and capitals, digits or `_`, each name once, and **one of
   `ALLOWED_NAMES`** (zara's PR 8 review, S1): the environment, the three embedding settings,
-  the staff surface's origin, (M10 PR 15) the two session-creation windows and (ledger N11) the
-  database CA's pin. PR 14b
-  widens the list on purpose, name by name; until then any other name is refused,
-  so a credential under an unexpected name (`..._DSN`, `..._APIKEY`, a webhook with a secret
-  path) cannot be committed here;
+  the staff surface's origin, (M10 PR 15) the two session-creation windows, (ledger N11) the
+  database CA's pin and (M10 PR 14b, name by name, each one routed to the spec's components by
+  `appspec.TEMPLATE_ROUTES`) D18's other limits, D16's sizing and pools, the app role's
+  connection limit, the widget's turn bound and D18's hand-off-only acknowledgement. Any other
+  name is refused, so a credential under an unexpected name (`..._DSN`, `..._APIKEY`, a webhook
+  with a secret path) cannot be committed here;
 - `value` is plain: letters, digits and `._:/+-`, at most 200 characters (no space, quote, `$`,
-  backslash or `@`, so no shell can expand it and no credential-shaped URL fits);
+  backslash or `@`, so no shell can expand it and no credential-shaped URL fits); and each name
+  PR 14b added has its own grammar (`VALUE_GRAMMARS`, zara's S3 on PR 14b): counts are 1 to 6
+  digits, the day's budget dollars with at most two decimals, the acknowledgement `true` or
+  `false`, so no word, `nan`, `inf`, sign or exponent fits there (the two session windows keep the
+  deploy smoke's own whole-number check);
 - **non-secret settings only**, a second layer under the list: a name ending in `_URL`, `_KEY`,
   `_PASSWORD`, `_SECRET` or `_TOKEN` is refused even if a later list allows it;
 - `VECTAPILOT_ENVIRONMENT` is present and names the file's own environment;
@@ -84,10 +89,71 @@ DATABASE_CA_SHA256: Final = CA_PIN_VARIABLE
 """Ledger N11: the SHA-256 of the database provider's CA certificate's DER (64 lowercase hex), the
 pin every deployed database connection checks `PGSSLROOTCERT`'s file against. Not a secret (a CA
 certificate is public). Empty until shesha fills it on the day [to verify on the day; shesha]."""
-ALLOWED_NAMES: Final = frozenset(
-    {ENVIRONMENT, *EMBEDDING_NAMES, STAFF_PUBLIC_ORIGIN, *SESSION_LIMIT_NAMES, DATABASE_CA_SHA256}
+GUARD_BUDGET: Final = "VECTAPILOT_GUARD_BUDGET_USD_PER_BUSINESS_PER_DAY"
+DEPLOYED_LIMIT_NAMES: Final = (
+    "VECTAPILOT_GUARD_LIMIT_BUSINESS_PER_MINUTE",
+    "VECTAPILOT_GUARD_LIMIT_CUSTOMER_PER_MINUTE",
+    GUARD_BUDGET,
+    "VECTAPILOT_HANDOFF_POLL_LIMIT_SESSION_PER_MINUTE",
+    "VECTAPILOT_HANDOFF_POLL_LIMIT_BUSINESS_PER_MINUTE",
+    "VECTAPILOT_STAFF_LOGIN_LIMIT_CLIENT_PER_MINUTE",
+    "VECTAPILOT_STAFF_IDLE_TIMEOUT_SECONDS",
 )
-"""Every name a template may hold (module docstring). Widened by PR 14, on purpose."""
+"""M10 PR 14b: D18 (a)'s limits besides the two session windows above (`config.DEPLOYED_LIMITS`;
+a test keeps the two lists equal), which a deployed API refuses to start without."""
+DB_API_INSTANCES: Final = "VECTAPILOT_DB_API_INSTANCES"
+DB_CONNECTION_BUDGET: Final = "VECTAPILOT_DB_CONNECTION_BUDGET"
+SIZING_NAMES: Final = (
+    "VECTAPILOT_DB_POOL_SIZE",
+    "VECTAPILOT_DB_MAX_OVERFLOW",
+    DB_API_INSTANCES,
+    DB_CONNECTION_BUDGET,
+)
+"""M10 PR 14b: D16 (a)'s pools and connection budget (`config.DEPLOYED_SIZING` and the pool sizes
+its budget rule binds), PR 6's proposal for PR 14's spec."""
+APP_CONNECTION_LIMIT: Final = "VECTAPILOT_APP_CONNECTION_LIMIT"
+"""M10 PR 14b: the app role's `CONNECTION LIMIT` that provisioning sets (the release job only;
+PR 6's N6: at least the budget plus 2)."""
+WIDGET_TURN_BOUND: Final = "VECTAPILOT_WIDGET_TURN_BOUND_SECONDS"
+"""M10 PR 14b: the deployed request path's bound (D14 (a)), written out so the spec's timing checks
+and the API read one number."""
+HEALTH_ACKNOWLEDGED: Final = "VECTAPILOT_HEALTH_HANDOFF_ONLY_ACKNOWLEDGED"
+"""M10 PR 14b: D18 (a)'s acknowledgement that a deployed stack with the router off is hand-off-only
+for health businesses ("staging's demo then runs with the acknowledgement, and says so")."""
+ALLOWED_NAMES: Final = frozenset(
+    {
+        ENVIRONMENT,
+        *EMBEDDING_NAMES,
+        STAFF_PUBLIC_ORIGIN,
+        *SESSION_LIMIT_NAMES,
+        DATABASE_CA_SHA256,
+        *DEPLOYED_LIMIT_NAMES,
+        *SIZING_NAMES,
+        APP_CONNECTION_LIMIT,
+        WIDGET_TURN_BOUND,
+        HEALTH_ACKNOWLEDGED,
+    }
+)
+"""Every name a template may hold (module docstring). Widened on purpose, name by name (PR 14b)."""
+COUNT: Final = re.compile(r"[0-9]{1,6}")
+BUDGET: Final = re.compile(r"[0-9]{1,4}(?:\.[0-9]{1,2})?")
+FLAG: Final = re.compile(r"true|false")
+GRAMMAR_TEXT: Final[Mapping[re.Pattern[str], str]] = {
+    COUNT: "a whole number of 1 to 6 digits",
+    BUDGET: "dollars with at most two decimals",
+    FLAG: "true or false",
+}
+VALUE_GRAMMARS: Final[Mapping[str, re.Pattern[str]]] = {
+    **{name: COUNT for name in DEPLOYED_LIMIT_NAMES if name != GUARD_BUDGET},
+    GUARD_BUDGET: BUDGET,
+    **{name: COUNT for name in SIZING_NAMES},
+    APP_CONNECTION_LIMIT: COUNT,
+    WIDGET_TURN_BOUND: COUNT,
+    HEALTH_ACKNOWLEDGED: FLAG,
+}
+"""The value grammar of each name PR 14b added (module docstring; a test keeps the keys equal to
+those names). Whole seconds for the turn bound [proposal]: Settings reads a float, the spec's
+timing checks whole numbers."""
 
 
 class TemplateError(ValueError):
@@ -132,6 +198,8 @@ def parse_template(data: bytes, *, environment: str) -> EnvTemplate:
             )
         if not VALUE.fullmatch(value):
             raise TemplateError(f"{where}:{number}: {name}'s value is not plain text")
+        if (grammar := VALUE_GRAMMARS.get(name)) is not None and not grammar.fullmatch(value):
+            raise TemplateError(f"{where}:{number}: {name}'s value must be {GRAMMAR_TEXT[grammar]}")
         if name == DATABASE_CA_SHA256 and value and not CA_PIN.fullmatch(value):
             raise TemplateError(
                 f"{where}:{number}: {name} must be 64 lowercase hex digits (a SHA-256"
